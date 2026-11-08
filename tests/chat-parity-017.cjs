@@ -42,9 +42,22 @@ async function sourceSettings(account,peer,provider,model,to){await page.evaluat
 async function insert(account,id,text,remote=A){await account.guest.evaluate(value=>fixture.message(value.text,{id:value.id,remote:value.remote,star:true}),{id,text,remote});return account.guest.locator('[data-public-id="'+id+'"]');}
 async function translated(row){await until(async()=>await row.locator('.hg-translate-res').count()===1);return row.locator('.hg-translate-res').innerText();}
 async function clearStars(account){await account.guest.evaluate(()=>fixture.clearStars());await delay(150);}
-async function captions(account){const {guest,platform}=account;phase='caption-'+platform;const publicText='公开附言_'+platform;await guest.locator('#caption-input').fill(publicText);let before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await until(async()=>(await guest.evaluate(()=>fixture.stats())).captions===before.captions+1);const call=await guest.evaluate(()=>fixture.captionCalls.at(-1));assert.equal(call.caption,requestFor(publicText).at(-1).result);assert.equal(call.receiverBound,true);assert.equal(await guest.locator('#caption-input').inputValue(),publicText);
-  const fail='公开附言_FAIL_'+platform;failTexts.add(fail);await guest.locator('#caption-input').fill(fail);before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await until(async()=>(await guest.evaluate(()=>fixture.stats())).captionResults.length===before.captionResults.length+1);assert.equal((await guest.evaluate(()=>fixture.stats())).captions,before.captions);assert.equal((await guest.evaluate(()=>fixture.stats())).captionResults.at(-1).ok,false);assert.equal(await guest.locator('#caption-input').inputValue(),fail);failTexts.delete(fail);
-  for(const change of ['edit','cancel',...(platform.startsWith('whatsapp')?['socket']:[])]){const text='公开附言_HOLD_'+platform+'_'+change;holdTexts.add(text);await guest.locator('#caption-input').fill(text);before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await until(()=>requestFor(text).length===1);if(change==='edit')await guest.locator('#caption-input').fill('公开附言_已编辑');else if(change==='cancel')await guest.locator('#caption-cancel').click();else await guest.evaluate(()=>fixture.bumpSocket());release(text);await until(async()=>(await guest.evaluate(()=>fixture.stats())).captionResults.length===before.captionResults.length+1);assert.equal((await guest.evaluate(()=>fixture.stats())).captions,before.captions);assert.equal((await guest.evaluate(()=>fixture.stats())).captionResults.at(-1).ok,false);}
+async function openCaption(account){if(account.platform.startsWith('whatsapp'))await account.guest.locator('#caption-open').click();}
+async function captionBlocked(account,before,pattern){
+  const {guest,platform}=account;
+  if(platform.startsWith('whatsapp')){
+    const notice=guest.locator('[data-flyme-caption-status]');await until(async()=>{const text=await notice.innerText();return text.includes('未发送')&&pattern.test(text);});
+    const after=await guest.evaluate(()=>fixture.stats());assert.equal(after.captionResults.length,before.captionResults.length,'pre-send failure never reaches the native media callback');assert.equal(after.previewOpen,true,'pre-send failure keeps the attachment preview open');
+  }else{
+    await until(async()=>(await guest.evaluate(()=>fixture.stats())).captionResults.length===before.captionResults.length+1);
+    const result=(await guest.evaluate(()=>fixture.stats())).captionResults.at(-1);assert.equal(result.ok,false);assert.match(result.error,pattern);
+  }
+  assert.equal((await guest.evaluate(()=>fixture.stats())).captions,before.captions);
+}
+async function captions(account){const {guest,platform}=account;phase='caption-'+platform;const publicText='公开附言_'+platform;await openCaption(account);await guest.locator('#caption-input').fill(publicText);let before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await until(async()=>(await guest.evaluate(()=>fixture.stats())).captions===before.captions+1);const call=await guest.evaluate(()=>fixture.captionCalls.at(-1));assert.equal(call.caption,requestFor(publicText).at(-1).result);assert.equal(call.receiverBound,true);assert.equal(await guest.locator('#caption-input').inputValue(),publicText);if(platform.startsWith('whatsapp'))assert.equal((await guest.evaluate(()=>fixture.stats())).previewOpen,false);
+  const fail='公开附言_FAIL_'+platform;failTexts.add(fail);await openCaption(account);await guest.locator('#caption-input').fill(fail);before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await captionBlocked(account,before,/失败|未完成|HTTP|503|服务|翻译/);assert.equal(await guest.locator('#caption-input').inputValue(),fail);failTexts.delete(fail);
+  for(const change of ['edit','cancel',...(platform.startsWith('whatsapp')?['socket']:[])]){const text='公开附言_HOLD_'+platform+'_'+change;holdTexts.add(text);await openCaption(account);await guest.locator('#caption-input').fill(text);before=await guest.evaluate(()=>fixture.stats());await guest.locator('#caption-send').click();await until(()=>requestFor(text).length===1);if(change==='edit')await guest.locator('#caption-input').fill('公开附言_已编辑');else if(change==='cancel')await guest.locator('#caption-cancel').click();else await guest.evaluate(()=>fixture.bumpSocket());release(text);if(platform.startsWith('whatsapp')){await until(()=>guest.evaluate(()=>window[Symbol.for('free.rebuild.caption.v1')].pending.size===0));const after=await guest.evaluate(()=>fixture.stats());assert.equal(after.captionResults.length,before.captionResults.length,'cancelled preflight never invokes native send');assert.equal(after.previewOpen,change!=='cancel');}else{await until(async()=>(await guest.evaluate(()=>fixture.stats())).captionResults.length===before.captionResults.length+1);assert.equal((await guest.evaluate(()=>fixture.stats())).captionResults.at(-1).ok,false);}assert.equal((await guest.evaluate(()=>fixture.stats())).captions,before.captions);}
+  if(platform.startsWith('whatsapp'))await guest.locator('#caption-cancel').click();
   pass(platform+'-native-caption-replacement-failure-edit-cancel-and-socket-generation');
 }
 async function independentCaptionGuard(account){
@@ -55,24 +68,24 @@ async function independentCaptionGuard(account){
   await until(()=>guest.evaluate(revision=>{const state=window[Symbol.for('free.rebuild.caption.v1')];return state?.enabled&&state.configRevision>revision&&state.hooks.length>0;},revision));
   for(const text of ['公开附言_禁止原文_'+platform,'日本語漢字','한국어漢字']){
     const before=await guest.evaluate(()=>fixture.stats()),api=requests.length;
-    await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();
-    await until(async()=>(await guest.evaluate(()=>fixture.stats())).captionResults.length===before.captionResults.length+1);
-    const after=await guest.evaluate(()=>fixture.stats());assert.equal(after.captions,before.captions,'off-translation Han captions must never reach native attachment submission');assert.equal(after.captionResults.at(-1).ok,false);assert.match(after.captionResults.at(-1).error,/含汉字.*阻止发送/);assert.equal(await guest.locator('#caption-input').inputValue(),text);assert.equal(requests.length,api,'the independent caption guard must not call a translation service');
+    await openCaption(account);await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();
+    await captionBlocked(account,before,/含汉字.*阻止发送/);
+    const after=await guest.evaluate(()=>fixture.stats());assert.equal(after.captions,before.captions,'off-translation Han captions must never reach native attachment submission');assert.equal(await guest.locator('#caption-input').inputValue(),text);assert.equal(requests.length,api,'the independent caption guard must not call a translation service');
   }
   for(const text of ['Public non-Han caption','にほんご','한국어','']){
     const before=await guest.evaluate(()=>fixture.stats()),api=requests.length;
-    await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();
+    await openCaption(account);await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();
     await until(async()=>(await guest.evaluate(()=>fixture.stats())).captions===before.captions+1);
     assert.equal((await guest.evaluate(()=>fixture.captionCalls.at(-1))).caption,text);assert.equal(requests.length,api,'non-Han and empty captions pass natively without translation');
   }
   await page.evaluate(input=>free.invoke('saveAccount',input),{id,translation:{incoming:false,outgoing:false,prohibitChinese:false}});
   await until(()=>guest.evaluate(()=>window[Symbol.for('free.rebuild.caption.v1')]?.hooks.length===0));
   const before=await guest.evaluate(()=>fixture.stats()),api=requests.length,text='公开附言_关闭禁汉字_'+platform;
-  await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();await until(async()=>(await guest.evaluate(()=>fixture.stats())).captions===before.captions+1);
+  await openCaption(account);await guest.locator('#caption-input').fill(text);await guest.locator('#caption-send').click();await until(async()=>(await guest.evaluate(()=>fixture.stats())).captions===before.captions+1);
   assert.equal((await guest.evaluate(()=>fixture.captionCalls.at(-1))).caption,text);assert.equal(requests.length,api);
   await page.evaluate(input=>free.invoke('saveAccount',input),{id,translation:original});
   await until(()=>guest.evaluate(()=>{const state=window[Symbol.for('free.rebuild.caption.v1')];return state?.enabled&&state.hooks.length>0;}));
-  await guest.locator('#caption-input').fill('');
+  if(platform.startsWith('whatsapp'))await guest.evaluate(()=>fixture.closeCaption());else await guest.locator('#caption-input').fill('');
   pass(platform+'-caption-Han-guard-independent-of-translation-and-language-non-Han-empty-or-guard-disabled-native-zero-API');
 }
 async function nativeKeyboardGuard(account){

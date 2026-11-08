@@ -144,7 +144,7 @@ test('多媒体首项已ACK后开启禁中文，停止后续提交但保留已�
 });
 
 test('旧自动翻译己方消息存储不再改变有效自发消息策略，也不改写历史设置',()=>{
-  const begin=source.indexOf('getSettings:()=>{const s=store.state.settings;return {readOnlyInspection'),end=source.indexOf(',getSelectedId:',begin);assert.ok(begin>=0&&end>begin);
+  const begin=source.indexOf('getSettings:()=>{const s=store.state.settings;return {readOnlyInspection'),end=source.indexOf(',getVoiceSettings:',begin);assert.ok(begin>=0&&end>begin);
   const settings={pauseTransFromSelf:false,historyTranslation:false,confirmSend:true},scope={store:{state:{settings}},readOnlyInspection:false,metadataInspection:false,startupLocale:'zh-CN'};
   const actual=vm.runInNewContext('('+source.slice(begin+'getSettings:'.length,end)+')()',scope);assert.equal(actual.pauseTransFromSelf,true);assert.equal(settings.pauseTransFromSelf,false);
 });

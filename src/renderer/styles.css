@@ -86,3 +86,5 @@ dialog:has(.message-jobs){width:min(1040px,calc(100vw - 40px));max-width:1040px}
 
 
 .browser-toolbar{min-width:0}.workspace-tools-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}.workspace-tools-grid .account-search{width:100%}.workspace-diagnostics{margin-top:16px;line-height:1.8}.workspace-diagnostics strong{font-size:12px;font-weight:500;margin-right:10px}.workspace-tools-card .settings-card-heading>.button{margin-left:auto}.workspace-smart-reply{grid-column:1/-1;padding-top:15px;border-top:1px solid var(--line)}.workspace-tools-card .browser-toolbar{min-width:0}@media(max-width:900px){.workspace-tools-grid{grid-template-columns:1fr}.workspace-smart-reply{grid-column:auto}}
+
+.voice-service{border-top:1px solid var(--line);margin-top:22px;padding-top:4px}.voice-service-heading{border-top:0}.voice-service h3{font-size:14px;font-weight:600}.voice-service>.form-note{margin:8px 0 14px;line-height:1.8}.voice-service .form-grid[hidden]{display:none}.voice-service .test-failed{color:var(--danger,#b54735)}

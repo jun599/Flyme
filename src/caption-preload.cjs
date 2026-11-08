@@ -10,31 +10,29 @@ function reconcileManualCaptionsInMainWorld(command) {
   const wid=value=>typeof value==='string'?value:field(value,'_serialized')||field(value,'$1')||'';
   const method=(object,key)=>{for(let depth=0;object&&depth<8;depth++,object=Object.getPrototypeOf(object)){const descriptor=Object.getOwnPropertyDescriptor(object,key);if(descriptor)return{owner:object,descriptor};}};
   const hookCurrent=hook=>{if(!hook||own(hook.object,hook.key)!==hook.wrapper)return false;if(hook.source.owner===hook.object)return true;const source=method(Object.getPrototypeOf(hook.object),hook.key);return source?.owner===hook.source.owner&&source.descriptor.value===hook.original;};
-  const sameMedia=(a,b)=>a?.chat===b?.chat&&a?.collection===b?.collection&&a?.peer===b?.peer&&a?.items.length===b?.items.length&&a?.items.every((item,index)=>{const next=b.items[index];return item.model===next.model&&item.prep===next.prep&&item.attachment===next.attachment&&item.caption===next.caption;});
   let state=own(window,SLOT);
   const signalCancel=id=>{try{window.postMessage({type:'free-rebuild-caption-cancelled-v1',requestId:id},location.origin);}catch{}};
   const restoreHook=hook=>{if(own(hook.object,hook.key)!==hook.wrapper)return;if(hook.descriptor)Object.defineProperty(hook.object,hook.key,hook.descriptor);else delete hook.object[hook.key];};
   const rejectPending=reason=>{if(state)for(const request of [...state.pending.values()])if(request.phase!=='submitting'){clearTimeout(request.timer);state.pending.delete(request.id);request.reject(new Error(reason));signalCancel(request.id);}};
-  const disable=()=>{if(!state)return;state.enabled=false;state.manualScope=null;state.readManualScope=null;state.handoffs=new WeakMap();if(state.previewGuard){for(const event of ['click','keydown'])window.removeEventListener(event,state.previewGuard,true);state.previewGuard=null;}state.manualReady=false;rejectPending('附件页面或配置已变化，未继续发送');for(const hook of state.hooks)restoreHook(hook);state.hooks=[];for(const [event,listener]of state.listeners)try{state.root.removeEventListener(event,listener);}catch{}state.listeners=[];for(const [socket,event,listener]of state.socketBindings||[])try{Reflect.apply(field(socket,'off'),socket,[event,listener]);}catch{}state.socketBindings=[];state.socket=null;};
+  const releaseHooks=()=>{if(state?.wa?.pendingHandoffs)return;for(const hook of state.hooks)restoreHook(hook);state.hooks=[];for(const [socket,event,listener]of state.socketBindings||[])try{Reflect.apply(field(socket,'off'),socket,[event,listener]);}catch{}state.socketBindings=[];state.socket=null;};
+  const disable=()=>{if(!state)return;state.enabled=false;state.wa?.active?.cancel('附件页面或配置已变化');if(state.previewGuard){for(const event of ['click','keydown'])window.removeEventListener(event,state.previewGuard,true);state.previewGuard=null;}rejectPending('附件页面或配置已变化，未继续发送');releaseHooks();for(const [event,listener]of state.listeners)try{state.root.removeEventListener(event,listener);}catch{}state.listeners=[];};
+  if(command?.action==='dispose'){if(state?.wa){for(const tx of state.wa.batches)clearTimeout(tx.observationTimer);state.wa.batches.clear();state.wa.approvals=new WeakMap();state.wa.pendingHandoffs=0;state.wa.disposed=true;}disable();return {state:'disposed'};}
   if(!command||command.action==='disable'){disable();return {state:'paused'};}
   if(command.action==='configure'){
     if(!['whatsapp','whatsapp-pure','telegram-k'].includes(command.platform)||typeof command.pageToken!=='string'||!/^[-\w]{8,100}$/.test(command.pageToken)||!Number.isSafeInteger(command.configRevision)||command.configRevision<1){disable();return {state:'unavailable'};}
-    if(!state||state.pageToken!==command.pageToken||state.platform!==command.platform){disable();state={platform:command.platform,pageToken:command.pageToken,configRevision:0,enabled:false,pending:new Map(),handoffs:new WeakMap(),hooks:[],listeners:[],socketBindings:[],gestureUntil:0,epoch:0};Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});}
-    if(state.configRevision!==command.configRevision){rejectPending('附件翻译配置已变化');state.gestureUntil=0;state.manualScope=null;state.configRevision=command.configRevision;}
+    if(!state||state.pageToken!==command.pageToken||state.platform!==command.platform){disable();state={platform:command.platform,pageToken:command.pageToken,configRevision:0,enabled:false,pending:new Map(),hooks:[],listeners:[],socketBindings:[],gestureUntil:0,epoch:0};Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});}
+    if(state.configRevision!==command.configRevision){state.wa?.active?.cancel('附件翻译配置已变化');rejectPending('附件翻译配置已变化');state.gestureUntil=0;state.configRevision=command.configRevision;}
     state.enabled=command.enabled===true;state.outgoing=command.outgoing===true;state.prohibitChinese=command.prohibitChinese===true;state.conversationKey=typeof command.conversationKey==='string'?command.conversationKey:'';
     if(!state.enabled){disable();return {state:'paused'};}
   }
   if(!state?.enabled||command.pageToken!==state.pageToken||command.configRevision!==state.configRevision)return {state:'unavailable'};
   if(command.action==='invalidate'){
+    if(state.wa?.active){if(command.onlyIfChanged===true&&state.wa.active.previewCurrent())return {state:'idle'};state.wa.active.cancel('附件或附言已变化，请重新点击发送');}
     if(command.onlyIfChanged===true&&[...state.pending.values()].every(request=>request.phase==='submitting'||request.current()))return {state:'idle'};
-    state.epoch++;state.gestureUntil=0;state.manualScope=null;rejectPending('附件或附言已变化，请重新点击发送');return {state:'cancelled'};
+    state.epoch++;state.gestureUntil=0;rejectPending('附件或附言已变化，请重新点击发送');return {state:'cancelled'};
   }
   if(command.action==='arm'){
-    if(state.platform!=='telegram-k'){
-      const scope=state.readManualScope?.();if(!scope)return {state:'unavailable'};
-      if(state.manualScope&&!sameMedia(state.manualScope,scope)){state.epoch++;rejectPending('附件或附言已变化，请重新点击发送');}
-      if(!sameMedia(state.manualScope,scope))state.manualScope=scope;
-    }
+    if(state.platform!=='telegram-k')return {state:'unavailable'};
     state.gestureUntil=Date.now()+5000;return {state:state.hooks.length?'ready':'unavailable'};
   }
   if(command.action==='next'){
@@ -47,44 +45,121 @@ function reconcileManualCaptionsInMainWorld(command) {
     const request=state.pending.get(command.requestId);
     if(!request||request.phase!=='translating')return {state:'expired'};
     clearTimeout(request.timer);
-    if(command.ok!==true||!request.current()||typeof command.text!=='string'||!command.text.trim()||command.text.length>12000){state.pending.delete(request.id);request.reject(new Error('附件附言翻译未完成，原附件和附言已保留'+(typeof command.error==='string'&&command.error.trim()?'：'+command.error.slice(0,2000):'')));return {state:'blocked'};}
+    if(command.ok!==true||!request.current()||typeof command.text!=='string'||!command.text.trim()||command.text.length>12000){state.pending.delete(request.id);const detail=typeof command.error==='string'?command.error.trim().slice(0,2000):'';request.reject(new Error(request.tx?detail||'附件附言翻译未完成':'附件附言翻译未完成，原附件和附言已保留'+(detail?'：'+detail:'')));return {state:'blocked'};}
     request.phase='submitting';request.resolve(command.text);return {state:'approved'};
   }
   if(command.action!=='configure')return {state:'unavailable'};
   const wa=state.platform!=='telegram-k';
   if(wa?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!/^\/k(?:\/|$)/.test(location.pathname)){disable();return {state:'unavailable'};}
   if(wa){
-    state.manualReady=false;
-    if(!state.previewGuard){
-      const guard=event=>{
-        if(!state.enabled||!event.isTrusted||state.manualReady&&hookCurrent(state.modelHook)&&hookCurrent(state.prepHook))return;
-        let props,enterProps;const visited=new Set();
-        for(let node=event.target,depth=0;node&&depth<25;node=node.parentElement,depth++){
-          const key=Object.getOwnPropertyNames(node).find(key=>key.startsWith('__reactFiber$'));let fiber=key&&own(node,key);
-          for(let count=0;fiber&&count<100&&!visited.has(fiber);fiber=field(fiber,'return'),count++){
-            visited.add(fiber);const current=field(fiber,'memoizedProps');
-            if(typeof field(current,'onEnter')==='function'&&typeof field(current,'enterIsNewLine')==='boolean')enterProps=current;
-            if(field(current,'theme')==='ATTACH'&&typeof field(current,'onSendMedia')==='function'&&typeof field(field(current,'mediaCollection'),'getModelsArray')==='function'&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(wid(field(field(current,'chat'),'id')||field(field(current,'chat'),'__x_id')))){props=current;break;}
-          }
-          if(props)break;
+    // Translate before the native Flow can dismiss its preview. Only the two
+    // positively identified native manual entry points consume this batch;
+    // shared Prep / forwards are never intercepted or delayed.
+    const waState=state.wa&&!state.wa.disposed?state.wa:(state.wa={active:null,batches:new Set(),approvals:new WeakMap(),pendingHandoffs:0,disposed:false});
+    const notify=code=>window.postMessage({type:'free-rebuild-caption-failed-v1',code},location.origin);
+    const notice=(tx,text)=>{const anchor=tx.button?.parentElement;if(!anchor?.isConnected)return;let node=anchor.querySelector?.('[data-flyme-caption-status]');if(!node){node=document.createElement('p');node.dataset.flymeCaptionStatus='';node.setAttribute('role','status');node.setAttribute('style','position:fixed;top:16px;left:50%;transform:translateX(-50%);max-width:min(640px,calc(100vw - 32px));box-sizing:border-box;padding:10px 14px;border:1px solid #d9e1e8;border-radius:6px;background:#fff;color:#263238;font:14px/1.5 sans-serif;z-index:2147483647;pointer-events:none;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 4px 16px rgba(0,0,0,.15)');anchor.append(node);}node.textContent=text;};
+    const attachProps=node=>{
+      let enter;const visited=new Set();
+      for(let depth=0;node&&depth<25;node=node.parentElement,depth++){
+        const key=Object.getOwnPropertyNames(node).find(key=>key.startsWith('__reactFiber$'));let fiber=key&&own(node,key);
+        for(let count=0;fiber&&count<100&&!visited.has(fiber);fiber=field(fiber,'return'),count++){
+          visited.add(fiber);const props=field(fiber,'memoizedProps');
+          if(typeof field(props,'onEnter')==='function'&&typeof field(props,'enterIsNewLine')==='boolean')enter=props;
+          if(field(props,'theme')==='ATTACH'&&typeof field(props,'onSendMedia')==='function'&&typeof field(field(props,'mediaCollection'),'getModelsArray')==='function')return{props,enter};
         }
-        if(!props)return;
-        const button=event.target?.closest?.('button,[role="button"]'),sendButton=button&&button.querySelector?.('[data-icon="send"],[data-icon="wds-ic-send-filled"]');
-        let submit=event.type==='click'&&!!sendButton;
+      }
+      return null;
+    };
+    let loader,prefs,socket,modelPrototype,hdModule,ready=false,modelHook,hdHook;
+    const owner=()=>{const get=field(prefs,'getMaybeMePnUser');return typeof get==='function'?wid(Reflect.apply(get,prefs,[])):'';};
+    try{loader=own(window,'require')||own(window,'importFn');modelPrototype=field(field(Reflect.apply(loader,window,['WAWebAttachMediaModel']),'AttachMedia'),'prototype');hdModule=Reflect.apply(loader,window,['WAWebSendHdImagePair']);prefs=Reflect.apply(loader,window,['WAWebUserPrefsMeUser']);socket=field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket');ready=!!modelPrototype&&typeof field(hdModule,'sendHdImagePair')==='function'&&typeof field(socket,'on')==='function'&&typeof field(socket,'off')==='function';}catch{}
+    const failNative=(entry,error,called)=>{notice(entry.tx,called?'附件已交原生发送，但结果未确认；请先核对聊天记录，不要整批重发':'附件未交原生发送：'+String(error?.message||error));notify(called?'caption-native-uncertain':'caption-native-not-submitted');};
+    const settleEntry=entry=>{entry.settled=true;const tx=entry.tx;if(!tx.released&&tx.entries.every(item=>item.settled)){tx.released=true;clearTimeout(tx.observationTimer);waState.batches.delete(tx);if(!waState.disposed)waState.pendingHandoffs--;if(!state.enabled)releaseHooks();}};
+    const installSync=(object,key,kind)=>{
+      const existing=state.hooks.find(hook=>hook.object===object&&hook.key===key&&own(object,key)===hook.wrapper);
+      if(existing){if(hookCurrent(existing))return existing;restoreHook(existing);state.hooks=state.hooks.filter(hook=>hook!==existing);}
+      if(!object)return null;const descriptor=Object.getOwnPropertyDescriptor(object,key),source=method(object,key),original=source?.descriptor.value;
+      if(typeof original!=='function'||descriptor&&descriptor.writable===false&&descriptor.configurable===false||!descriptor&&!Object.isExtensible(object))return null;
+      const hook={object,key,descriptor,source,original,wrapper:null};
+      const wrapper=function(...args){
+        const input=args[0],options=field(input,'options');
+        if(field(options,'forwardedFromWeb')===true)return Reflect.apply(original,this,args);
+        const entry=waState.approvals.get(kind==='model'?this:field(input,'childPrep'));
+        if(!entry||entry.tx.phase!=='handed'){
+          const caption=field(options,'caption');
+          if(state.enabled&&caption!=null&&(typeof caption!=='string'||state.outgoing&&!!caption.trim()||state.prohibitChinese&&/\p{Script=Han}/u.test(caption))){notify('caption-native-not-submitted');return Promise.reject(new Error('手动附件未获得本次预览发送批准，未继续发送'));}
+          return Reflect.apply(original,this,args);
+        }
+        const tx=entry.tx;
+        if(entry.consumed){const error=new Error('本批附件已交原生发送，请先核对结果');failNative(entry,error,true);return Promise.reject(error);}
+        const matches=field(input,'chat')===tx.chat&&wid(field(tx.chat,'id')||field(tx.chat,'__x_id'))===tx.peer&&options&&field(options,'caption')===entry.caption&&field(entry.model,'mediaPrep')===entry.prep&&field(entry.model,'originalAttachment')===entry.attachment&&field(entry.model,'caption')===entry.caption&&field(entry.prep,'mediaData')===entry.data&&tx.readOwner()===tx.owner&&state.socket===tx.socket&&state.sessionEpoch===tx.sessionEpoch&&field(tx.socket,'state')==='CONNECTED'&&field(tx.socket,'hasSynced')===true&&(own(window,'require')||own(window,'importFn'))===tx.loader&&hookCurrent(hook)&&(kind==='model'?this===entry.model:field(input,'childPrep')===entry.prep&&field(input,'source')===entry.attachment);
+        entry.consumed=true;
+        if(!matches){const error=new Error('已批准的附件、账号或原生入口已变化');failNative(entry,error,false);settleEntry(entry);return Promise.reject(error);}
+        options.caption=entry.translated;
+        let result;try{result=Reflect.apply(original,this,args);}catch(error){failNative(entry,error,true);settleEntry(entry);throw error;}
+        Promise.resolve(result).then(value=>{if(value?.messageSendResult!==undefined){let ok;try{ok=field(Reflect.apply(tx.loader,window,['WAWebSendMsgResultAction']),'SendMsgResult')?.OK;}catch{}if(ok===undefined||value.messageSendResult!==ok)failNative(entry,new Error('原生附件发送未确认成功'),true);}settleEntry(entry);},error=>{failNative(entry,error,true);settleEntry(entry);});
+        return result;
+      };
+      Object.defineProperty(wrapper,ORIGINAL,{value:original});Object.defineProperty(object,key,descriptor?{...descriptor,value:wrapper}:{value:wrapper,configurable:true,writable:true});hook.wrapper=wrapper;state.hooks.push(hook);return hook;
+    };
+    if(ready){
+      if(state.socket!==socket){waState.active?.cancel('登录连接已变化');state.sessionEpoch=(state.sessionEpoch||0)+1;for(const [old,event,listener]of state.socketBindings||[])try{Reflect.apply(field(old,'off'),old,[event,listener]);}catch{}state.socketBindings=[];state.socket=socket;for(const event of ['change:state','change:hasSynced']){const listener=()=>{state.sessionEpoch++;waState.active?.cancel('登录连接已变化');};Reflect.apply(field(socket,'on'),socket,[event,listener]);state.socketBindings.push([socket,event,listener]);}}
+      modelHook=installSync(modelPrototype,'sendToChat','model');hdHook=installSync(hdModule,'sendHdImagePair','hd');ready=!!modelHook&&!!hdHook;
+    }
+    waState.guard=event=>{
+        if(!state.enabled||!event.isTrusted)return;
+        const found=attachProps(event.target);if(!found)return;
+        const props=found.props,button=event.target?.closest?.('button,[role="button"]'),isSend=button&&button.querySelector?.('[data-icon="send"],[data-icon="wds-ic-send-filled"]');
+        let submit=event.type==='click'&&!!isSend;
         if(event.type==='keydown'){
-          if(sendButton&&['Enter',' '].includes(event.key))submit=true;
-          else if(event.key==='Enter'&&field(enterProps,'onEnter')===field(props,'onSendMedia')){const modified=event.ctrlKey||event.altKey||event.shiftKey;submit=field(enterProps,'enterIsNewLine')?!!(modified||event.metaKey):!modified;}
+          if(event.isComposing||event.keyCode===229)return;
+          if(isSend&&['Enter',' '].includes(event.key))submit=true;
+          else if(event.key==='Enter'&&typeof field(found.enter,'onEnter')==='function'&&typeof field(found.enter,'enterIsNewLine')==='boolean'&&(event.target?.isContentEditable||event.target?.tagName==='TEXTAREA'||event.target?.closest?.('[contenteditable="true"]'))){const modified=event.ctrlKey||event.altKey||event.shiftKey;submit=field(found.enter,'enterIsNewLine')?!!(modified||event.metaKey):!modified;}
         }
         if(!submit)return;
-        let needsProtection=true;
-        try{const collection=field(props,'mediaCollection'),models=Reflect.apply(field(collection,'getModelsArray'),collection,[]);if(!Array.isArray(models))throw new Error('附件集合不可用');needsProtection=models.some(model=>{const caption=field(model,'caption');return caption!=null&&(typeof caption!=='string'||state.outgoing&&!!caption.trim()||state.prohibitChinese&&/\p{Script=Han}/u.test(caption));});}catch{}
-        if(!needsProtection)return;
-        event.preventDefault();event.stopImmediatePropagation();window.postMessage({type:'free-rebuild-caption-unavailable-v1'},location.origin);
+        let models;
+        try{models=Reflect.apply(field(field(props,'mediaCollection'),'getModelsArray'),field(props,'mediaCollection'),[]);if(!Array.isArray(models)||!models.length)return;}catch{return;}
+        if(!models.some(model=>{const text=field(model,'caption');return text!=null&&(typeof text!=='string'||state.outgoing&&!!text.trim()||state.prohibitChinese&&/\p{Script=Han}/u.test(text));}))return;
+        event.preventDefault();event.stopImmediatePropagation();
+        if(waState.active){notice(waState.active,'正在处理附言，请等待；原附件和附言已保留');return;}
+        const matchingButton=node=>{const next=attachProps(node)?.props;return node.isConnected&&node.disabled!==true&&node.getAttribute?.('aria-disabled')!=='true'&&node.querySelector?.('[data-icon="send"],[data-icon="wds-ic-send-filled"]')&&field(next,'chat')===field(props,'chat')&&field(next,'mediaCollection')===field(props,'mediaCollection')&&field(next,'onSendMedia')===field(props,'onSendMedia');};
+        const buttons=button&&isSend?[button]:[...document.querySelectorAll('button,[role="button"]')].filter(matchingButton),sendButton=buttons.length===1&&buttons[0];
+        const tx={button:sendButton||button,phase:'preparing',chat:field(props,'chat'),collection:field(props,'mediaCollection'),onSend:field(props,'onSendMedia'),peer:wid(field(field(props,'chat'),'id')||field(field(props,'chat'),'__x_id')),owner:owner(),readOwner:owner,socket:state.socket,sessionEpoch:state.sessionEpoch,loader,revision:state.configRevision,epoch:state.epoch,translations:new Map(),entries:models.map(model=>({model,prep:field(model,'mediaPrep'),attachment:field(model,'originalAttachment'),data:field(field(model,'mediaPrep'),'mediaData'),caption:field(model,'caption'),consumed:false,settled:false}))};
+        tx.entries.forEach(entry=>entry.tx=tx);
+        tx.previewCurrent=()=>{try{const values=Reflect.apply(field(tx.collection,'getModelsArray'),tx.collection,[]);return state.enabled&&waState.active===tx&&state.configRevision===tx.revision&&state.epoch===tx.epoch&&tx.readOwner()===tx.owner&&state.socket===tx.socket&&state.sessionEpoch===tx.sessionEpoch&&field(tx.socket,'state')==='CONNECTED'&&field(tx.socket,'hasSynced')===true&&tx.button?.isConnected&&matchingButton(tx.button)&&state.conversationKey===state.platform+':'+tx.peer&&field(tx.chat,'attachMediaContents')===tx.collection&&hookCurrent(modelHook)&&hookCurrent(hdHook)&&Array.isArray(values)&&values.length===tx.entries.length&&tx.entries.every((entry,index)=>values[index]===entry.model&&field(entry.model,'mediaPrep')===entry.prep&&field(entry.model,'originalAttachment')===entry.attachment&&field(entry.prep,'mediaData')===entry.data&&field(entry.model,'caption')===entry.caption);}catch{return false;}};
+        tx.cancel=reason=>{if(tx.phase==='handed'||tx.phase==='cancelled')return;tx.phase='cancelled';if(waState.active===tx)waState.active=null;for(const request of [...state.pending.values()])if(request.tx===tx){clearTimeout(request.timer);state.pending.delete(request.id);request.reject(new Error(reason));signalCancel(request.id);}notice(tx,'未发送：'+String(reason)+'；原附件和附言已保留');notify('caption-prepare-failed');};
+        waState.active=tx;
+        const process=async()=>{
+          try{
+            if(!ready||!sendButton||!/^\d+@(?:c\.us|s\.whatsapp\.net|lid)$/.test(tx.owner)||!/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(tx.peer)||!tx.entries.every(entry=>Object.prototype.isPrototypeOf.call(modelPrototype,entry.model))||!tx.previewCurrent())throw new Error('附件发送保护尚未就绪，请稍后重试');
+            for(const entry of tx.entries){
+              const text=entry.caption;entry.translated=text;
+              if(text==null||typeof text==='string'&&!text.trim())continue;
+              if(typeof text!=='string'||text.length>12000)throw new Error('附件附言无效或超过文本长度限制');
+              if(!state.outgoing){if(state.prohibitChinese&&/\p{Script=Han}/u.test(text))throw new Error('附言含汉字，已阻止发送');continue;}
+              if(tx.translations.has(text)){entry.translated=tx.translations.get(text);continue;}
+              notice(tx,'正在翻译附言…');
+              const id=crypto.randomUUID();entry.translated=await new Promise((resolve,reject)=>{const request={id,text,peer:tx.peer,kind:tx.peer.endsWith('@g.us')?'group':tx.peer.endsWith('@newsletter')?'channel':'private',phase:'queued',tx,current:tx.previewCurrent,resolve,reject};request.timer=setTimeout(()=>{if(state.pending.get(id)===request){state.pending.delete(id);reject(new Error('附件附言翻译超时'));signalCancel(id);}},45000);state.pending.set(id,request);window.postMessage({type:'free-rebuild-caption-pending-v1'},location.origin);}).finally(()=>{const request=state.pending.get(id);if(request){clearTimeout(request.timer);state.pending.delete(id);}});
+              if(state.prohibitChinese&&/\p{Script=Han}/u.test(entry.translated))throw new Error('译文仍含汉字，已阻止附件发送');
+              tx.translations.set(text,entry.translated);
+            }
+            if(!tx.previewCurrent())throw new Error('附件、附言、账号或配置已变化');
+            tx.phase='handed';waState.active=null;waState.batches.add(tx);waState.pendingHandoffs++;for(const entry of tx.entries){waState.approvals.set(entry.model,entry);if(entry.prep&&(typeof entry.prep==='object'||typeof entry.prep==='function'))waState.approvals.set(entry.prep,entry);}
+            // Native Flow may take an unobserved branch or wait for ui_idle.
+            // Drop this strong retention after a bounded observation window,
+            // but keep its exact approvals in WeakMap for a late native call.
+            // Timeout is uncertainty, never success, cancellation or a retry.
+            tx.observationTimer=setTimeout(()=>{waState.batches.delete(tx);notice(tx,'附件已交原生处理，但发送结果未确认；请先核对聊天记录，不要整批重发');notify('caption-native-uncertain');},45000);
+            notice(tx,'正在交给原生附件发送，请核对聊天记录');tx.button.click();
+          }catch(error){if(tx.phase==='handed'){notify('caption-native-uncertain');notice(tx,'附件已交原生处理但结果未明，请先核对聊天记录');}else tx.cancel(error.message||String(error));}
+        };
+        void process();
       };
-      state.previewGuard=guard;for(const event of ['click','keydown'])window.addEventListener(event,guard,true);
-    }
+    if(!state.previewGuard){state.previewGuard=event=>waState.guard(event);for(const event of ['click','keydown'])window.addEventListener(event,state.previewGuard,true);}
+    state.manualReady=ready;
+    return {state:ready?'ready':'unavailable'};
   }
-  const install=(object,key,describe,kind='prep')=>{
+  const install=(object,key,describe)=>{
     const existing=state.hooks.find(hook=>hook.object===object&&hook.key===key&&own(object,key)===hook.wrapper);
     if(existing){if(hookCurrent(existing)){existing.describe=describe;return existing;}restoreHook(existing);state.hooks=state.hooks.filter(hook=>hook!==existing);}
     if(!object)return false;
@@ -92,11 +167,6 @@ function reconcileManualCaptionsInMainWorld(command) {
     if(typeof original!=='function'||descriptor&&descriptor.writable===false&&descriptor.configurable===false||!descriptor&&!Object.isExtensible(object))return false;
     const hook={object,key,descriptor,source,original,describe,wrapper:null};
     const wrapper=function(...args){
-      if(wa){const options=field(args[0],'options'),caption=field(options,'caption');if(field(options,'forwardedFromWeb')===true||caption==null||typeof caption==='string'&&!caption.trim())return Reflect.apply(original,this,args);}
-      if(wa&&kind==='prep'){
-        const options=field(args[0],'options'),approval=options&&state.handoffs.get(options);
-        if(approval){state.handoffs.delete(options);if(!approval.current(this,args[0]))return Promise.reject(new Error('手动附件批准、原生方法或聊天对象已变化，未继续发送'));return Reflect.apply(original,this,args);}
-      }
       const info=hook.describe(this,args);if(info===null||!state.enabled)return Reflect.apply(original,this,args);
       if(info&&info.options.caption==null)return Reflect.apply(original,this,args);
       if(!info||typeof info.options.caption!=='string'||info.options.caption.length>12000)return Promise.reject(new Error('附件目标或附言未可靠识别，未继续发送'));
@@ -105,7 +175,7 @@ function reconcileManualCaptionsInMainWorld(command) {
         if(state.prohibitChinese&&/\p{Script=Han}/u.test(info.options.caption))return Promise.reject(new Error('附言含汉字，已阻止发送；请修改附言或关闭“禁止发中文”'));
         return Reflect.apply(original,this,args);
       }
-      if((wa?!info.armed:Date.now()>state.gestureUntil)||state.pending.size>=50||[...state.pending.values()].some(request=>request.kindKey===info.kindKey))return Promise.reject(new Error('请等待当前附件处理完成，再明确点击发送'));
+      if(Date.now()>state.gestureUntil||state.pending.size>=50||[...state.pending.values()].some(request=>request.kindKey===info.kindKey))return Promise.reject(new Error('请等待当前附件处理完成，再明确点击发送'));
       const text=info.options.caption,epoch=state.epoch,revision=state.configRevision,receiver=this,id=crypto.randomUUID();
       const contextCurrent=()=>own(window,SLOT)===state&&state.enabled&&state.epoch===epoch&&state.configRevision===revision&&hookCurrent(hook)&&info.current()&&(!state.conversationKey||state.conversationKey===state.platform+':'+info.peer);
       const current=()=>contextCurrent()&&info.options.caption===text;
@@ -119,60 +189,13 @@ function reconcileManualCaptionsInMainWorld(command) {
         // The user's native send click is the confirmation. No fallback call or
         // automatic retry is made after this irreversible native handoff.
         info.options.caption=translated;
-        const cleanup=info.handoff?.(translated,contextCurrent);
-        try{return Reflect.apply(original,receiver,args);}finally{cleanup?.();}
+        return Reflect.apply(original,receiver,args);
       }).finally(()=>{clearTimeout(request.timer);if(state.pending.get(id)===request)state.pending.delete(id);});
     };
     Object.defineProperty(wrapper,ORIGINAL,{value:original});
     Object.defineProperty(object,key,descriptor?{...descriptor,value:wrapper}:{value:wrapper,configurable:true,writable:true});hook.wrapper=wrapper;state.hooks.push(hook);return hook;
   };
   try{
-    if(wa){
-      const loader=own(window,'require')||own(window,'importFn');if(typeof loader!=='function')return {state:'unavailable'};
-      let modelPrototype,prepPrototype,prefs,socket,dependencies=false,modelHook,prepHook;
-      try{modelPrototype=field(field(Reflect.apply(loader,window,['WAWebAttachMediaModel']),'AttachMedia'),'prototype');}catch{}
-      try{const prepModule=Reflect.apply(loader,window,['WAWebMediaPrep']);prepPrototype=field(typeof prepModule==='function'?prepModule:field(prepModule,'default'),'prototype');prefs=Reflect.apply(loader,window,['WAWebUserPrefsMeUser']);socket=field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket');dependencies=!!socket&&typeof field(socket,'on')==='function'&&typeof field(socket,'off')==='function';}catch{}
-      if(dependencies&&state.socket!==socket){
-        state.epoch++;state.gestureUntil=0;state.manualScope=null;rejectPending('登录连接已变化');
-        for(const [old,event,listener]of state.socketBindings)try{Reflect.apply(field(old,'off'),old,[event,listener]);}catch{}
-        for(const hook of state.hooks)restoreHook(hook);state.hooks=[];state.socketBindings=[];state.socket=socket;
-        for(const event of ['change:state','change:hasSynced']){const listener=()=>{state.epoch++;state.gestureUntil=0;state.manualScope=null;rejectPending('登录连接已变化');};Reflect.apply(field(socket,'on'),socket,[event,listener]);state.socketBindings.push([socket,event,listener]);}
-      }
-      const owner=()=>{const fn=field(prefs,'getMaybeMePnUser');return typeof fn==='function'?wid(Reflect.apply(fn,prefs,[])):'';};
-      state.readManualScope=()=>{
-        const peer=state.conversationKey.slice(state.platform.length+1),chats=field(Reflect.apply(loader,window,['WAWebCollections']),'Chat'),get=field(chats,'get');
-        if(typeof get!=='function')return null;
-        const chat=Reflect.apply(get,chats,[peer]),collection=field(chat,'attachMediaContents'),models=field(collection,'getModelsArray');if(typeof models!=='function')return null;
-        const values=Reflect.apply(models,collection,[]);if(!Array.isArray(values)||!values.length)return null;
-        return {chat,collection,peer,items:values.map(model=>({model,prep:field(model,'mediaPrep'),attachment:field(model,'originalAttachment'),caption:field(model,'caption')}))};
-      };
-      // AttachMedia is the positive manual source even when its active UI
-      // collection has already disappeared. Unknown shared Prep calls remain
-      // native; they never acquire this one-use model -> Prep approval.
-      modelHook=install(modelPrototype,'sendToChat',(receiver,args)=>{
-        const input=args[0],options=field(input,'options'),chat=field(input,'chat'),peer=wid(field(chat,'id')||field(chat,'__x_id')),user=owner(),prep=field(receiver,'mediaPrep'),attachment=field(receiver,'originalAttachment'),caption=field(receiver,'caption'),data=field(prep,'mediaData');
-        if(!dependencies||!hookCurrent(prepHook)||!Object.prototype.isPrototypeOf.call(modelPrototype,receiver)||!input||!options||!/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(peer)||!/^\d+@(?:c\.us|s\.whatsapp\.net|lid)$/.test(user)||!prep||!data)return false;
-        const scope=state.manualScope,bound=scope?.chat===chat&&scope.items.find(item=>item.model===receiver&&item.prep===prep&&item.attachment===attachment&&item.caption===caption);
-        const current=()=>{const next=state.readManualScope();return state.manualScope===scope&&(!next||sameMedia(scope,next))&&hookCurrent(modelHook)&&hookCurrent(prepHook)&&field(receiver,'sendToChat')===modelHook.wrapper&&field(prep,'sendToChat')===prepHook.wrapper&&field(receiver,'mediaPrep')===prep&&field(receiver,'originalAttachment')===attachment&&field(receiver,'caption')===caption&&field(prep,'mediaData')===data&&owner()===user&&(own(window,'require')||own(window,'importFn'))===loader&&field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket')===socket&&field(socket,'state')==='CONNECTED'&&field(socket,'hasSynced')===true&&field(input,'chat')===chat&&field(input,'options')===options&&wid(field(chat,'id')||field(chat,'__x_id'))===peer;};
-        return{options,peer,armed:!!bound,kind:peer.endsWith('@g.us')?'group':peer.endsWith('@newsletter')?'channel':'private',kindKey:prep,current,handoff:(text,contextCurrent)=>{
-          const approval={current:(target,next)=>target===prep&&field(next,'chat')===chat&&field(next,'options')===options&&options.caption===text&&contextCurrent()&&!(state.prohibitChinese&&/\p{Script=Han}/u.test(text))};state.handoffs.set(options,approval);
-          return()=>{if(state.handoffs.get(options)===approval)state.handoffs.delete(options);};
-        }};
-      },'model');
-      state.modelHook=modelHook;state.prepHook=null;
-      if(!dependencies)return {state:'unavailable'};
-      prepHook=install(prepPrototype,'sendToChat',(receiver,args)=>{
-        const input=args[0],options=field(input,'options'),chat=field(input,'chat'),peer=wid(field(chat,'id')||field(chat,'__x_id')),user=owner(),data=field(receiver,'mediaData');
-        const scope=state.manualScope,active=state.readManualScope(),bound=scope?.chat===chat&&scope.items.find(item=>item.prep===receiver),media=bound||active?.chat===chat&&active.items.find(item=>item.prep===receiver);
-        if(!media)return null;
-        if(!input||!options||!/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(peer)||!/^\d+@(?:c\.us|s\.whatsapp\.net|lid)$/.test(user)||!data)return false;
-        // The native AttachMediaFlow clears chat.attachMediaContents after its
-        // synchronous handoff. Bind the captured models, never require that UI
-        // collection to remain active while a translation is in flight.
-        const batchCurrent=()=>{const next=state.readManualScope();return !next||sameMedia(scope,next);};
-        return {options,peer,armed:!!bound,kind:peer.endsWith('@g.us')?'group':peer.endsWith('@newsletter')?'channel':'private',kindKey:receiver,current:()=>state.manualScope===scope&&batchCurrent()&&field(media.model,'mediaPrep')===receiver&&field(media.model,'originalAttachment')===media.attachment&&field(media.model,'caption')===media.caption&&owner()===user&&(own(window,'require')||own(window,'importFn'))===loader&&field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket')===socket&&field(socket,'state')==='CONNECTED'&&field(socket,'hasSynced')===true&&field(receiver,'mediaData')===data&&field(input,'chat')===chat&&field(input,'options')===options&&wid(field(chat,'id')||field(chat,'__x_id'))===peer};
-      });state.prepHook=prepHook;state.manualReady=!!modelHook&&!!prepHook;return {state:state.manualReady?'ready':'unavailable'};
-    }
     const proxy=own(window,'apiManagerProxy'),root=own(window,'rootScope'),rootReady=!!root&&typeof field(root,'addEventListener')==='function';
     if(!proxy)return {state:'unavailable'};
     if(state.root!==root){state.epoch++;rejectPending('登录账号已变化');for(const [name,listener]of state.listeners)try{state.root.removeEventListener(name,listener);}catch{}state.listeners=[];state.root=root;if(rootReady)for(const event of ['user_auth','account_switched','logging_out']){const listener=()=>{state.epoch++;state.gestureUntil=0;rejectPending('登录账号已变化');};root.addEventListener(event,listener);state.listeners.push([event,listener]);}}
@@ -273,7 +296,7 @@ function reconcileTelegramZCaptionInMainWorld(command) {
       const request=native('next');if(request?.state!=='pending')break;
       const snapshot=config,capability={pageToken:config.pageToken,configRevision:config.configRevision,requestId:request.requestId,conversationId:request.conversationId,conversationKey:config.platform+':'+request.conversationId,conversationType:request.conversationType,text:request.text};
       activeRequest=capability;
-      let response,error;try{response=await ipcRenderer.invoke('free:chat:caption',capability);}catch(reason){error=String(reason?.message||reason);}finally{if(activeRequest===capability)activeRequest=null;}
+      let response,error;try{response=await ipcRenderer.invoke('free:chat:caption',capability);}catch(reason){error=String(reason?.message||reason).replace(/^Error invoking remote method ['"]free:chat:caption['"]: (?:Error: )?/,'');}finally{if(activeRequest===capability)activeRequest=null;}
       if(snapshot.pageToken!==config?.pageToken||snapshot.configRevision!==config?.configRevision||!supported())continue;
       native('resolve',{requestId:request.requestId,ok:typeof response?.text==='string',text:response?.text,error});
     }}catch{}finally{busy=false;}
@@ -283,6 +306,7 @@ function reconcileTelegramZCaptionInMainWorld(command) {
   window.addEventListener('message',event=>{
     if(event.source!==window)return;
     if(event.data?.type==='free-rebuild-caption-pending-v1')pump();
+    else if(event.data?.type==='free-rebuild-caption-failed-v1'&&['caption-prepare-failed','caption-native-not-submitted','caption-native-uncertain'].includes(event.data.code)&&config){const conversationKey=config.conversationKey||'';ipcRenderer.send('free:chat:blocked-send',{pageToken:config.pageToken,conversationKey,conversationId:conversationKey.startsWith(config.platform+':')?conversationKey.slice(config.platform.length+1):'',code:event.data.code});}
     else if(event.data?.type==='free-rebuild-caption-unavailable-v1'&&supported()){const conversationKey=config.conversationKey||'';ipcRenderer.send('free:chat:blocked-send',{pageToken:config.pageToken,conversationKey,conversationId:conversationKey.startsWith(config.platform+':')?conversationKey.slice(config.platform.length+1):'',code:'caption-protection-unavailable'});}
     else if(event.data?.type==='free-rebuild-caption-cancelled-v1'&&activeRequest?.requestId===event.data.requestId)ipcRenderer.send('free:chat:caption-cancel',{pageToken:activeRequest.pageToken,requestId:activeRequest.requestId});
   });
@@ -307,8 +331,8 @@ function reconcileTelegramZCaptionInMainWorld(command) {
       event.preventDefault();event.stopImmediatePropagation();
       if(result?.state==='pending')void stageTelegramCaption(result,root);else captionNotice(root,result?.error||'附件页面尚未就绪，请稍后再发送');return;
     }
-    if(type!=='keydown'||event.key==='Enter')try{native('arm');}catch{}
+    if(config.platform==='telegram-k'&&(type!=='keydown'||event.key==='Enter'))try{native('arm');}catch{}
   },true);
   window.addEventListener('input',event=>{if(!event.isTrusted||!supported())return;if(config.platform.startsWith('whatsapp')){queueMicrotask(()=>{if(supported())try{native('invalidate',{onlyIfChanged:true});}catch{}});return;}try{native('invalidate');if(config.platform==='telegram-z')cancelActiveRequest();}catch{}},true);
-  window.addEventListener('pagehide',()=>{stopped=true;clearInterval(retry);cancelActiveRequest();try{native('disable');}catch{}},{once:true});
+  window.addEventListener('pagehide',()=>{stopped=true;clearInterval(retry);cancelActiveRequest();try{native(config?.platform?.startsWith('whatsapp')?'dispose':'disable');}catch{}},{once:true});
 })();

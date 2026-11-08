@@ -6,7 +6,7 @@ const rendererSource=fs.readFileSync(require.resolve('../src/renderer/app.js'),'
 // Compile our authored event handlers, with bounded DOM/native-call doubles.
 // This does not load an original script, Electron, a real profile or any OS API.
 function uiHarness(persisted=false){
-  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,value:'',checked:false,disabled:false,hidden:true,textContent:''});return nodes.get(id);};
+  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,value:'',checked:false,disabled:false,hidden:true,textContent:'',dataset:{},closest:()=>null});return nodes.get(id);};
   const values={'setting-theme':'light','setting-layout':'horizontal','setting-helper-style':'panel','setting-message-notice':'background','setting-client-show-type':'1','setting-client-close-type':'2','setting-translation-provider':'none','setting-ai-endpoint':'https://api.openai.com/v1','setting-locale':'zh-CN'};
   for(const[id,value]of Object.entries(values))node(id).value=value;node('setting-auto-launch').checked=persisted;
   const calls=[],toasts=[];let gate=Promise.resolve();
@@ -16,7 +16,7 @@ function uiHarness(persisted=false){
   context.invoke=async(action,input)=>{assert.equal(action,'setLocale');await gate;return {settings:{...context.state.settings,locale:input.locale}};};
   function compile(pattern){const match=rendererSource.match(pattern);assert.ok(match,'authored renderer event handler must remain discoverable');return vm.runInContext('('+match[1]+')',context);}
   const submit=compile(/\$\('#settings-form'\)\.onsubmit = run\((async event => \{[\s\S]*?\n  \})\);/);
-  const input=compile(/\$\('#settings-form'\)\.oninput = (event => \{[^\n]*\});/);
+  const input=compile(/\$\('#settings-form'\)\.oninput = (event => \{[\s\S]*?\n  \});/);
   const changed=compile(/\$\('#setting-auto-launch'\)\.onchange=(\(\)=>\{[^\n]*\});/);
   const localeChanged=compile(/\$\('#setting-locale'\)\.onchange=run\((async\(\)=>\{[\s\S]*?\n  \})\);/);
   return {context,node,calls,toasts,submit:()=>submit({preventDefault(){},currentTarget:{reportValidity:()=>true}}),edit(id,value){if(typeof value==='boolean')node(id).checked=value;else node(id).value=value;input({target:node(id)});if(id==='setting-auto-launch')changed();},localeChanged,delay(){let resolve,reject;gate=new Promise((a,b)=>{resolve=a;reject=b;});return {resolve,reject};}};

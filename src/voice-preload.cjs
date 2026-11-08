@@ -7,7 +7,7 @@ function telegramVoiceDeployment() {
   return {entry:{path:'/a/assets/index-NeLJdjHU.js',bytes:152869,sha256:'96d50f35cb6d219d1858536829c7e8feff031ffd8b15eb419e34f2207ae5b5d8'},module:{path:'/a/assets/InputText-uDC29-rO.js',bytes:278344,sha256:'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e'}};
 }
 // No text, global state, peer IDs, media URLs or credentials leave this world.
-// Only a trusted button click may start the selected native audio download.
+// A trusted click or an admitted new native voice may start its bound download.
 function reconcileVoiceInMainWorld(command, deployment) {
   const SLOT=Symbol.for('free.rebuild.voice.v1'),MAX=25_000_000;
   const own=(value,key)=>value&&Object.getOwnPropertyDescriptor(value,key);
@@ -24,7 +24,8 @@ function reconcileVoiceInMainWorld(command, deployment) {
   const shown=node=>node?.isConnected&&node.getClientRects().length>0;
   const stopTask=state=>{if(state.task){const task=state.task;task.cancelled=true;task.data=null;state.task=null;try{task.cancelNative?.();}catch{/* Late bytes remain invalid even if native cancellation fails. */}}};
   const clearItems=state=>{stopTask(state);for(const item of state.items.values())if(item.node.getAttribute('data-free-voice-anchor')===item.anchor)item.node.removeAttribute('data-free-voice-anchor');state.items.clear();};
-  const clean=state=>{clearItems(state);state.disposed=true;state.bootstrapAbort?.abort();try{state.native?.dispose?.();}catch{}state.native=null;};
+  const stopArrivals=state=>{for(const [object,event,listener]of state.arrivalBindings||[])try{Reflect.apply(field(object,'off'),object,[event,listener]);}catch{}state.arrivalBindings=[];state.arrivalSource=null;state.arrivals?.clear();};
+  const clean=state=>{clearItems(state);stopArrivals(state);state.disposed=true;state.bootstrapAbort?.abort();try{state.native?.dispose?.();}catch{}state.native=null;};
   let state=own(window,SLOT)?.value;
   if(!command||command.action==='disable'){if(state)clean(state);return {state:'paused',reason:'inspection-or-disabled',items:[]};}
   const platform=command.platform,pageToken=command.pageToken,conversationId=command.conversationId;
@@ -33,7 +34,7 @@ function reconcileVoiceInMainWorld(command, deployment) {
   if(typeof pageToken!=='string'||!/^[-\w]{8,100}$/.test(pageToken)||typeof conversationId!=='string'||!conversationId)return {state:'unavailable',reason:'native-binding-unavailable',items:[]};
   if(!state||state.disposed||state.pageToken!==pageToken||state.platform!==platform||state.conversationId!==conversationId||tgz&&state.pageURL!==location.href) {
     if(state)clean(state);
-    state={pageToken,platform,conversationId,items:new Map(),task:null,disposed:false,pageURL:location.href};
+    state={pageToken,platform,conversationId,items:new Map(),identities:new Map(),arrivals:new Map(),arrivalBindings:[],arrivalSource:null,telegramFrontier:null,telegramBaseline:false,baselineSecond:Math.floor(Date.now()/1000),task:null,disposed:false,pageURL:location.href};
     Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});
   }
   // Bootstrap starts no authenticated media request. It verifies public assets
@@ -106,7 +107,8 @@ function reconcileVoiceInMainWorld(command, deployment) {
       const message=reactMessage(node),id=field(message,'id')??field(message,'__x_id'),key=waId(id),short=field(id,'id'),remote=waId(field(id,'remote'));
       const type=field(message,'type')??field(message,'__x_type'),mime=field(message,'mimetype')??field(message,'__x_mimetype'),size=field(message,'size')??field(message,'__x_size');
       if(!message||typeof key!=='string'||key.length>500||typeof short!=='string'||remote!==conversationId||!['ptt','audio'].includes(type)||!allowedMime(mime)||!Number.isSafeInteger(size)||size<1||size>MAX||![short,key].includes(node.getAttribute('data-id'))||Reflect.apply(field(messages,'get'),messages,[key])!==message||typeof field(message,'downloadMedia')!=='function'||!field(message,'mediaData'))return null;
-      return {node,message,id,key,remote,type,mimeType:mime.split(';',1)[0].trim().toLowerCase(),size};
+      const fromMe=field(id,'fromMe'),timestamp=field(message,'t')??field(message,'__x_t');
+      return {node,message,id,key,remote,type,mimeType:mime.split(';',1)[0].trim().toLowerCase(),size,self:typeof fromMe==='boolean'?fromMe:null,timestamp:Number.isSafeInteger(timestamp)&&timestamp>0?timestamp:null};
     }
     if(tgz) {
       const {api,ownerId,owner,list,root,byId}=nativeSnapshot,global=api.Xp(),liveList=api.Po(global),mid=node.getAttribute('data-message-id');
@@ -114,36 +116,72 @@ function reconcileVoiceInMainWorld(command, deployment) {
       const message=api.Eo(global,conversationId,Number(mid)),doc=api.Vr(message??{content:{}})||api.wr(message??{content:{}}),type=field(doc,'mediaType'),key=primitiveId(field(doc,'id')),size=field(doc,'size'),mime=field(doc,'mimeType');
       if(!message||field(message,'id')!==Number(mid)||field(message,'chatId')!==conversationId||field(message,'isScheduled')||field(message,'isEphemeral')||field(field(message,'content'),'ttlSeconds')!==undefined||!['voice','audio'].includes(type)||! /^[1-9]\d{0,19}$/.test(key)||!Number.isSafeInteger(size)||size<1||size>MAX||type==='audio'&&!allowedMime(mime))return null;
       const mediaURL=api.br(doc,'download');if(mediaURL!=='document'+key+'?download')return null;
-      return {node,message,doc,mid,key,remote:conversationId,type,mimeType:type==='audio'?mime.split(';',1)[0].trim().toLowerCase():'',size,api,ownerId,owner,list,root,mediaURL};
+      const outgoing=field(message,'isOutgoing'),timestamp=field(message,'date');
+      return {node,message,doc,mid,key,remote:conversationId,type,mimeType:type==='audio'?mime.split(';',1)[0].trim().toLowerCase():'',size,self:outgoing===undefined?false:typeof outgoing==='boolean'?outgoing:null,timestamp:Number.isSafeInteger(timestamp)&&timestamp>0?timestamp:null,api,ownerId,owner,list,root,mediaURL};
     }
     const message=own(node,'message')?.value,media=field(message,'media'),doc=field(media,'document'),peer=primitiveId(field(message,'peerId')),mid=primitiveId(field(message,'mid'));
     const type=field(doc,'type'),mime=field(doc,'mime_type'),size=field(doc,'size'),key=primitiveId(field(doc,'id'));
     if(!message||peer!==conversationId||! /^-?[1-9]\d{0,19}$/.test(peer)||! /^[1-9]\d{0,19}$/.test(mid)||node.getAttribute('data-peer-id')!==peer||node.getAttribute('data-mid')!==mid||!['voice','audio'].includes(type)||!allowedMime(mime)||!Number.isSafeInteger(size)||size<1||size>MAX||!key)return null;
-    return {node,message,doc,mid,key,remote:peer,type,mimeType:mime.split(';',1)[0].trim().toLowerCase(),size,manager};
+    const flags=field(message,'pFlags'),outgoing=field(flags,'out'),timestamp=field(message,'date');
+    return {node,message,doc,mid,key,remote:peer,type,mimeType:mime.split(';',1)[0].trim().toLowerCase(),size,self:flags&&typeof flags==='object'&&(outgoing===undefined||typeof outgoing==='boolean')?outgoing===true:null,timestamp:Number.isSafeInteger(timestamp)&&timestamp>0?timestamp:null,manager};
   };
-  const same=(item,next)=>next&&item.node===next.node&&item.message===next.message&&item.key===next.key&&item.remote===next.remote&&item.type===next.type&&item.mimeType===next.mimeType&&item.size===next.size&&(wa?item.id===next.id:item.doc===next.doc&&item.mid===next.mid&&(tg?item.manager===next.manager:item.api===next.api&&item.owner===next.owner&&item.ownerId===next.ownerId&&item.list===next.list&&item.root===next.root&&item.mediaURL===next.mediaURL));
+  const same=(item,next)=>next&&item.node===next.node&&item.message===next.message&&item.key===next.key&&item.remote===next.remote&&item.type===next.type&&item.mimeType===next.mimeType&&item.size===next.size&&item.self===next.self&&item.timestamp===next.timestamp&&(wa?item.id===next.id:item.doc===next.doc&&item.mid===next.mid&&(tg?item.manager===next.manager:item.api===next.api&&item.owner===next.owner&&item.ownerId===next.ownerId&&item.list===next.list&&item.root===next.root&&item.mediaURL===next.mediaURL));
   const current=item=>{try{return state===own(window,SLOT)?.value&&same(item,inspect(item.node));}catch{return false;}};
   const taskValid=task=>state.task===task&&!task.cancelled&&Date.now()-task.started<45000&&current(task.item);
   if(command.action==='scan') {
+    // Admissions are a short native-arrival backlog, not retained chat history.
+    for(const [key,arrived]of state.arrivals){if(Date.now()-arrived<180000)break;state.arrivals.delete(key);}
+    let automaticReady=false;const telegramNew=new Set();
+    if(command.automatic===true&&wa){
+      let socket;try{socket=field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket');}catch{}
+      const connected=()=>field(socket,'state')==='CONNECTED'&&field(socket,'hasSynced')===true;
+      if(socket&&typeof field(messages,'on')==='function'&&typeof field(messages,'off')==='function'&&typeof field(socket,'on')==='function'&&typeof field(socket,'off')==='function'){
+        if(state.arrivalSource!==messages||state.arrivalSocket!==socket){
+          stopArrivals(state);state.arrivalSource=messages;state.arrivalSocket=socket;
+          const receive=message=>{try{const id=field(message,'id')??field(message,'__x_id'),key=waId(id),remote=waId(field(id,'remote')),type=field(message,'type')??field(message,'__x_type');if(!connected()||typeof key!=='string'||remote!==conversationId||field(id,'fromMe')!==false||field(message,'isNewMsg')!==true||!['ptt','audio','ciphertext'].includes(type)||state.identities.has(key)||state.arrivals.has(key)||state.arrivals.size>=1000)return;state.arrivals.set(key,Date.now());}catch{}};
+          const disconnected=()=>{if(!connected()){state.arrivals.clear();if(state.task?.automatic)stopTask(state);}};
+          for(const [object,event,listener]of [[messages,'add',receive],[socket,'change:state',disconnected],[socket,'change:hasSynced',disconnected]]){Reflect.apply(field(object,'on'),object,[event,listener]);state.arrivalBindings.push([object,event,listener]);}
+        }
+        automaticReady=connected();
+      }else stopArrivals(state);
+    }else if(command.automatic===true){
+      try{const reader=own(window,Symbol.for('flyme.telegram.context.v1'))?.value,read=field(reader,'messages');const snapshot=typeof read==='function'?Reflect.apply(read,reader,[platform,conversationId,!state.telegramBaseline]):null;
+        if(snapshot?.state==='ready'){
+          if(!state.telegramBaseline&&Number.isSafeInteger(snapshot.frontier)&&snapshot.frontier>0){state.telegramFrontier=snapshot.frontier;state.telegramBaseline=true;}
+          // Keep the initial native history boundary. A higher visible text ID
+          // does not prove that a lower new voice has already mounted its media.
+          else if(state.telegramBaseline)for(const value of snapshot.messages||[]){const mid=Number(value.messageId);if(Number.isSafeInteger(mid)&&mid>state.telegramFrontier&&value.self===false&&Number.isSafeInteger(value.timestamp)&&value.timestamp>=state.baselineSecond)telegramNew.add(String(mid));}
+          automaticReady=state.telegramBaseline;
+        }
+      }catch{}
+    }else stopArrivals(state);
     const candidates=[];
     for(const node of [...(tgz?nativeSnapshot.rows:document.querySelectorAll(wa?'#main [data-id]':'.audio'))].slice(-300)) {
       let next;try{next=inspect(node);}catch{continue;}if(!next)continue;
       let item=[...state.items.values()].find(value=>same(value,next));
       if(!item){item={...next,anchor:crypto.randomUUID()};}
+      const logical=wa?item.key:String(item.mid),arrived=state.arrivals.get(logical),prior=state.identities.get(logical);
+      const admitted=wa?arrived!==undefined&&Date.now()-arrived<180000:telegramNew.has(logical);
+      if(!prior&&state.identities.size<10000)state.identities.set(logical,{identity:crypto.randomUUID(),isNew:automaticReady&&item.self===false&&admitted});
+      state.arrivals.delete(logical);
+      item.identity=state.identities.get(logical)?.identity||item.anchor;item.isNew=state.identities.get(logical)?.isNew===true;
       candidates.push(item);if(candidates.length>=100)break;
     }
     const found=new Set(candidates.map(item=>item.anchor));
     for(const [anchor,item]of state.items)if(!found.has(anchor)){if(state.task?.item===item)stopTask(state);if(item.node.getAttribute('data-free-voice-anchor')===anchor)item.node.removeAttribute('data-free-voice-anchor');state.items.delete(anchor);}
     for(const item of candidates){state.items.set(item.anchor,item);item.node.setAttribute('data-free-voice-anchor',item.anchor);}
     if(state.task&&!taskValid(state.task))stopTask(state);
-    return {state:'ready',reason:'',items:candidates.map(({anchor})=>({anchor}))};
+    const limited=command.automatic===true&&state.identities.size>=10000;
+    if(limited){automaticReady=false;for(const item of candidates)item.isNew=false;}
+    return {state:'ready',reason:limited?'voice-history-limit':'',automaticReady,items:candidates.map(({anchor,identity,self,timestamp,isNew})=>({anchor,identity,self,timestamp,isNew}))};
   }
   const item=state.items.get(command.anchor);
   if(!item||!current(item)){stopTask(state);return {state:'unavailable',reason:'native-binding-unavailable'};}
   if(command.action==='cancel'){if(state.task?.item===item)stopTask(state);return {state:'cancelled'};}
   if(command.action==='validate')return {state:'current'};
   if(command.action==='start') {
-    stopTask(state);const task={item,started:Date.now(),cancelled:false,status:'pending',data:null,error:''};state.task=task;
+    if(command.automatic===true&&(!item.isNew||item.self!==false))return {state:'unavailable',reason:'native-binding-unavailable'};
+    stopTask(state);const task={item,automatic:command.automatic===true,started:Date.now(),cancelled:false,status:'pending',data:null,error:''};state.task=task;
     Promise.resolve().then(async()=>{
       if(!taskValid(task))return;
       let blob;
@@ -192,22 +230,32 @@ function reconcileVoiceInMainWorld(command, deployment) {
 (function startVoiceAdapter(){
   const {ipcRenderer,contextBridge}=require('electron');
   if(process.isMainFrame===false||window.top!==window)return;
-  const pageToken=crypto.randomUUID(),controls=new Map(),deployment=telegramVoiceDeployment();let config=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
+  const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[],deployment=telegramVoiceDeployment();let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
   const context=()=>{const key=config?.conversationKey??'',prefix=(config?.platform??'')+':';return key.startsWith(prefix)?{conversationId:key.slice(prefix.length),conversationKey:key}:null;};
-  const capability=anchor=>({pageToken,challenge,configRevision:config.configRevision,...context(),anchor});
-  const native=(action,anchor)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor},deployment]});
+  const voiceEnabled=()=>voiceConfig?voiceConfig.enabled:config?.settings?.voiceEnabled===true;
+  const automaticAllowed=()=>enabled&&(voiceConfig?voiceConfig.automatic:config?.settings?.voiceAuto)===true&&config?.translation?.incoming===true&&(['private'].includes(config?.conversationType)||['group','channel'].includes(config?.conversationType)&&config.translation.group===true);
+  const capability=(anchor,automatic=false)=>({pageToken,challenge,configRevision:config.configRevision,...context(),anchor,...(automatic?{automatic:true}:{})});
+  const native=(action,anchor,automatic=false)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor,automatic:action==='scan'?automaticAllowed():automatic},deployment]});
   function publish(state,reason,count=0){const value={pageToken,challenge,state,reason,count},signature=JSON.stringify(value);if(challenge&&signature!==lastStatus){lastStatus=signature;ipcRenderer.send('free:voice:status',value);}}
-  function cancel(showCancelled=false){if(!busy)return;const task=busy;busy=null;try{native('cancel',task.anchor);}catch{}if(task.requestId)ipcRenderer.send('free:voice:cancel',{...task.capability,requestId:task.requestId});if(task.timer)clearInterval(task.timer);task.rejectExtraction?.(new Error('语音翻译已取消'));task.control.button.disabled=false;task.control.cancel.hidden=true;if(showCancelled)task.control.output.textContent='已取消';}
-  function disable(){enabled=false;generation++;cancel();clearInterval(timer);timer=null;for(const control of controls.values())control.wrapper.remove();controls.clear();try{native('disable');}catch{}publish('paused','inspection-or-disabled');}
+  function cancel(showCancelled=false){if(!busy)return;const task=busy;busy=null;try{native('cancel',task.anchor,task.automatic);}catch{}if(task.requestId)ipcRenderer.send('free:voice:cancel',{...task.capability,requestId:task.requestId});if(task.timer)clearInterval(task.timer);task.rejectExtraction?.(new Error('语音翻译已取消'));task.control.operation.state='cancelled';task.control.operation.output='已取消';task.control.button.disabled=false;task.control.cancel.hidden=true;if(showCancelled)task.control.output.textContent=task.control.operation.output;}
+  function disable(){enabled=false;generation++;cancel();queue.length=0;clearInterval(timer);timer=null;for(const control of controls.values())control.wrapper.remove();controls.clear();operations.clear();try{native('disable');}catch{}publish('paused','inspection-or-disabled');}
   function current(task){if(!enabled||stopped||busy!==task||generation!==task.generation||!task.control.wrapper.isConnected||task.control.wrapper.parentElement!==task.control.row||task.control.row.getAttribute('data-free-voice-anchor')!==task.anchor)return false;try{return native('validate',task.anchor).state==='current';}catch{return false;}}
-  async function click(event,anchor,control){
-    if(!event.isTrusted||!enabled||!challenge||!context()||busy)return;
-    event.preventDefault();event.stopPropagation();
-    const task={anchor,control,generation,capability:capability(anchor),requestId:'',timer:null};busy=task;control.button.disabled=true;control.output.textContent='正在读取语音…';control.cancel.hidden=false;
+  function enqueue(anchor,control,automatic){
+    if(!enabled||!challenge||!context()||['queued','running'].includes(control.operation.state))return;
+    control.operation.claimed=true;
+    if(queue.length>=32){control.operation.state='failed';control.operation.output='语音等待队列已满，请点击后重试';control.output.textContent=control.operation.output;return;}
+    control.operation.state='queued';control.operation.output='等待语音翻译…';control.output.textContent=control.operation.output;control.button.disabled=true;control.cancel.hidden=false;
+    const request={anchor,control,automatic};if(automatic)queue.push(request);else queue.unshift(request);pump();
+  }
+  function clearQueue(){for(const {control}of queue){control.operation.state='cancelled';control.operation.output='已取消，可点击重试';control.output.textContent=control.operation.output;control.button.disabled=false;control.cancel.hidden=true;}queue.length=0;}
+  function pump(){if(busy||!enabled||stopped)return;while(queue.length){const next=queue.shift();if(!next.control.wrapper.isConnected||controls.get(next.anchor)!==next.control||next.automatic&&!automaticAllowed()){next.control.operation.state='cancelled';next.control.operation.output='已取消，可点击重试';next.control.output.textContent=next.control.operation.output;next.control.button.disabled=false;next.control.cancel.hidden=true;continue;}void perform(next.anchor,next.control,next.automatic);break;}}
+  function click(event,anchor,control){if(!event.isTrusted)return;event.preventDefault();event.stopPropagation();enqueue(anchor,control,false);}
+  async function perform(anchor,control,automatic){
+    const task={anchor,control,automatic,generation,capability:capability(anchor,automatic),requestId:'',timer:null};busy=task;control.operation.state='running';control.button.disabled=true;control.output.textContent='正在读取语音…';control.cancel.hidden=false;
     try {
       const started=await ipcRenderer.invoke('free:voice:begin',task.capability);
       if(!current(task)){if(started?.requestId)ipcRenderer.send('free:voice:cancel',{...task.capability,requestId:started.requestId});return;}
-      task.requestId=started.requestId;if(native('start',anchor).state!=='pending')throw new Error('当前语音的原生下载接口不可用');
+      task.requestId=started.requestId;if(native('start',anchor,automatic).state!=='pending')throw new Error('当前语音的原生下载接口不可用');
       const extracted=await new Promise((resolve,reject)=>{
         task.rejectExtraction=reject;
         const check=()=>{if(!current(task)){clearInterval(task.timer);task.timer=null;reject(new Error('语音所属会话或页面已变化'));return;}let result;try{result=native('poll',anchor);}catch{result={state:'unavailable'};}if(result.state==='ready'){clearInterval(task.timer);task.timer=null;resolve(result);}else if(result.state!=='pending'){clearInterval(task.timer);task.timer=null;reject(new Error('当前语音尚不能读取，未上传'));}};
@@ -221,36 +269,45 @@ function reconcileVoiceInMainWorld(command, deployment) {
       if(!current(task))return;
       if(typeof result?.transcript!=='string'||typeof result.text!=='string')throw new Error('语音服务返回内容无效');
       control.output.textContent=`原文：${result.transcript}\n译文：${result.text}${result.cacheSaved===false?'\n本地缓存保存失败，当前结果已保留；请检查数据目录权限。':''}`;
-    }catch(error){if(current(task))control.output.textContent=String(error?.message??'语音翻译未完成').slice(0,500);}
-    finally{if(busy===task){cancel();control.button.disabled=false;control.cancel.hidden=true;}}
+      control.operation.state='done';control.operation.output=control.output.textContent;
+    }catch(error){if(current(task)){control.operation.state='failed';control.operation.output=String(error?.message??'语音翻译未完成').slice(0,500);control.output.textContent=control.operation.output;}}
+    finally{if(busy===task){busy=null;if(task.timer)clearInterval(task.timer);try{native('cancel',anchor,automatic);}catch{}control.button.disabled=false;control.cancel.hidden=true;}pump();}
   }
   function scan(){
     if(!enabled||stopped||!challenge)return;
     if(!context()){publish('unavailable','native-binding-unavailable');return;}
     let snapshot;try{snapshot=native('scan');}catch{snapshot={state:'unavailable',reason:'main-world-unavailable',items:[]};}
     const items=Array.isArray(snapshot.items)?snapshot.items:[],anchors=new Set(items.map(item=>item.anchor));
-    for(const [anchor,control]of controls)if(!anchors.has(anchor)||!control.wrapper.isConnected){if(busy?.anchor===anchor)cancel();control.wrapper.remove();controls.delete(anchor);}
+    for(const [anchor,control]of controls)if(!anchors.has(anchor)||!control.wrapper.isConnected){if(busy?.anchor===anchor)cancel();for(let i=queue.length-1;i>=0;i--)if(queue[i].anchor===anchor){queue.splice(i,1);control.operation.state='cancelled';control.operation.output='语音页面已变化，可点击重试';}control.wrapper.remove();controls.delete(anchor);}
     for(const item of items){
-      if(typeof item.anchor!=='string'||!/^[-\w]{8,100}$/.test(item.anchor)||controls.has(item.anchor))continue;
+      if(typeof item.anchor!=='string'||!/^[-\w]{8,100}$/.test(item.anchor)||typeof item.identity!=='string'||!/^[-\w]{8,100}$/.test(item.identity))continue;
+      const title=automaticAllowed()&&(snapshot.reason==='voice-history-limit'||operations.size>=10000)?'当前会话自动语音记录已达上限，可点击翻译此条语音':automaticAllowed()&&snapshot.automaticReady===false?'自动识别暂不可用，可点击翻译此条语音':'点击后将该条音频发送到你配置的音频转写 API';
+      if(controls.has(item.anchor)){controls.get(item.anchor).button.title=title;continue;}
       const rows=document.querySelectorAll(`[data-free-voice-anchor="${item.anchor}"]`);if(rows.length!==1)continue;
       const wrapper=document.createElement('div');wrapper.setAttribute('data-free-voice-ui','');wrapper.style.cssText='font:13px/1.5 "Microsoft YaHei",sans-serif;white-space:pre-wrap;margin:5px 0;color:inherit';
-      const button=document.createElement('button');button.type='button';button.textContent='语音翻译';button.title='点击后将该条音频发送到你配置的音频转写 API';button.style.cssText='font:inherit;color:#159b75;background:#effaf6;border:1px solid #b9ddd0;border-radius:3px;padding:2px 7px;cursor:pointer';
+      const button=document.createElement('button');button.type='button';button.textContent='语音翻译';button.title=title;button.style.cssText='font:inherit;color:#159b75;background:#effaf6;border:1px solid #b9ddd0;border-radius:3px;padding:2px 7px;cursor:pointer';
       const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='取消';cancelButton.hidden=true;
       const output=document.createElement('div');output.setAttribute('data-free-voice-result','');
-      const control={row:rows[0],wrapper,button,cancel:cancelButton,output};button.addEventListener('click',event=>click(event,item.anchor,control));cancelButton.addEventListener('click',event=>{if(!event.isTrusted||busy?.anchor!==item.anchor)return;event.preventDefault();event.stopPropagation();cancel();button.disabled=false;cancelButton.hidden=true;output.textContent='已取消';});
+      let operation=operations.get(item.identity);if(!operation){operation={claimed:false,state:'manual',output:''};if(operations.size<10000)operations.set(item.identity,operation);else operation.claimed=true;}
+      const control={row:rows[0],wrapper,button,cancel:cancelButton,output,operation};output.textContent=operation.output;
+      button.addEventListener('click',event=>click(event,item.anchor,control));cancelButton.addEventListener('click',event=>{if(!event.isTrusted)return;event.preventDefault();event.stopPropagation();if(busy?.anchor===item.anchor)cancel(true);else{for(let i=queue.length-1;i>=0;i--)if(queue[i].anchor===item.anchor)queue.splice(i,1);operation.state='cancelled';operation.output='已取消，可点击重试';output.textContent=operation.output;button.disabled=false;cancelButton.hidden=true;}pump();});
       wrapper.append(button,cancelButton,output);rows[0].append(wrapper);controls.set(item.anchor,control);style(control);
+      if(item.isNew===true&&item.self===false&&automaticAllowed()&&operations.size<10000&&!operation.claimed)enqueue(item.anchor,control,true);
     }
-    publish(snapshot.state==='ready'?'ready':'unavailable',snapshot.reason??'native-binding-unavailable',items.length);
+    const limited=automaticAllowed()&&(snapshot.reason==='voice-history-limit'||operations.size>=10000),unconfirmed=snapshot.state==='ready'&&automaticAllowed()&&snapshot.automaticReady===false;
+    publish(snapshot.state==='ready'&&!unconfirmed&&!limited?'ready':'unavailable',limited?'voice-history-limit':unconfirmed?'new-voice-unconfirmed':snapshot.reason??'native-binding-unavailable',items.length);
+    pump();
   }
   function style(control){const size=Number(config?.translation?.fontSize),color=config?.translation?.fontColor;control.output.style.fontSize=`${Number.isFinite(size)?Math.max(10,Math.min(32,size)):16}px`;control.output.style.color=/^#[\da-f]{6}$/i.test(color??'')?color:'#18a058';}
-  function semantic(payload){if(!payload||typeof payload!=='object')return '';const {fontSize,fontColor,...translation}=payload.translation??{};return JSON.stringify({...payload,configRevision:0,translation});}
-  ipcRenderer.on('free:voice:challenge',(_event,payload)=>{if(stopped||!payload||Object.keys(payload).length!==1||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;cancel();challenge=payload.challenge;lastStatus='';if(enabled){ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();}});
-  ipcRenderer.on('free:voice:clear',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||payload.pageToken!==pageToken||payload.challenge!==challenge)return;generation++;cancel();for(const control of controls.values())control.output.textContent='';});
+  function semantic(payload){if(!payload||typeof payload!=='object')return '';const {contextOnly,...value}=payload,{fontSize,fontColor,...translation}=payload.translation??{},{voiceEnabled,voiceAuto,...settings}=payload.settings??{};return JSON.stringify({...value,configRevision:0,translation,settings});}
+  function configure(){if(stopped||!voiceEnabled()||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)||config?.settings?.readOnlyInspection!==false)return;enabled=true;if(challenge)ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();timer=setInterval(scan,400);}
+  ipcRenderer.on('free:voice:challenge',(_event,payload)=>{if(stopped||!payload||Object.keys(payload).length!==1||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;cancel(true);clearQueue();challenge=payload.challenge;lastStatus='';if(enabled){ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();}});
+  ipcRenderer.on('free:voice:clear',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||payload.pageToken!==pageToken||payload.challenge!==challenge)return;generation++;cancel();queue.length=0;for(const control of controls.values()){control.operation.claimed=true;control.operation.state='manual';control.operation.output='';control.output.textContent='';control.button.disabled=false;control.cancel.hidden=true;}});
+  ipcRenderer.on('free:voice:config',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||typeof payload.enabled!=='boolean'||payload.automatic!==true)return;disable();voiceConfig={enabled:payload.enabled,automatic:payload.automatic};configure();});
   ipcRenderer.on('free:chat:config',(_event,payload)=>{
-    if(enabled&&semantic(config)===semantic(payload)) {generation++;cancel(true);config=payload;for(const control of controls.values())style(control);scan();return;}
+    if(enabled&&semantic(config)===semantic(payload)&&voiceEnabled()) {if(config?.configRevision!==payload?.configRevision){generation++;cancel(true);clearQueue();}config=payload;for(const control of controls.values())style(control);scan();return;}
     disable();config=payload;
-    if(stopped||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(payload?.platform)||payload?.settings?.readOnlyInspection!==false)return;
-    enabled=true;if(challenge)ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();timer=setInterval(scan,400);
+    configure();
   });
   window.addEventListener('pagehide',()=>{disable();stopped=true;},{once:true});
 })();

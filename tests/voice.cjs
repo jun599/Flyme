@@ -19,7 +19,7 @@ const fixture=platform=>String.raw`<!doctype html><meta charset="utf-8"><title>P
 const platform=${JSON.stringify(platform)},wa=platform!=='telegram-k',bytes=Uint8Array.of(79,103,103,83,1),peer=wa?'10001@lid':'10001';
 const blob=new Blob([bytes],{type:'audio/ogg'}),nativeWid={server:'lid',user:'10001',_serialized:peer},nativeId={_serialized:'false_'+peer+'_PUBLICVOICE',id:'PUBLICVOICE',remote:nativeWid,fromMe:false};
 const doc={id:'87654321',type:'voice',mime_type:'audio/ogg',size:bytes.length};
-const message=wa?{id:nativeId,__x_id:nativeId,type:'ptt',mimetype:'audio/ogg',size:bytes.length,mediaData:{mediaStage:'RESOLVED'},mediaObject:{filehash:'public-audio-hash'},__x_t:1700000000,__x_star:false,isNewMsg:false}:{peerId:peer,mid:42,media:{document:doc}};
+const message=wa?{id:nativeId,__x_id:nativeId,type:'ptt',mimetype:'audio/ogg',size:bytes.length,mediaData:{mediaStage:'RESOLVED'},mediaObject:{filehash:'public-audio-hash'},__x_t:1700000000,__x_star:false,isNewMsg:false}:{peerId:peer,mid:42,pFlags:{},date:1700000000,media:{document:doc}};
 for(const key of ['body','caption','contact','formattedTitle','name'])Object.defineProperty(message,key,{get(){throw Error('This fixture forbids private content reads: '+key);}});
 let downloads=0,available=true;
 message.downloadMedia=async options=>{downloads++;if(JSON.stringify(options)!==JSON.stringify({downloadEvenIfExpensive:true,rmrReason:1,isUserInitiated:true}))throw Error('wrong native download options');};
@@ -29,7 +29,12 @@ const manager={async downloadMedia(options){if(!available||options.media!==doc)t
 window.require=name=>{if(name==='WAWebCollections')return {Msg,Chat:{get:()=>chat}};if(name==='WAWebSocketModel')return {Socket};if(name==='WAWebMediaInMemoryBlobCache')return {InMemoryMediaBlobCache:{get:hash=>hash==='public-audio-hash'?blob:undefined}};if(name==='WAWebChatCollection')return {ChatCollection:{_models:[chat]}};if(name==='WAWebFrontendChatGetters')return {getShouldAppearInList:()=>true};throw Error('unavailable module');};
 let row;
 if(wa){document.body.insertAdjacentHTML('beforeend','<aside id="pane-side"><div aria-selected="true">公开会话</div></aside><main id="main"><header>公开会话</header><div class="message-in voice-row" data-id="PUBLICVOICE" data-testid="msg-container">公开音频（5字节合同载荷，非真实录音）</div><footer><div contenteditable="true" role="textbox"></div><button aria-label="Send">Send</button></footer></main>');row=document.querySelector('[data-id="PUBLICVOICE"]');Object.defineProperty(row,'__reactProps$public',{value:{msg:message}});for(const node of [document.querySelector('#main > header'),document.querySelector('#pane-side [aria-selected="true"]')])Object.defineProperty(node,'__reactProps$public',{value:{chat}});}
-else {document.body.insertAdjacentHTML('beforeend','<aside class="chatlist"><div class="chatlist-chat active" data-peer-id="10001">公开会话</div></aside><div class="bubbles"><div class="bubble"><div class="audio voice-row" data-peer-id="10001" data-mid="42">公开原生语音合同（非真实录音）</div></div></div><div class="chat-input" data-peer-id="10001"><div class="input-message-input" contenteditable="true" role="textbox"></div><button class="btn-send send">Send</button></div>');row=document.querySelector('.audio');row.message=message;window.appDownloadManager=manager;}
+else {document.body.insertAdjacentHTML('beforeend','<aside class="chatlist"><div class="chatlist-chat active" data-peer-id="10001">公开会话</div></aside><div class="bubbles"><div class="bubble"><div class="audio voice-row" data-peer-id="10001" data-mid="42">公开原生语音合同（非真实录音）</div></div></div><div class="chat-input" data-peer-id="10001"><div class="input-message-input" contenteditable="true" role="textbox"></div><button class="btn-send send">Send</button></div>');row=document.querySelector('.audio');row.message=message;window.appDownloadManager=manager;
+  // Supply the same public native metadata read by today's production context
+  // adapter; DOM peer labels alone do not establish a real Telegram identity.
+  window.appImManager={chat:{peerId:peer}};
+  window.apiManagerProxy={mirrors:{peers:{[peer]:{_:'user',id:Number(peer),pFlags:{}}},messages:{[peer+'_history']:{42:message}}}};
+}
 window.fixture={downloads:()=>downloads,unbind(){available=false;if(!wa)delete window.appDownloadManager;},bind(){available=true;if(!wa)window.appDownloadManager=manager;},native:{message,doc}};
 </script></body>`;
 
@@ -47,7 +52,7 @@ async function launch(){
 async function add(platform){
   const before=new Set(app.context().pages());await page.evaluate(platform=>free.invoke('saveAccount',{platform,name:'Public voice '+platform,translation:{from:'auto',to:'zh',incoming:false,outgoing:false}}),platform);const id=(await state()).selectedId;await page.getByTestId('nav-workspace').click();
   const guest=await until(()=>app.context().pages().find(candidate=>candidate!==page&&!before.has(candidate)&&!candidate.isClosed()));guest.on('pageerror',e=>errors.push(e.message));
-  await guest.locator('h1').waitFor();await until(async()=>await guest.locator('[data-free-voice-ui] button').filter({hasText:'语音翻译'}).count()===1);
+  await guest.locator('h1').waitFor();
   return {id,guest,button:guest.getByRole('button',{name:'语音翻译',exact:true}),result:guest.locator('[data-free-voice-result]')};
 }
 async function clear(guest){await page.evaluate(()=>free.invoke('clearTranslationCache'));await until(async()=>await guest.locator('[data-free-voice-result]').innerText()==='');}
@@ -70,13 +75,13 @@ async function clear(guest){await page.evaluate(()=>free.invoke('clearTranslatio
       response(res,404,{error:'Unexpected local fixture request'});
     }catch(e){errors.push(e.message);response(res,500,{error:'Fixture assertion failed'});}});
   });await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));endpoint='http://127.0.0.1:'+server.address().port+'/v1';
-  await launch();await page.evaluate(endpoint=>free.invoke('saveSettings',{audioModel:'',ai:{endpoint,model:'fixture-text-model',apiKey:'public-fixture-key'},translation:{provider:'openai',endpoint,model:'fixture-text-model',apiKey:'public-fixture-key'},messageSound:false,messageNotice:'off'}),endpoint);
+  await launch();await page.evaluate(endpoint=>free.invoke('saveSettings',{voice:{enabled:false,reuseTranslation:true,audioModel:'fixture-audio-model'},ai:{endpoint,model:'fixture-text-model',apiKey:'public-fixture-key'},translation:{provider:'openai',endpoint,model:'fixture-text-model',apiKey:'public-fixture-key'},messageSound:false,messageNotice:'off'}),endpoint);
   let final;
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k']){
     const account=await add(platform);lastId=account.id;final=account;const {id,guest,button,result}=account;
     if(platform==='whatsapp'){
-      await button.click();await until(async()=>/音频转写模型/.test(await result.innerText()));assert.equal(audioCount,0);assert.equal(translationCount,0);pass('missing-separate-audio-model-rejects-before-native-upload-and-never-falls-back-to-text-model');
-      await page.evaluate(()=>free.invoke('saveSettings',{audioModel:'fixture-audio-model'}));
+      assert.equal(await button.count(),0,'Voice disabled has no upload controls');await assert.rejects(page.evaluate(()=>free.invoke('saveSettings',{voice:{enabled:true,audioModel:''}})),/语音识别模型|音频转写模型/);assert.equal(audioCount,0);assert.equal(translationCount,0);pass('voice-disabled-and-missing-separate-audio-model-reject-before-upload-without-text-model-fallback');
+      await page.evaluate(()=>free.invoke('saveSettings',{voice:{enabled:true,reuseTranslation:true,audioModel:'fixture-audio-model'}}));
     }
     const beforeAudio=audioCount,beforeText=translationCount;await button.click();await until(async()=>/公开语音合同译文/.test(await result.innerText()));assert.equal(audioCount,beforeAudio+1);assert.equal(translationCount,beforeText+1);assert.match(await result.innerText(),/Public audio contract transcript/);assert.equal(await guest.locator('[contenteditable="true"]').innerText(),'');
     pass(platform+'-production-native-audio-to-multipart-transcription-to-text-translation-to-same-bubble');

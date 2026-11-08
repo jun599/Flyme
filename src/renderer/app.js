@@ -27,6 +27,7 @@ let toastTimer;
 let viewFrame;
 let settingsDirty = false;
 let settingsEditRevision = 0;
+let voiceToolRevision = 0;
 let autoLaunchTouched = false;
 let addedPlatformsOnly = false;
 let translationOutput = '';
@@ -494,6 +495,14 @@ function renderChatStatus() {
   $('#chat-status').dataset.canCompose = String(!!status.canCompose);
   summary.textContent = status.canRead || status.canCompose ? `已适配 · ${translatedCount}` : '查看适配';
   if(activityNotice){$('#chat-status').textContent+=' '+activityNotice;summary.textContent+=' · 提醒检测已暂停';}
+  if(state.settings.voice?.enabled && currentView.voiceStatus?.reason === 'new-voice-unconfirmed') {
+    $('#chat-status').textContent += ' 自动语音识别尚未就绪，可点击单条语音翻译；文字翻译不受此状态影响。';
+    summary.textContent += ' · 语音可手动翻译';
+  }
+  if(state.settings.voice?.enabled && currentView.voiceStatus?.reason === 'voice-history-limit') {
+    $('#chat-status').textContent += ' 本聊天本轮语音记录已达上限，请点击单条语音翻译，或重新打开此聊天恢复自动识别；文字翻译不受影响。';
+    summary.textContent += ' · 语音可手动翻译';
+  }
   summary.title = $('#chat-status').textContent;
 }
 
@@ -507,6 +516,53 @@ function renderTranslationProviderFields() {
   $('#setting-translation-key').disabled = !external;
   $('#translation-prompt-note').textContent = t(provider === 'google' ? 'Google 网页翻译不支持提示词；已保存内容会保留，切回 OpenAI 后生效。' : provider !== 'openai' ? '提示词仅对 OpenAI 翻译生效；切换服务不会删除已保存内容。' : '留空使用默认翻译指令。只填写语气或术语偏好；源语言、目标语言和仅返回译文由软件固定设置。保存后生效，最多 4000 字符。');
   $('#translation-provider-note').textContent = provider === 'google' ? 'Google 网页翻译使用非官方公开接口，无需密钥；可能受网络、限流或接口变化影响。使用前请测试。' : provider === 'none' ? '尚未选择翻译服务。账号翻译开关不会在此状态下上传消息。' : '请求将发送到你配置的服务地址。API Key 留空会保留已保存的密钥。';
+}
+
+function renderVoiceServiceFields() {
+  const reuse = $('#setting-voice-reuse-translation').checked;
+  $('#voice-custom-fields').hidden = reuse;
+  $('#setting-voice-endpoint').disabled = reuse;
+  $('#setting-voice-key').disabled = reuse;
+  const translation = state.settings.translation || {}, voice = state.settings.voice || {};
+  $('#voice-key-status').textContent = reuse
+    ? (translation.endpoint ? '复用已保存的 OpenAI 兼容 API 地址和 Key；不使用文字模型。' : '尚无可复用的 OpenAI API 地址；可取消复用，在此单独填写。Google 网页翻译不能直接接收语音。')
+    : (voice.hasApiKey ? '已保存独立语音 Key；留空仅保留同一地址的密钥，改地址后请重新填写。' : '尚未保存独立语音 Key；无需密钥的本机服务可留空。');
+}
+
+function invalidateVoiceTools() {
+  voiceToolRevision++;
+  $('#voice-test').disabled = false;
+  $('#voice-models-read').disabled = false;
+  $('#voice-test-status').classList.remove('test-failed');
+  $('#voice-test-status').dataset.pendingSave = 'true';
+  $('#voice-test-status').textContent = '语音设置有未保存的改动，请先保存再测试。';
+}
+
+async function voiceServiceAction(action) {
+  const output = $('#voice-test-status');
+  if (settingsDirty) { output.textContent = '请先保存当前设置，再测试或读取语音模型。'; return; }
+  delete output.dataset.pendingSave;
+  const revision = ++voiceToolRevision;
+  $('#voice-test').disabled = true; $('#voice-models-read').disabled = true;
+  output.classList.remove('test-failed');
+  output.textContent = action === 'testVoice' ? '正在上传固定公开英语样本测试语音识别…' : '正在读取语音服务的模型列表…';
+  try {
+    const result = await invoke(action);
+    if (revision !== voiceToolRevision) return;
+    if (action === 'testVoice') {
+      if (typeof result?.transcript !== 'string' || !result.transcript.trim()) throw new Error('语音服务未返回有效转写文本。');
+      output.textContent = `测试识别：${result.transcript}${Number.isFinite(result.elapsedMs) ? `（${result.elapsedMs} ms）` : ''}。未使用聊天语音。`;
+    } else {
+      if (!Array.isArray(result?.models)) throw new Error('语音服务未返回模型列表。');
+      $('#voice-model-list').innerHTML = result.models.map(id => ui`<option value="${escapeHTML(id)}"></option>`).join('');
+      output.textContent = `已读取 ${result.models.length} 个模型；请选择支持音频转写的模型，保存后测试。`;
+    }
+  } catch (error) {
+    if (revision !== voiceToolRevision) return;
+    output.classList.add('test-failed'); output.textContent = '语音服务未完成：' + errorMessage(error);
+  } finally {
+    if (revision === voiceToolRevision) { $('#voice-test').disabled = false; $('#voice-models-read').disabled = false; }
+  }
 }
 
 function renderTelegramLocalization() {
@@ -560,12 +616,17 @@ function fillSettings() {
   $('#setting-translation-key').value = '';
   $('#setting-ai-endpoint').value = settings.ai?.endpoint || 'https://api.openai.com/v1';
   $('#setting-ai-model').value = settings.ai?.model || '';
-  $('#setting-audio-model').value = settings.audioModel || '';
+  $('#setting-voice-enabled').checked = settings.voice?.enabled === true;
+  $('#setting-voice-reuse-translation').checked = settings.voice?.reuseTranslation !== false;
+  $('#setting-voice-model').value = settings.voice?.audioModel ?? 'gpt-transcribe';
+  $('#setting-voice-endpoint').value = settings.voice?.endpoint || '';
+  $('#setting-voice-key').value = '';
   $('#setting-ai-key').value = '';
   $('#translation-key-status').textContent = settings.translation?.hasApiKey ? '已保存翻译 API Key；留空将保留已有密钥。' : '尚未保存翻译 API Key；无需密钥的服务可留空。';
   $('#ai-key-status').textContent = settings.ai?.hasApiKey ? '已保存 AI API Key；留空将保留已有密钥。' : '尚未保存 AI API Key。';
   $('#data-directory').textContent = state.runtime?.dataDir || '—';
   renderTranslationProviderFields();
+  renderVoiceServiceFields();
 }
 
 function renderAbout() {
@@ -1517,7 +1578,10 @@ function setupEvents() {
     const fill = event.target.closest('[data-fill-ai]'); if (fill) return fillDraft(aiHistory[Number(fill.dataset.fillAi)]?.content || '');
     const remove = event.target.closest('[data-delete-ai]'); if (remove) return confirmAction('删除本条问答','确定删除这条问题和对应回答？',async ({closeIfCurrent}) => { await invoke('deleteAIHistory',{index:Number(remove.dataset.deleteAi)}); await loadAIHistory(); closeIfCurrent(); },{label:'删除问答',danger:true});
   });
-  $('#settings-form').oninput = event => { if(!['setting-locale','setting-message-notice'].includes(event.target.id)){settingsDirty=true;settingsEditRevision++;} };
+  $('#settings-form').oninput = event => {
+    if(!['setting-locale','setting-message-notice'].includes(event.target.id)){settingsDirty=true;settingsEditRevision++;}
+    if(event.target.closest('.voice-service') || $('#setting-voice-reuse-translation').checked && ['setting-translation-endpoint','setting-translation-key'].includes(event.target.id)) invalidateVoiceTools();
+  };
   $('#setting-message-notice').onchange=run(async()=>{
     const control=$('#setting-message-notice'),mode=control.value;control.disabled=true;
     try{
@@ -1542,16 +1606,27 @@ function setupEvents() {
   $('#translation-prompt-reset').onclick = () => { const input=$('#setting-translation-prompt');if(input.disabled)return;input.value='';settingsDirty=true;settingsEditRevision++;input.focus(); };
   $('#translation-test').onclick = run(testTranslationService); $('#ai-test').onclick = run(testAIService);
   $('#translation-models-load').onclick = run(() => loadModels('translation')); $('#ai-models-load').onclick = run(() => loadModels('ai'));
+  $('#setting-voice-reuse-translation').onchange = renderVoiceServiceFields;
+  $('#voice-models-read').onclick = run(() => voiceServiceAction('voiceModels'));
+  $('#voice-test').onclick = run(() => voiceServiceAction('testVoice'));
   $('#settings-form').onsubmit = run(async event => {
     event.preventDefault(); if (!event.currentTarget.reportValidity()) return; $('#settings-save').disabled = true;
     const submittedRevision=settingsEditRevision;
     try {
       const closeMode=$('#setting-client-close-type').value;
-      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,messageNotice:$('#setting-message-notice').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,audioModel:$('#setting-audio-model').value.trim(),translation:{provider:$('#setting-translation-provider').value,endpoint:$('#setting-translation-endpoint').value.trim(),model:$('#setting-translation-model').value.trim(),prompt:$('#setting-translation-prompt').value,apiKey:$('#setting-translation-key').value},ai:{endpoint:$('#setting-ai-endpoint').value.trim(),model:$('#setting-ai-model').value.trim(),apiKey:$('#setting-ai-key').value}};
+      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,messageNotice:$('#setting-message-notice').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,voice:{enabled:$('#setting-voice-enabled').checked,reuseTranslation:$('#setting-voice-reuse-translation').checked,audioModel:$('#setting-voice-model').value.trim(),endpoint:$('#setting-voice-endpoint').value.trim(),apiKey:$('#setting-voice-key').value},translation:{provider:$('#setting-translation-provider').value,endpoint:$('#setting-translation-endpoint').value.trim(),model:$('#setting-translation-model').value.trim(),prompt:$('#setting-translation-prompt').value,apiKey:$('#setting-translation-key').value},ai:{endpoint:$('#setting-ai-endpoint').value.trim(),model:$('#setting-ai-model').value.trim(),apiKey:$('#setting-ai-key').value}};
       for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration'],['setting-message-sound','messageSound']]) settings[key] = $('#'+id).checked;
       settings.tgChinese = $('#setting-tg-chinese-on').checked;
       await mutate('saveSettings',settings);
-      if(settingsEditRevision===submittedRevision){settingsDirty=false;fillSettings();toast('设置已保存；启动和硬件加速项在下次启动生效');}
+      if(settingsEditRevision===submittedRevision){
+        settingsDirty=false;fillSettings();
+        const voiceStatus=$('#voice-test-status');
+        if(voiceStatus.dataset.pendingSave==='true'){
+          delete voiceStatus.dataset.pendingSave;
+          voiceStatus.textContent='语音设置已保存；测试仅上传固定的 4 秒公开样本，不读取聊天语音。';
+        }
+        toast('设置已保存；启动和硬件加速项在下次启动生效');
+      }
       else{settingsDirty=true;toast('设置已保存；保存期间的新改动仍未保存。');}
     } finally { $('#settings-save').disabled = false; }
   });

@@ -6,15 +6,15 @@ function fixture() {
   const attributes={'id':'message-42','data-message-id':'42'},calls=[],listeners=new Set(),blob=new Blob([bytes],{type:'audio/ogg'});
   const row={isConnected:true,getClientRects:()=>[{}],getAttribute:key=>attributes[key]??null,setAttribute:(key,value)=>{attributes[key]=value;},removeAttribute:key=>{delete attributes[key];},closest:()=>root};
   const root={isConnected:true,getClientRects:()=>[{}],querySelectorAll:()=>[row]};
-  const media={id:'87654321',mediaType:'voice',size:bytes.length},message={id:42,chatId:'10001',content:{voice:media}},owner={id:'70000001',isSelf:true},list={chatId:'10001',type:'thread',threadId:-1};
+  const media={id:'87654321',mediaType:'voice',size:bytes.length},message={id:42,chatId:'10001',isOutgoing:false,date:Math.floor(Date.now()/1000)-10,content:{voice:media}},owner={id:'70000001',isSelf:true},list={chatId:'10001',type:'thread',threadId:-1};
   const global={currentUserId:owner.id,auth:{state:'authorizationStateReady'},users:{byId:{[owner.id]:owner}}};let currentList=list,currentMessage=message;
   for(const key of ['text','body','caption','name','contact','sessionData'])Object.defineProperty(global,key,{get(){throw new Error('private/unrelated state read');}});
   for(const key of ['text','body','caption'])Object.defineProperty(message,key,{get(){throw new Error('message text read');}});
-  const api={Xp:()=>global,Po:()=>currentList,Eo:(_global,peer,id)=>peer==='10001'&&id===42?currentMessage:undefined,Vr:msg=>msg.content.voice,wr:msg=>msg.content.audio,br:(doc,target)=>'document'+doc.id+(target==='download'?'?download':''),
+  const api={Xp:()=>global,Po:()=>currentList,Eo:(_global,peer,id)=>peer==='10001'&&id===currentMessage.id?currentMessage:undefined,Vr:msg=>msg.content.voice,wr:msg=>msg.content.audio,br:(doc,target)=>'document'+doc.id+(target==='download'?'?download':''),
     Tu:async(...args)=>{calls.push(args);return {dataBlob:blob,mimeType:'audio/ogg',fullSize:bytes.length,arrayBuffer:undefined};},Du:progress=>{calls.push(['cancel',progress]);progress.isCanceled=true;},em:cb=>listeners.add(cb),tm:cb=>listeners.delete(cb)};
   const window={},location={origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'};
   const context=vm.createContext({window,location,document:{querySelectorAll:selector=>selector==='.MessageList'?[root]:[]},URL,AbortController,Blob,Uint8Array,crypto:webcrypto,Map,Set,Promise,Date,setTimeout,clearTimeout,fetch:()=>{throw new Error('unit must not download assets');}});
-  vm.runInContext(pageSource,context);const command=(action,anchor)=>context.reconcileVoiceInMainWorld({action,platform:'telegram-z',pageToken:'public-tgz-page-token',conversationId:'10001',anchor});
+  vm.runInContext(pageSource,context);const command=(action,anchor,automatic=false)=>context.reconcileVoiceInMainWorld({action,platform:'telegram-z',pageToken:'public-tgz-page-token',conversationId:'10001',anchor,automatic});
   command('scan');window[SLOT].native={namespace:api,dispose:()=>listeners.clear()};
   const notify=()=>{for(const listener of listeners)listener();};
   return {window,location,context,command,calls,row,root,attributes,media,message,global,owner,list,api,blob,listeners,notify,listTo:value=>{currentList=value;},messageTo:value=>{currentMessage=value;}};
@@ -64,4 +64,24 @@ test('TGZ取消后立即重试，旧下载进度和迟到Blob不取消或覆盖�
 test('TGZ未知构建无import和无音频下载；固定部署元数据只含路径摘要大小',async()=>{
   const h=fixture();h.command('disable');const snapshot=h.command('scan');assert.equal(snapshot.items.length,0);await new Promise(setImmediate);assert.equal(h.command('scan').reason,'unsupported-native-build');assert.deepEqual(h.calls,[]);
   const build=h.context.telegramVoiceDeployment();assert.equal(build.entry.bytes,152869);assert.equal(build.module.bytes,278344);assert.equal(build.module.sha256,'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e');assert.deepEqual(Object.keys(build.entry).sort(),['bytes','path','sha256']);
+});
+
+test('TGZ自动语音使用可信原生frontier/date/isOutgoing，历史晚挂与己方不自动下载',()=>{
+  const h=fixture();let live=h.message;
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:[{messageId:String(live.id),self:live.isOutgoing===true,timestamp:live.date}]})};
+  let result=h.command('scan',undefined,true);assert.equal(result.automaticReady,true);assert.equal(result.items[0].isNew,false);assert.equal(h.command('start',result.items[0].anchor,true).state,'unavailable');
+  function replace(id,self,date){live={...h.message,id,isOutgoing:self,date,content:{voice:{...h.media,id:String(87654000+id)}}};h.messageTo(live);h.attributes.id='message-'+id;h.attributes['data-message-id']=String(id);return h.command('scan',undefined,true);}
+  result=replace(41,false,Math.floor(Date.now()/1000)-1000);assert.equal(result.items[0].isNew,false);
+  result=replace(43,true,Math.floor(Date.now()/1000));assert.equal(result.items[0].isNew,false);
+  result=replace(44,false,Math.floor(Date.now()/1000));assert.equal(result.items[0].isNew,true);assert.equal(result.items[0].self,false);assert.equal(h.calls.length,0,'scan never downloads audio');
+  const identity=result.items[0].identity;assert.equal(h.command('scan',undefined,true).items[0].identity,identity);
+  h.command('disable');delete h.window[Symbol.for('flyme.telegram.context.v1')];h.command('scan');h.window[Symbol.for('free.rebuild.voice.v1')].native={namespace:h.api};result=h.command('scan',undefined,true);assert.equal(result.automaticReady,false);assert.equal(result.items[0].isNew,false);
+});
+
+test('TGZ先挂高ID文字再挂低ID新语音仍自动识别，不把可见排序当作历史边界',()=>{
+  const h=fixture(),now=Math.floor(Date.now()/1000);let metadata=[];
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};
+  h.command('scan',undefined,true);metadata=[{messageId:'102',self:false,timestamp:now}];h.command('scan',undefined,true);
+  h.messageTo({...h.message,id:101,isOutgoing:false,date:now,content:{voice:{...h.media,id:'87654101'}}});h.attributes.id='message-101';h.attributes['data-message-id']='101';metadata.push({messageId:'101',self:false,timestamp:now});
+  const item=h.command('scan',undefined,true).items[0];assert.equal(item.isNew,true);assert.equal(h.window[SLOT].telegramFrontier,42);assert.equal(h.calls.length,0);
 });

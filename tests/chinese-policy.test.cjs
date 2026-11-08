@@ -123,8 +123,8 @@ test('普通字符键不刷新聊天原生模型；只在发送手势检查当�
 function protectedGuest(){
   const g=guest({platform:'whatsapp',knownNewContext:true});
   g.run(`config.conversationKey=context.conversationKey;config.translation.prohibitChinese=true;
-    unitNativeState={composing:false,enterIsSend:true};unitNativeReads=0;
-    contextBridge.executeInMainWorld=()=>{unitNativeReads++;return unitNativeState;};
+    unitNativeState={composing:false,enterIsSend:true};unitNativeReads=0;unitMediaReads=0;
+    contextBridge.executeInMainWorld=({func})=>{if(func.name==='readWhatsAppMediaPreviewInMainWorld'){unitMediaReads++;return false;}unitNativeReads++;return unitNativeState;};
     unitNative.isContentEditable=true;unitNative.getAttribute=()=>null;`);
   return g;
 }
@@ -176,7 +176,8 @@ test('点击第二个已匹配发送按钮也校验；普通字符不会读原�
     document.querySelectorAll=selector=>selector===adapter.composer?[unitNative]:selector===adapter.send?[unitFirstButton,unitButton]:[];
     unitButton.getClientRects=()=>[{}];unitButton.closest=()=>null;resolveSend=()=>unitFirstButton;`);
   assert.equal(g.event('click').defaultPrevented,true);
-  for(const key of ['a','中','Backspace','ArrowLeft'])g.event('keydown',{key});assert.equal(g.run('unitNativeReads'),0);
+  const mediaReads=g.run('unitMediaReads');
+  for(const key of ['a','中','Backspace','ArrowLeft'])g.event('keydown',{key});assert.equal(g.run('unitNativeReads'),0);assert.equal(g.run('unitMediaReads'),mediaReads,'普通字符也不重复读取媒体状态');
 });
 
 test('原生读取器绑定真实Lexical root，包含空值contenteditable，不把其他editor或未知偏好当就绪',()=>{

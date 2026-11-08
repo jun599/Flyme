@@ -9,6 +9,46 @@ const testRoot=path.resolve(__dirname,'../output/tests');
 fs.mkdirSync(testRoot,{recursive:true});
 const temporary=()=>fs.mkdtempSync(path.join(testRoot,'run-'));
 
+test('语音服务默认关闭，独立模型/服务配置复用翻译凭据而不改文字配置',()=>{
+  const dir=temporary();try{
+    const store=new Store(path.join(dir,'state.json'),value=>'sealed:'+value);
+    assert.equal(store.public().settings.voice.enabled,false);assert.equal(store.public().settings.voice.reuseTranslation,true);
+    store.saveSettings({translation:{provider:'openai',endpoint:'https://text.invalid/v1',model:'public-text',apiKey:'public-text-key'}});
+    const text=structuredClone(store.state.settings.translation);
+    store.saveSettings({voice:{enabled:true,audioModel:'public-speech'}});
+    assert.deepEqual(store.state.settings.translation,text);
+    assert.deepEqual(store.voiceService(),{enabled:true,endpoint:text.endpoint,apiKeyEncrypted:'sealed:public-text-key',audioModel:'public-speech'});
+    store.saveSettings({translation:{provider:'google'}});
+    assert.equal(store.voiceService().endpoint,'https://text.invalid/v1');assert.equal(store.voiceService().apiKeyEncrypted,'sealed:public-text-key');
+    store.saveSettings({voice:{reuseTranslation:false,endpoint:'https://voice.invalid/v1',apiKey:'public-voice-key'}});
+    const saved=store.public();assert.equal(saved.settings.voice.hasApiKey,true);assert.ok(!('apiKeyEncrypted'in saved.settings.voice));assert.ok(!('apiKey'in saved.settings.voice));
+    const sealed=store.state.settings.voice.apiKeyEncrypted;store.saveSettings({voice:{apiKey:''}});assert.equal(store.state.settings.voice.apiKeyEncrypted,sealed);
+    store.saveSettings({voice:{endpoint:'https://new-voice.invalid/v1'}});assert.equal(store.voiceService().apiKeyEncrypted,'');
+    store.saveSettings({voice:{apiKey:'replacement',clearApiKey:true}});assert.equal(store.voiceService().apiKeyEncrypted,'');
+    assert.equal(store.state.settings.translation.model,'public-text');assert.equal(store.export().settings.voice.hasApiKey,undefined);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('语音旧模型迁移保留既有助手端点及密钥；无旧模型的配置不会自动上传',()=>{
+  const dir=temporary();try{
+    const file=path.join(dir,'state.json'),store=new Store(file,value=>'sealed:'+value);
+    store.saveSettings({ai:{endpoint:'https://legacy.invalid/v1',model:'legacy-text',apiKey:'legacy-public'},audioModel:'legacy-audio'});
+    const raw=JSON.parse(fs.readFileSync(file,'utf8'));delete raw.settings.voice;fs.writeFileSync(file,JSON.stringify(raw));
+    const bytes=fs.readFileSync(file,'utf8'),loaded=new Store(file,value=>'sealed:'+value);
+    assert.deepEqual(loaded.voiceService(),{enabled:false,endpoint:'https://legacy.invalid/v1',apiKeyEncrypted:'sealed:legacy-public',audioModel:'legacy-audio'});assert.equal(loaded.state.settings.voice.reuseTranslation,false);assert.equal(fs.readFileSync(file,'utf8'),bytes);
+    raw.settings.audioModel='';fs.writeFileSync(file,JSON.stringify(raw));assert.equal(new Store(file).voiceService().enabled,false);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('无效语音配置不提交，不改变文字配置或凭据',()=>{
+  const dir=temporary();try{
+    const file=path.join(dir,'state.json'),store=new Store(file);
+    store.saveSettings({theme:'dark'});const bytes=fs.readFileSync(file,'utf8');
+    for(const voice of [{enabled:'yes'},{reuseTranslation:'true'},{enabled:true},{audioModel:'bad model'},{endpoint:'file:///private'},{endpoint:'https://user:secret@public.invalid'}])assert.throws(()=>store.saveSettings({voice}));
+    assert.equal(fs.readFileSync(file,'utf8'),bytes);assert.equal(store.state.settings.voice.enabled,false);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('独立翻译工具语言单独保存、部分更新与重启保留，不修改账号及聊天语言',()=>{
   const dir=temporary();
   try {

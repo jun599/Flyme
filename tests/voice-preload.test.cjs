@@ -13,19 +13,20 @@ function fixture(platform='whatsapp') {
   const wa=platform!=='telegram-k',peer=wa?'123456789@lid':'123456789';
   const nativeId={_serialized:`false_${peer}_PUBLICVOICE`,id:'PUBLICVOICE',remote:{_serialized:peer},fromMe:false};
   const doc={id:'87654321',type:'voice',mime_type:'audio/ogg',size:fixtureBytes.length};
-  const message=wa?{id:nativeId,type:'ptt',mimetype:'audio/ogg; codecs=opus',size:fixtureBytes.length,mediaData:{mediaStage:'RESOLVED'},mediaObject:{filehash:'fixture-hash'}}:{peerId:peer,mid:42,media:{document:doc}};
+  const message=wa?{id:nativeId,type:'ptt',mimetype:'audio/ogg; codecs=opus',size:fixtureBytes.length,__x_t:Math.floor(Date.now()/1000)-10,mediaData:{mediaStage:'RESOLVED'},mediaObject:{filehash:'fixture-hash'}}:{peerId:peer,mid:42,pFlags:{},date:Math.floor(Date.now()/1000)-10,media:{document:doc}};
   for(const key of ['body','caption','name','notifyName','contact'])Object.defineProperty(message,key,{get(){throw new Error('private text must never be read');}});
   const row=new Row(wa?{'data-id':'PUBLICVOICE'}:{'data-mid':'42','data-peer-id':peer});
   if(wa)Object.defineProperty(row,'__reactProps$fixture',{value:{msg:message}});else row.message=message;
-  const calls=[],blob=new Blob([fixtureBytes],{type:'audio/ogg'}),messages={get:key=>key===nativeId._serialized?message:undefined};
+  const listeners=new Map(),socketListeners=new Map(),byKey=new Map([[nativeId._serialized,message]]),calls=[],blob=new Blob([fixtureBytes],{type:'audio/ogg'}),messages={get:key=>byKey.get(key),on(event,callback){listeners.set(event,callback);},off(event,callback){if(listeners.get(event)===callback)listeners.delete(event);}},socket={state:'CONNECTED',hasSynced:true,on(event,callback){socketListeners.set(event,callback);},off(event,callback){if(socketListeners.get(event)===callback)socketListeners.delete(event);}};
   const cache={get:hash=>{calls.push({type:'cache',hash});return blob;}};
   message.downloadMedia=async options=>{calls.push({type:'download',options});};
   const manager={async downloadMedia(options){assert.equal(this,manager);calls.push({type:'download',options});return blob;}};
-  const window=wa?{require:name=>{if(name==='WAWebCollections')return {Msg:messages};if(name==='WAWebMediaInMemoryBlobCache')return {InMemoryMediaBlobCache:cache};throw new Error('Unknown module');}}:{appDownloadManager:manager};
+  const window=wa?{require:name=>{if(name==='WAWebCollections')return {Msg:messages};if(name==='WAWebSocketModel')return {Socket:socket};if(name==='WAWebMediaInMemoryBlobCache')return {InMemoryMediaBlobCache:cache};throw new Error('Unknown module');}}:{appDownloadManager:manager};
   const rows=[row],context=vm.createContext({window,location:{origin:wa?'https://web.whatsapp.com':'https://web.telegram.org',pathname:wa?'/':'/k/'},document:{querySelectorAll:()=>rows},crypto:{randomUUID},Blob,Uint8Array,Map,Set,Promise,Date,fetch:()=>{throw new Error('No URL fetch allowed');}});
   vm.runInContext(pageSource,context);const page=context.reconcileVoiceInMainWorld;
-  const command=(action,anchor)=>page({action,platform,pageToken:'public-voice-page',conversationId:peer,anchor});
-  return {platform,peer,nativeId,doc,message,row,calls,blob,messages,cache,manager,window,rows,context,page,command};
+  const command=(action,anchor,automatic=false)=>page({action,platform,pageToken:'public-voice-page',conversationId:peer,anchor,automatic});
+  let sequence=100;function addVoice({fresh=true,self=false,timestamp=Math.floor(Date.now()/1000)}={}){const mid=++sequence,id={_serialized:`${self}_${peer}_PUBLICVOICE${mid}`,id:'PUBLICVOICE'+mid,remote:{_serialized:peer},fromMe:self},nextDoc={...doc,id:String(mid)},next=wa?{...message,id,isNewMsg:fresh,__x_t:timestamp}:{peerId:peer,mid,pFlags:self?{out:true}:{},date:timestamp,media:{document:nextDoc}},nextRow=new Row(wa?{'data-id':id._serialized}:{'data-mid':String(mid),'data-peer-id':peer});if(wa){Object.defineProperty(nextRow,'__reactProps$fixture',{value:{msg:next}});byKey.set(id._serialized,next);listeners.get('add')?.(next);}else nextRow.message=next;rows.push(nextRow);return{row:nextRow,message:next,nativeId:id,doc:nextDoc};}
+  return {platform,peer,nativeId,doc,message,row,calls,blob,messages,cache,manager,window,rows,context,page,command,listeners,socket,socketListeners,addVoice};
 }
 async function extract(h,anchor){for(let i=0;i<20;i++){await new Promise(setImmediate);const result=h.command('poll',anchor);if(result.state!=='pending')return result;}throw new Error('fixture did not settle');}
 
@@ -94,24 +95,25 @@ class UIElement extends Row {
 function uiFixture(t,platform='whatsapp',overrides={}) {
   const h=fixture(platform),channels=new Map(),sent=[],invoked=[],timers=new Map(),window={};let nextTimer=1;
   window.top=window;window.addEventListener=(name,callback)=>channels.set('window:'+name,callback);
-  h.row.children=[];h.row.append=(...nodes)=>{for(const node of nodes){node.parentElement=h.row;node.isConnected=true;for(const child of node.children)child.isConnected=true;h.row.children.push(node);}};
+  function attachRow(row){row.children=[];row.append=(...nodes)=>{for(const node of nodes){node.parentElement=row;node.isConnected=true;for(const child of node.children)child.isConnected=true;row.children.push(node);}};}attachRow(h.row);const originalAdd=h.addVoice;h.addVoice=options=>{const value=originalAdd(options);attachRow(value.row);return value;};
   const ipcRenderer={on:(name,callback)=>channels.set(name,callback),send:(name,payload)=>sent.push({name,payload}),invoke:async(name,payload)=>{invoked.push({name,payload});if(name==='free:voice:begin')return {requestId:'public-voice-request'};if(overrides.invoke)return overrides.invoke(name,payload);return {transcript:'Public transcript',text:'公开译文',cacheSaved:true};}};
-  const context=vm.createContext({window,process:{isMainFrame:true},require:name=>{assert.equal(name,'electron');return {ipcRenderer,contextBridge:{executeInMainWorld:({args})=>h.page(args[0])}};},document:{createElement:tag=>new UIElement(tag),querySelectorAll:selector=>{const match=selector.match(/^\[data-free-voice-anchor="([-\w]+)"\]$/);return match&&h.row.getAttribute('data-free-voice-anchor')===match[1]?[h.row]:[];}},crypto:{randomUUID},Uint8Array,setInterval:callback=>{const id=nextTimer++;timers.set(id,callback);return id;},clearInterval:id=>timers.delete(id)});
+  const context=vm.createContext({window,process:{isMainFrame:true},require:name=>{assert.equal(name,'electron');return {ipcRenderer,contextBridge:{executeInMainWorld:({args})=>h.page(args[0])}};},document:{createElement:tag=>new UIElement(tag),querySelectorAll:selector=>{const match=selector.match(/^\[data-free-voice-anchor="([-\w]+)"\]$/);return match?h.rows.filter(row=>row.isConnected&&row.getAttribute('data-free-voice-anchor')===match[1]):[];}},crypto:{randomUUID},Uint8Array,setInterval:callback=>{const id=nextTimer++;timers.set(id,callback);return id;},clearInterval:id=>timers.delete(id)});
   vm.runInContext(source,context);
-  const emit=(name,payload)=>channels.get(name)?.({},payload),config={platform,conversationKey:platform+':'+h.peer,configRevision:1,translation:{from:'auto',to:'zh',fontSize:16,fontColor:'#18a058'},settings:{readOnlyInspection:false}};
+  const emit=(name,payload)=>channels.get(name)?.({},payload),config={platform,conversationType:'private',conversationKey:platform+':'+h.peer,configRevision:1,translation:{incoming:true,group:false,from:'auto',to:'zh',fontSize:16,fontColor:'#18a058'},settings:{readOnlyInspection:false,voiceEnabled:true,voiceAuto:true}};
   emit('free:voice:challenge',{challenge:'public-voice-challenge'});emit('free:chat:config',config);
   const tick=async()=>{await new Promise(setImmediate);for(const callback of [...timers.values()])callback();await new Promise(setImmediate);};
   const click=(element,trusted=true)=>element.listeners.get('click')({isTrusted:trusted,preventDefault(){},stopPropagation(){}});
   t.after(()=>channels.get('window:pagehide')?.());
-  return {...h,sent,invoked,emit,config,timers,tick,click,controls:()=>{const wrapper=h.row.children[0];return {wrapper,button:wrapper?.children[0],cancel:wrapper?.children[1],output:wrapper?.children[2]};}};
+  const remountVoice=row=>{const next=new Row({...row.attributes});Object.defineProperty(next,'__reactProps$fixture',{value:Object.getOwnPropertyDescriptor(row,'__reactProps$fixture').value});attachRow(next);row.isConnected=false;h.rows.push(next);return next;};
+  return {...h,sent,invoked,emit,config,timers,tick,click,remountVoice,controls:(row=h.row)=>{const wrapper=row.children[0];return {wrapper,button:wrapper?.children[0],cancel:wrapper?.children[1],output:wrapper?.children[2]};}};
 }
 
-test('隔离preload只有可信逐消息点击可触发native→HTTP桥，纯字号/颜色变更保留完成节点',async t=>{
-  const h=uiFixture(t),control=h.controls();assert.ok(control.button);assert.equal(h.calls.length,0);assert.equal(h.invoked.length,0);
+test('隔离preload只有可信逐消息点击可触发native→HTTP桥，contextOnly true→false纯字号/颜色变更保留完成节点',async t=>{
+  const h=uiFixture(t);h.emit('free:chat:config',{...h.config,contextOnly:true});const control=h.controls();assert.ok(control.button);assert.equal(h.calls.length,0);assert.equal(h.invoked.length,0);
   await h.click(control.button,false);assert.equal(h.invoked.length,0);assert.equal(h.calls.length,0);
   const running=h.click(control.button);for(let i=0;i<5;i++)await h.tick();await running;
   assert.equal(h.invoked.map(entry=>entry.name).join(','),'free:voice:begin,free:voice:transcribe');assert.equal(h.calls.filter(call=>call.type==='download').length,1);assert.equal(control.output.textContent,'原文：Public transcript\n译文：公开译文');
-  h.emit('free:chat:config',{...h.config,configRevision:2,translation:{...h.config.translation,fontSize:23,fontColor:'#123456'}});
+  h.emit('free:chat:config',{...h.config,contextOnly:false,configRevision:2,translation:{...h.config.translation,fontSize:23,fontColor:'#123456'}});
   assert.equal(h.controls().wrapper,control.wrapper);assert.equal(control.output.textContent,'原文：Public transcript\n译文：公开译文');assert.equal(control.output.style.fontSize,'23px');assert.equal(control.output.style.color,'#123456');assert.equal(h.invoked.length,2);
   const ready=h.sent.find(entry=>entry.name==='free:voice:ready').payload;
   h.emit('free:voice:clear',{...ready,challenge:'stale-challenge'});assert.match(control.output.textContent,/Public transcript/);
@@ -129,4 +131,125 @@ test('隔离preload文字结果保留缓存失败说明，服务在途切换语�
   const h=uiFixture(t,'whatsapp',{invoke:async()=>({transcript:'Fixture transcript',text:'Fixture translation',cacheSaved:false})});const control=h.controls(),running=h.click(control.button);for(let i=0;i<5;i++)await h.tick();await running;assert.match(control.output.textContent,/缓存保存失败/);
   let resolve;const pending=uiFixture(t,'whatsapp',{invoke:()=>new Promise(done=>{resolve=done;})}),old=pending.controls(),request=pending.click(old.button);for(let i=0;i<5;i++)await pending.tick();
   pending.emit('free:chat:config',{...pending.config,configRevision:2,translation:{...pending.config.translation,to:'en'}});resolve({transcript:'old',text:'old translation'});await request;assert.equal(old.wrapper.isConnected,false);assert.equal(pending.controls().output.textContent,'');assert.equal(pending.sent.some(entry=>entry.name==='free:voice:cancel'),true);
+});
+
+test('双WA新来原生语音事件才自动处理，初始历史/旧媒体晚挂载/己方/离线均不自动上传',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
+    const h=uiFixture(t,platform);assert.equal(h.invoked.length,0,'initial history stays manual');
+    h.addVoice({fresh:false});h.addVoice({self:true});h.socket.hasSynced=false;h.addVoice();h.socket.hasSynced=true;
+    for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,0);
+    const fresh=h.addVoice();for(let i=0;i<8;i++)await h.tick();
+    assert.deepEqual(h.invoked.map(x=>x.name),['free:voice:begin','free:voice:transcribe']);
+    assert.ok(h.invoked.every(x=>x.payload.automatic===true));assert.match(h.controls(fresh.row).output.textContent,/公开译文/);
+    for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,2,'stable scans do not upload again');
+    assert.equal(h.calls.filter(x=>x.type==='download').length,1);
+  });
+});
+
+test('原生自动到达身份跨DOM重挂保持，历史不能伪装automatic开始，缺事件合同只保留手动',()=>{
+  for(const platform of ['whatsapp','whatsapp-pure']){
+    const h=fixture(platform),first=h.command('scan',undefined,true).items[0];assert.equal(first.isNew,false);
+    assert.equal(h.command('start',first.anchor,true).state,'unavailable');assert.equal(h.calls.length,0);
+    const fresh=h.addVoice(),admitted=h.command('scan',undefined,true).items.find(x=>x.self===false&&x.isNew);assert.ok(admitted);
+    const copy=new Row({...fresh.row.attributes});Object.defineProperty(copy,'__reactProps$fixture',{value:{msg:fresh.message}});fresh.row.isConnected=false;h.rows.push(copy);
+    const remounted=h.command('scan',undefined,true).items.find(x=>x.identity===admitted.identity);assert.ok(remounted);assert.notEqual(remounted.anchor,admitted.anchor);assert.equal(remounted.isNew,true);
+    h.command('disable');assert.equal(h.listeners.size,0);assert.equal(h.socketListeners.size,0);
+    delete h.messages.on;const manual=h.command('scan',undefined,true);assert.equal(manual.automaticReady,false);assert.ok(manual.items.length>0);assert.ok(manual.items.every(x=>!x.isNew));
+  }
+});
+
+test('TGK原生frontier/date/self确定新语音；旧音频晚加载及缺基线不自动',()=>{
+  const h=fixture('telegram-k');h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:h.rows.map(row=>({messageId:String(row.message.mid),self:row.message.pFlags.out===true,timestamp:row.message.date}))})};
+  const initial=h.command('scan',undefined,true);assert.equal(initial.automaticReady,true);assert.equal(initial.items[0].isNew,false);
+  const old=h.addVoice({timestamp:Math.floor(Date.now()/1000)-1000});old.message.mid=41;old.row.setAttribute('data-mid','41');
+  h.addVoice({self:true});const fresh=h.addVoice();const next=h.command('scan',undefined,true);
+  assert.equal(next.items.filter(x=>x.isNew).length,1);assert.equal(next.items.find(x=>x.isNew).self,false);
+  assert.equal(next.items.find(x=>x.anchor===fresh.row.getAttribute('data-free-voice-anchor')).isNew,true);
+  h.command('disable');delete h.window[Symbol.for('flyme.telegram.context.v1')];const unavailable=h.command('scan',undefined,true);assert.equal(unavailable.automaticReady,false);assert.ok(unavailable.items.every(x=>!x.isNew));
+});
+
+test('语音独立配置立即停用、停止轮询；旧文字payload不能复活，重新开启以旧语音为历史',async t=>{
+  const h=uiFixture(t);h.emit('free:voice:config',{enabled:false,automatic:true});assert.equal(h.row.children.length,0);assert.equal(h.timers.size,0);assert.equal(h.listeners.size,0);
+  h.emit('free:chat:config',{...h.config,configRevision:2});await h.tick();assert.equal(h.row.children.length,0,'stale chat flags do not override dedicated voice state');
+  h.addVoice();h.emit('free:voice:config',{enabled:true,automatic:true});for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,0,'messages mounted while disabled become history');
+  assert.ok(h.controls().button);const fresh=h.addVoice();for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/公开译文/);
+});
+
+test('自动语音失败不循环请求，手动重试保持显式；关闭文字自动翻译只停auto不禁manual',async t=>{
+  let fail=true;const h=uiFixture(t,'whatsapp',{invoke:async()=>{if(fail)throw Error('Public ASR unavailable');return{transcript:'Public retry',text:'公开重试',cacheSaved:true};}}),fresh=h.addVoice();
+  for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/Public ASR unavailable/);
+  for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(x=>x.name==='free:voice:transcribe').length,1);
+  fail=false;h.click(h.controls(fresh.row).button);for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/公开重试/);assert.equal(h.invoked.at(-1).payload.automatic,undefined);
+  h.emit('free:chat:config',{...h.config,configRevision:2,translation:{...h.config.translation,incoming:false}});const next=h.addVoice();for(let i=0;i<5;i++)await h.tick();const before=h.invoked.length;
+  h.click(h.controls(next.row).button);for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.length,before+2);assert.equal(h.invoked.at(-1).payload.automatic,undefined);
+});
+
+test('自动基线不可信明确上报且保留手动按钮；恢复连接不把既有语音补传',async t=>{
+  const h=uiFixture(t);delete h.messages.on;await h.tick();
+  assert.equal(h.sent.at(-1).payload.state,'unavailable');assert.equal(h.sent.at(-1).payload.reason,'new-voice-unconfirmed');
+  assert.match(h.controls().button.title,/自动识别暂不可用/);assert.equal(h.controls().button.disabled,false);
+  const old=h.addVoice();for(let i=0;i<3;i++)await h.tick();assert.equal(h.invoked.length,0);
+  h.messages.on=(event,callback)=>h.listeners.set(event,callback);for(let i=0;i<3;i++)await h.tick();assert.equal(h.invoked.length,0);
+  h.click(h.controls(old.row).button);for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(old.row).output.textContent,/公开译文/);
+  assert.equal(h.invoked.at(-1).payload.automatic,undefined);
+});
+
+test('自动语音顺序排队、可取消单条；完成后DOM重挂不重复上传，关闭语音拒绝迟到结果',async t=>{
+  const pending=[];const h=uiFixture(t,'whatsapp',{invoke:()=>new Promise(resolve=>pending.push(resolve))});
+  const first=h.addVoice(),second=h.addVoice();for(let i=0;i<5;i++)await h.tick();
+  assert.equal(pending.length,1);assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1);
+  assert.match(h.controls(second.row).output.textContent,/等待/);h.click(h.controls(second.row).cancel);
+  assert.match(h.controls(second.row).output.textContent,/已取消/);assert.equal(h.controls(second.row).button.disabled,false);
+  pending.shift()({transcript:'First public voice',text:'第一条公开译文'});for(let i=0;i<5;i++)await h.tick();
+  assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1,'queued cancellation never begins its upload');
+  const remounted=h.remountVoice(first.row);for(let i=0;i<4;i++)await h.tick();
+  assert.match(h.controls(remounted).output.textContent,/第一条公开译文/);assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1);
+  const third=h.addVoice();for(let i=0;i<5;i++)await h.tick();assert.equal(pending.length,1);assert.equal(h.controls(third.row).button.disabled,true);
+  h.emit('free:voice:config',{enabled:false,automatic:true});assert.equal(h.row.children.length,0);assert.equal(h.controls(third.row).wrapper,undefined);
+  const cancellation=h.sent.findLast(x=>x.name==='free:voice:cancel');assert.equal(cancellation.payload.automatic,true);
+  pending.shift()({transcript:'Late result',text:'不应显示的旧结果'});for(let i=0;i<3;i++)await h.tick();assert.equal(h.controls(third.row).wrapper,undefined);
+});
+
+test('配置代次变化清理等待状态，明确保留重试；同会话外观变化不重新自动上传',async t=>{
+  let finish;const h=uiFixture(t,'whatsapp',{invoke:()=>new Promise(resolve=>{finish=resolve;})}),first=h.addVoice(),second=h.addVoice();
+  for(let i=0;i<5;i++)await h.tick();assert.match(h.controls(second.row).output.textContent,/等待/);
+  h.emit('free:chat:config',{...h.config,configRevision:2});
+  assert.equal(h.controls(second.row).button.disabled,false);assert.equal(h.controls(second.row).cancel.hidden,true);assert.match(h.controls(second.row).output.textContent,/已取消/);
+  assert.match(h.controls(first.row).output.textContent,/已取消/);finish({transcript:'Late original',text:'Old result'});
+  for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1);assert.doesNotMatch(h.controls(first.row).output.textContent,/Old result/);
+});
+
+test('只改音频服务而开关未变也建立新语音配置代次，取消排队且不回放历史',async t=>{
+  let finish;const h=uiFixture(t,'whatsapp',{invoke:()=>new Promise(resolve=>{finish=resolve;})});
+  h.emit('free:voice:config',{enabled:true,automatic:true});const first=h.addVoice(),second=h.addVoice();
+  for(let i=0;i<5;i++)await h.tick();assert.match(h.controls(second.row).output.textContent,/等待/);const previous=h.controls(first.row).wrapper;
+  h.emit('free:voice:config',{enabled:true,automatic:true});assert.equal(previous.isConnected,false);assert.equal(h.controls(first.row).output.textContent,'');assert.equal(h.controls(second.row).button.disabled,false);
+  finish({transcript:'old configuration',text:'旧配置结果'});for(let i=0;i<5;i++)await h.tick();
+  assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1);assert.equal(h.controls(first.row).output.textContent,'');assert.equal(h.controls(second.row).output.textContent,'');
+});
+
+test('自动语音要求生产配置明确会话类型，缺少或unknown时保持手动，不用后缀猜测',async t=>{
+  for(const conversationType of [undefined,'unknown']){
+    const h=uiFixture(t);h.emit('free:chat:config',{...h.config,configRevision:2,conversationType});const fresh=h.addVoice();
+    for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,0);assert.equal(h.controls(fresh.row).button.disabled,false);
+    h.click(h.controls(fresh.row).button);for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.at(-1).payload.automatic,undefined);
+  }
+});
+
+test('TGK文字先出现的较高ID不吞掉随后挂载的较低ID新语音，初始历史边界保持固定',()=>{
+  const h=fixture('telegram-k'),now=Math.floor(Date.now()/1000);let metadata=[];
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};
+  h.command('scan',undefined,true);metadata=[{messageId:'102',self:false,timestamp:now}];h.command('scan',undefined,true);
+  const fresh=h.addVoice();assert.equal(fresh.message.mid,101);metadata.push({messageId:'101',self:false,timestamp:now});
+  const item=h.command('scan',undefined,true).items.find(item=>item.anchor===fresh.row.getAttribute('data-free-voice-anchor'));
+  assert.equal(item.isNew,true);assert.equal(h.window[Symbol.for('free.rebuild.voice.v1')].telegramFrontier,42);assert.equal(h.calls.length,0);
+});
+
+test('语音去重到有界容量时明确报告上限，停止自动上传但手动点击仍可处理',async t=>{
+  const h=uiFixture(t),state=h.window[Symbol.for('free.rebuild.voice.v1')];
+  for(let i=state.identities.size;i<10000;i++)state.identities.set('public-old-'+i,{identity:randomUUID(),isNew:false});
+  const fresh=h.addVoice();for(let i=0;i<4;i++)await h.tick();
+  assert.equal(state.identities.size,10000);assert.equal(h.invoked.length,0);assert.equal(h.sent.at(-1).payload.state,'unavailable');assert.equal(h.sent.at(-1).payload.reason,'voice-history-limit');
+  assert.match(h.controls(fresh.row).button.title,/已达上限/);assert.equal(h.controls(fresh.row).button.disabled,false);
+  h.click(h.controls(fresh.row).button);for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/公开译文/);assert.equal(h.invoked.at(-1).payload.automatic,undefined);
 });

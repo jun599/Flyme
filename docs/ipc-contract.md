@@ -274,25 +274,31 @@ contenteditable替换走内部`free:chat:insert-text({commandId,pageToken,conver
 
 这是固定公开原生合同的现代适配，不是执行原包远程helper。原版汇总未读算法、当前只读未读角标和新增可靠到达是三条不同证据；Node/精确原点fixture通过不证明真实后台arrival、真实OS通知或其他平台合同成立。
 
-## 手动附件附言（0.1.7）
+## 手动附件附言（2026-11-08 更新）
 
-独立`caption-preload`装入普通/纯净WA及TG K/Z主frame。WA共享`sendToChat`在所有检查前原样旁路`options.forwardedFromWeb===true`的原生转发及无/空白caption；不修改已有消息的附言、不进入翻译或重试。手动只认当前原生AttachMediaCollection内关联的Prep；真实点击/非输入法重复Enter捕获该批model、caption、mediaPrep、原附件和目标，后续绑定不只靠5秒时间戳。新非空批次必须与捕获批次一致，原生合法清空活动集合不取消已确认的调用；搜索等无关input仅在绑定对象实际变化时取消。TGK固定`manager/appMessagesManager/sendGrouped`保留5秒手势合同；不接任务媒体低层提交。最多50个待处理原生请求，单项45秒超时，失败不重试、不退回原文、不继续原方法。
+独立`caption-preload`装入普通/纯净WA及TG K/Z主frame。WA在已确认ATTACH预览的真实发送手势之前处理附言；普通文字的prepare、回填与最终发送明确排除该预览。捕获同批models、caption、mediaPrep、原附件、目标、owner/Socket及配置；异步翻译完成前阻止原事件，保留原生预览，失败在不改变编辑器布局的状态浮层显示原因。同批相同附言仅翻译一次，不读取、复制或重新编码图片/视频，不为此手动路径新增格式、文件大小或50项限制；支持范围由原生网站决定。
+
+全部附言准备完成且原预览/配置/附件仍一致，才重放同一发送按钮一次。`AttachMedia.sendToChat`和已确认的`WAWebSendHdImagePair.sendHdImagePair`同步消费同模型/childPrep/source的批准，只替换原options.caption，保留原receiver、参数、媒体和原Promise。共享Prep不再安装WA异步hook；原生转发始终透传。手动非空附言需要保护却没有批准时明确阻断，不把它改成普通文字发送。已交原生意图的批次可跨正常UI切换或关闭翻译继续原目标，不因原站先关闭预览而误丢；实际owner、Socket代次、模型/原附件或原生入口变化仍拒绝。
+
+翻译请求45秒超时保留预览，不自动重试。原生意图45秒未结算仅报告结果未明并移出强批次Set，精确批准留在WeakMap；关闭功能后必要的两个薄hook及Socket监听保留到迟到调用结算或pagehide dispose，避免晚调用绕过译文/禁中文。无轮询、自动补发或超时撤回声明。`caption-prepare-failed`、`caption-native-not-submitted`、`caption-native-uncertain`经现有blocked-send映射固定提示，不把网页动态错误或附言正文放入页面消息/诊断日志。
+
+TGK固定`manager/appMessagesManager/sendGrouped`保留原5秒手势合同，不接任务媒体低层提交；其最多50个待处理原生请求和单项45秒超时不外推到WA预览批次。失败不重试、不退回原文。
 
 TG Z 单独依据公开 Web A 的 AttachmentModal/Tiptap 原生合同：在预览发送按钮、对应原生快捷键、正文外 Enter 和静默/定时发送菜单的真实用户手势处先拦截。首次中文仅请求上述有限翻译桥，并通过原生 editor.commands.setContent(...,{emitUpdate:true}) 回填；第二次独立手势才交回原生操作。不包装底层 sendMessage，也不提前调用发送后再尝试恢复附件。翻译关闭时禁止中文仍独立生效；原生 owner/对象/文档/附件/配置变化使在途及已回填批准失效，可信用户编辑撤销旧批准，失败保留原附言。
 
 `free:chat:caption`仅接受`{pageToken,configRevision,requestId,conversationId,conversationKey,conversationType,text}`，text最多12000字符。宿主核当前选中账号、来源主frame/token/配置、稳定附件目标和群策略，按`to → outgoingTo`经outgoing翻译队列返回`{text,translated,skipped?}`；不接受服务地址、模型、密钥或文件。跳过规则不绕过禁止中文。`free:chat:caption-cancel({pageToken,requestId})`只取消所属在途翻译。
 
-原生hook在译后、调用前同步复核同一options/caption、目标、原生对象及登录epoch/槽位，再替换caption并仅调用一次原方法。人工编辑、页面/owner/配置变化或取消拒绝旧请求，桥内保留原附件引用与附言；TGK user_auth/account_switched/logging_out及WA Socket代次均使旧意图失效。等价配置重发按pageToken/configRevision接收，不丢响应；具体服务错误进入现有桌面blocked提示并继续reject，下一次请求清除旧提示。原方法已进入后不承诺撤回。WA原生父组件可能已关闭预览，本门控不是onSendMedia前置的完整相册事务，不承诺失败后预览仍打开；没有新增独立caption预览/逐附件编辑界面，API完成不等于附件送达。[2026-11-05检查](wa-native-forward-20261105.md)。
+TGK原生hook在译后、调用前同步复核同一options/caption、目标、原生对象及登录epoch/槽位；user_auth/account_switched/logging_out使旧意图失效。等价配置按pageToken/configRevision接收。WA上述前置事务不修改原站媒体编辑器内部状态，翻译失败时原生发送尚未启动；交回原站后的失败或未明不冒称撤回或已送达。没有新增独立附言编辑界面，API完成或DOM草稿清空均不等于媒体送达。[旧版低层hook历史](wa-native-forward-20261105.md)、[本轮修复](wa-media-caption-20261108.md)。
 
 ## 逐消息语音翻译
 
-`VoiceBridge`独立注册两种WA及TGK/Z，只接受对应精确来源的主frame；TGK要求`/k`，TGZ宿主接受官方`/a`或旧`/z`入口，当前固定提取器只启用已匹配的`/a`部署。readonly、非当前账号、关闭/删除view均拒绝。宿主dom-ready发`free:voice:challenge({challenge})`，preload用`free:voice:ready({pageToken,challenge})`建立独立页能力；导航/销毁废弃旧nonce。`free:voice:status`只报`{pageToken,challenge,state:'ready'|'unavailable'|'paused',reason,count}`，count上限100，不含音频或文字；TGZ另有`native-module-loading/unsupported-native-build`原因。ready不代表已调用API或真实音频验收成功。
+`VoiceBridge`独立注册两种WA及TGK/Z，只接受对应精确来源的主frame；TGK要求`/k`，TGZ宿主接受官方`/a`或旧`/z`入口，当前固定提取器只启用已匹配的`/a`部署。readonly、关闭/删除view均拒绝；手动操作还要求当前选中账号，自动操作可属于仍挂载的后台账号。宿主dom-ready发`free:voice:challenge({challenge})`，preload用`free:voice:ready({pageToken,challenge})`建立独立页能力；导航/销毁废弃旧nonce。`free:voice:status`只报`{pageToken,challenge,state:'ready'|'unavailable'|'paused',reason,count}`，count上限100，不含音频或文字；`new-voice-unconfirmed`表示不能可靠判断新来信，仍可手动处理。TGZ另有`native-module-loading/unsupported-native-build`原因。ready不代表已调用API或真实音频验收成功。
 
-公共能力字段为`{pageToken,challenge,configRevision,conversationId,conversationKey,anchor}`。anchor是本页生成、绑定当前真实原生消息对象和气泡的随机值；不能用于选择文件或其他联系人。每条操作如下：
+公共能力字段为`{pageToken,challenge,configRevision,conversationId,conversationKey,anchor,automatic?}`，省略`automatic`等同手动。anchor是本页生成、绑定当前真实原生消息对象和气泡的随机值；不能用于选择文件或其他联系人。自动操作须满足有效的账号／聊天自动翻译和群频道策略。每条操作如下：
 
-- `free:voice:begin(common)`：仅可信逐消息按钮点击调用；宿主核当前页、选中账号、对象、配置修订及已有contextPolicy，独立audioModel为空先拒绝，不读取或上传音频。返回`{requestId}`，新任务取消同账号旧任务。
+- `free:voice:begin(common)`：由可信逐消息按钮点击或下面的新语音识别流程调用；宿主核当前页、对象、配置修订及已有contextPolicy。语音开关关闭、独立audioModel或服务地址为空先拒绝，不读取或上传音频。返回`{requestId}`，新任务取消同账号旧任务。
 - page-world固定callee为WA消息模型`downloadMedia`及原生Blob缓存/forceToBlob、TGK已绑定document的`appDownloadManager.downloadMedia({media:doc})`，或下述TGZ精确ESM下载。消息/对象/气泡不一致、声明大小未知或超25,000,000字节、模块不匹配均不提供假可用入口；不接受网页提交的URL、路径、脚本或下载模块名称。
-- `free:voice:transcribe({...common,requestId,data:Uint8Array,mimeType})`：精确字段、白名单MIME与非空二进制再次校验，上限25,000,000字节；guest不得额外指定模型、endpoint、密钥或文件路径。宿主从自己的settings.ai地址/加密密钥和settings.audioModel调用音频客户端，再按当前文字服务/语言翻译。返回`{transcript,text,cached,cacheSaved}`，失败是固定脱敏错误的rejected Promise，不自动重试。
+- `free:voice:transcribe({...common,requestId,data:Uint8Array,mimeType})`：精确字段、白名单MIME与非空二进制再次校验，上限25,000,000字节；guest不得额外指定模型、endpoint、密钥或文件路径。宿主从`Store.voiceService()`解析独立语音配置，再按当前文字服务／语言翻译。返回`{transcript,text,cached,cacheSaved,cacheErrorCode?}`，失败是固定脱敏错误的rejected Promise，不自动重试。
 - `free:voice:cancel({...common,requestId})`：取消对应本页任务，停止后续API并拒绝晚回显。WA/TGK不调用未经证实的共享下载取消器；TGZ只用本次progress callback请求原生取消。取消不证明网络已停止，尤其worker未初始化时的排队请求仍可能晚到；旧Blob不能继续上传/显示，旧progress也不能取消后来重试的新任务。
 
 TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享`/a/assets/InputText-uDC29-rO.js`的路径、字节数和自有元数据表SHA-256；公开资源fetch不带Cookies、拒绝重定向并有10秒abort。随后在主世界import网页已用的同一规范化URL，不加query/fragment或建立第二份模块状态；未知部署明确不可用。运行时不读output/evidence/sourcemap，也不打包网页或原厂代码。
@@ -303,7 +309,11 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 
 `voice-cache.json`用既有TranslationCache保存文字：audio→transcript桶按音频hash和转写服务/模型身份取转写，正常语言桶再按文字服务身份取译文；该缓存不写原音频、API地址或凭据，服务身份只以hash入键。转写成功而文字翻译失败仍缓存转写，用户手动重试不二次调用转写API。缓存保存失败保留当前结果和内存文字并返回cacheSaved:false；损坏缓存保留原件并明确报错，不能静默置空。纯fontSize/fontColor变化只重设完成节点样式，不清结果或再次调用。清缓存成功后宿主另发`free:voice:clear({pageToken,challenge})`清自有语音结果，旧nonce无效；持久清空失败不清旧结果。
 
-页面、账号、原生消息/媒体、对象或服务配置变化使在途任务失效；每个异步边界及回气泡前复核。历史/来信自动上传规则未确证，当前不自动上传。原生接口匹配、真实音频解密/下载、自购模型权限/额度和实际转写质量仍需各自验收；本协议不包含媒体发送、通话或附言翻译。
+页面、原生消息／媒体、聊天对象或服务配置变化使在途任务失效；每个异步边界及回气泡前复核。仅切换宿主选中账号取消旧手动任务，后台账号的有效自动任务继续。WA自动处理要求原生消息集合`add`、`isNewMsg`、非己方和已同步连接；TG K/Z要求原生消息序号前沿、时间及本人标记。首次扫描、换聊天、重新开启语音都建立历史基线；旧消息挂载、己方消息和无法确认的新旧消息不自动上传。DOM重挂复用同一消息操作状态，失败只提供手动重试，不自动循环请求。
+
+独立语音设置为`settings.voice={enabled,reuseTranslation,endpoint,audioModel,apiKeyEncrypted}`。默认关闭；复用模式只取已保存`settings.translation`的OpenAI兼容地址／密钥，与文字provider/model不同步；也可保存独立语音地址／密钥。公开快照只含`hasApiKey`。旧`audioModel`及AI服务迁移保留，但不会自动开启新上传行为。语音配置变化通过独立`free:voice:config({enabled,automatic:true})`通知guest并取消旧语音任务，不改变文字配置代次或队列。`testVoice()`只读取内置4秒公开WAV并返回`{transcript,elapsedMs}`；`voiceModels()`读取已保存语音服务的模型列表，不保证列表中的全部模型支持转写。二者均拒绝配置变化后的迟到结果；测试允许语音开关关闭，但仍需要有效服务地址／模型。
+
+语音API独立并发1，最多16个在途任务元数据；活跃音频最多25 MB，等待音频合计最多25 MB，取消立即释放。语音缓存复用异步AtomicWriter，退出等待写入清理；不占文字ChatBridge队列或同步写盘。原生接口匹配、真实音频解密／下载、自购模型权限／额度和实际转写质量仍需各自验收；本协议不包含媒体发送、通话或附言翻译。
 
 ## 本地群发与定时任务
 

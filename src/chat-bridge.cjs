@@ -18,6 +18,9 @@ const BLOCKED_SEND_MESSAGES=Object.freeze({
   'translation-unavailable':'翻译服务未就绪，发送已暂停；请检查服务设置，原文未发送。',
   'chinese-prohibited':'文本含汉字，已阻止发送；请修改内容或关闭“禁止发中文”。',
   'caption-protection-unavailable':'附件发送保护尚未就绪，已阻止本次发送；请等待页面完成后重试。',
+  'caption-prepare-failed':'附件附言处理未完成，未发送；请查看媒体预览中的原因，原附件和附言已保留。',
+  'caption-native-not-submitted':'附件在交给原生发送前校验失败，未提交；请重新核对附件、账号和聊天对象。',
+  'caption-native-uncertain':'原生附件发送失败或结果未明；请先核对聊天记录，不要直接重复发送。',
   'preparation-failed':'发送准备未完成，草稿已保留；请检查聊天对象、账号和翻译设置后重试。'
 });
 const CHINESE_SYMBOLS=Object.freeze({'！':'!','（':'(','）':')','【':'[','】':']','：':':','；':';','“':'"','”':'"','，':',','。':'.','？':'?'});
@@ -30,8 +33,8 @@ const nativeStagedPlatform=platform=>['whatsapp','whatsapp-pure','telegram-k','t
 
 // 可信主窗口与隔离聊天 preload 之间的有限消息协议。
 class ChatBridge {
-  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),onMessage=()=>{},onUnread=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
-    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,onMessage,onUnread,onSmartReply,getScenePosition,onScenePosition});
+  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),getVoiceSettings=()=>({voiceEnabled:false,voiceAuto:false}),onMessage=()=>{},onUnread=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
+    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,getVoiceSettings,onMessage,onUnread,onSmartReply,getScenePosition,onScenePosition});
     this.getTranslation=getTranslation??((id)=>getAccount(id).translation);
     this.pending=new Map();this.commands=new Map();this.cache=new Map();this.inflight=new Map();this.supersededIncoming=new WeakSet();this.nativeEditing=new WeakSet();
     this.cacheWriter=cacheFile?new AtomicWriter(path.dirname(path.resolve(cacheFile))):null;
@@ -239,7 +242,7 @@ class ChatBridge {
     const account=this.getAccount(record.id);
     record.chatConfigRevision=(record.chatConfigRevision??0)+1;
     const conversationTypes=Object.fromEntries(Object.entries(account.chatSettings??{}).map(([id,value])=>[id,value.kind]));
-    record.view.webContents.send('free:chat:config',{pageToken:record.pageToken,platform:account.platform,translation:this.getTranslation(record.id,record.context?.conversationId),settings:{...this.getSettings(),doubleInput:this.doubleInputEnabled(record),scenePosition:this.getScenePosition(record.id)},conversationTypes,conversationKey:record.context?.conversationKey??'',serviceReady:this.serviceReady(record),serviceProvider:this.getService(record.id,record.context?.conversationId).provider,customSelectors:account.chatSelectors,configRevision:record.chatConfigRevision,contextOnly});
+    record.view.webContents.send('free:chat:config',{pageToken:record.pageToken,platform:account.platform,translation:this.getTranslation(record.id,record.context?.conversationId),settings:{...this.getSettings(),...this.getVoiceSettings(),doubleInput:this.doubleInputEnabled(record),scenePosition:this.getScenePosition(record.id)},conversationTypes,conversationType:this.effectiveConversationType(record),conversationKey:record.context?.conversationKey??'',serviceReady:this.serviceReady(record),serviceProvider:this.getService(record.id,record.context?.conversationId).provider,customSelectors:account.chatSelectors,configRevision:record.chatConfigRevision,contextOnly});
   }
   update(id) {
     this.cache.clear();
@@ -336,12 +339,15 @@ class ChatBridge {
     if(!['whatsapp','whatsapp-pure'].includes(platform)||payload.sourceKind!==undefined&&!native||!native&&payload.star!==true||!waConversation(id)||payload.sourceConversationKey!==platform+':'+id||payload.sourceConversationType!==(id.endsWith('@g.us')?'group':id.endsWith('@newsletter')?'channel':'private'))throw new Error('消息来源未确认');
     return {conversationId:id,conversationKey:payload.sourceConversationKey,conversationType:payload.sourceConversationType,...(native?{nativeSource:true}:{starredSource:true})};
   }
+  effectiveConversationType(record) {
+    const context=record.context,override=this.getAccount(record.id).chatSettings?.[context?.conversationId]?.kind;
+    return context?.conversationType==='unknown'&&override&&override!=='unknown'?override:context?.conversationType??'unknown';
+  }
   contextPolicy(record,payload) {
     const context=record.context;
     if (!context?.conversationId||!context.conversationKey) throw new Error('请先进入可识别的聊天会话');
     if (payload?.conversationKey!==context.conversationKey||payload.conversationId!==context.conversationId) throw new Error('聊天对象已变化，请重新操作');
-    const override=this.getAccount(record.id).chatSettings?.[context.conversationId]?.kind;
-    const kind=context.conversationType==='unknown'&&override&&override!=='unknown'?override:context.conversationType;
+    const kind=this.effectiveConversationType(record);
     if (!kind||kind==='unknown') throw new Error('无法确认会话类型，请先明确是私聊还是群聊');
     const translation=this.getTranslation(record.id,context.conversationId);
     if (['group','channel'].includes(kind)&&!translation.group) throw new Error('此会话为群组/频道，群组翻译尚未开启');

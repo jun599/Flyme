@@ -63,3 +63,28 @@ test('独立工具在服务边界拒绝目标auto、无效源语言及未配置�
   h.scope.store.state.settings.translation={provider:'none'};await assert.rejects(h.scope.translateTool({text:'Public',from:'en',to:'zh'}),/配置翻译服务/);
   h.scope.readOnlyInspection=true;await assert.rejects(h.scope.translateTool({text:'Public',from:'en',to:'zh'}),/只读/);assert.equal(fetches,0);
 });
+
+test('生产语音测试读取已保存独立服务，关闭时允许显式测试；旧配置迟到结果丢弃且与文字配置互不干扰',async()=>{
+  const h=harness();let voice={enabled:false,endpoint:'https://audio.invalid/v1',apiKeyEncrypted:'public-cipher-fixture',audioModel:'public-audio-model'},release;
+  h.scope.store.voiceService=()=>voice;
+  const operation=h.scope.withVoiceService(config=>{assert.equal(config.audioModel,'public-audio-model');return new Promise(resolve=>{release=resolve;});});
+  h.scope.store.state.settings.translation.model='different-text-model';release({transcript:'Public transcription'});assert.equal((await operation).transcript,'Public transcription');
+  const stale=h.scope.withVoiceService(()=>new Promise(resolve=>{release=resolve;}));voice={...voice,audioModel:'changed-audio-model'};release({transcript:'Old public transcript'});await assert.rejects(stale,/语音服务配置已变化.*丢弃/);
+  voice={...voice,audioModel:''};await assert.rejects(h.scope.withVoiceService(()=>assert.fail('Missing ASR model must not request')),/保存有效/);assert.equal((await h.scope.withVoiceService(async()=>({models:['public-model']}),false)).models[0],'public-model');
+  h.scope.readOnlyInspection=true;await assert.rejects(h.scope.withVoiceService(()=>assert.fail('Inspection must not request'),false),/只读/);
+});
+
+test('生产ChatBridge文字设置不包含语音配置；仅语音改动通知独立桥，不撤销文字任务',()=>{
+  const {settingsConfig,DEFAULT_SETTINGS}=require('../src/core.cjs'),h=harness();
+  const line=source.split(/\r?\n/).find(value=>value.includes('chatBridge=new ChatBridge('));
+  const callbacks={...h.scope,ipcMain:{},views:new Map(),path:require('node:path'),dataDir:'public-fixture',ChatBridge:function(config){this.config=config;},accountById:()=>{},startupLocale:'zh-CN',metadataInspection:false,onNewMessage:()=>{},onNativeUnread:()=>{},actions:{},win:{isDestroyed:()=>true},reportView:()=>{}};
+  vm.runInNewContext('let chatBridge;'+line+';globalThis.callbacks=chatBridge.config;',callbacks);
+  assert.equal(Object.hasOwn(callbacks.callbacks.getSettings(),'voice'),false);assert.equal(Object.hasOwn(callbacks.callbacks.getSettings(),'audioModel'),false);
+  const changed=[],store={state:{settings:structuredClone(DEFAULT_SETTINGS)},voiceService(){const voice=this.state.settings.voice;return{...voice};},commit(value){this.state=value;}};
+  const actionScope={store,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme:()=>{},applyMessageNoticeMode:()=>{},telegramLocalization:null,voiceBridge:{update:()=>changed.push('voice')},chatBridge:{update:()=>changed.push('text')},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
+  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setMessageNotice:',start);
+  vm.runInNewContext('globalThis.save=({'+source.slice(start,end)+'}).saveSettings;',actionScope);
+  const before=JSON.stringify(store.state.settings.translation);actionScope.save({voice:{enabled:true,reuseTranslation:false,endpoint:'https://audio.invalid/v1',audioModel:'public-audio-model',apiKey:'public-test-key'}});
+  assert.deepEqual(changed,['voice']);assert.equal(JSON.stringify(store.state.settings.translation),before);
+  actionScope.save({voice:{audioModel:'public-audio-model'}});assert.deepEqual(changed,['voice']);
+});

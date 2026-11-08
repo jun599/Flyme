@@ -75,7 +75,17 @@ async function main() {
   const page=await until(()=>contexts.flatMap(c=>c.pages()).find(p=>p.url().endsWith('/renderer/index.html')));
   hostPage=page;
   async function setQuickbar(open) {if(await page.locator('#toggle-translation-quickbar').getAttribute('aria-expanded')!==String(open))await page.locator('#toggle-translation-quickbar').click();}
-  async function currentMenuAction(selector) {const id=(await page.evaluate(()=>window.free.invoke('getState'))).selectedId;await page.locator(`[data-select-account="${id}"] .account-tab-name`).click({button:'right'});if(!await page.locator(selector).isVisible())await page.locator('#menu-local-more').click();await page.locator(selector).click();}
+  async function currentMenuAction(selector) {
+    const id=(await page.evaluate(()=>window.free.invoke('getState'))).selectedId;
+    await page.locator(`[data-select-account="${id}"] .account-tab-name`).click({button:'right'});
+    // The menu is populated after native capture/decode. An immediate isVisible
+    // check confuses that pending work with a hidden submenu, and masks capture
+    // errors behind a misleading timeout for #menu-local-more.
+    await page.waitForFunction(()=>{const menu=document.querySelector('#account-context-menu'),toast=document.querySelector('#toast');return !menu.hidden&&menu.childElementCount>0||!contextMenu&&!toast.hidden&&toast.classList.contains('error');});
+    if(!await page.locator('#account-context-menu').isVisible())throw Error('打开账号菜单失败：'+await page.locator('#toast').innerText());
+    if(!await page.locator(selector).isVisible())await page.locator('#menu-local-more').click();
+    await page.locator(selector).click();
+  }
   async function setManualPanel(open) {if(await page.locator('#translation-panel').isVisible()===open)return;if(open)await currentMenuAction('#menu-manual-translation');else await page.locator('#translation-panel-close').click();}
   page.on('pageerror',error=>errors.push(error.message));
   await page.getByTestId('platform-demo').waitFor();

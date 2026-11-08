@@ -9,7 +9,7 @@ function harness(t,platform='whatsapp',callbacks={}) {
   const contents=new EventEmitter(),sent=[];contents.isDestroyed=()=>false;contents.mainFrame={url:platform==='telegram-k'?'https://web.telegram.org/k/':platform==='telegram-z'?'https://web.telegram.org/a/':'https://web.whatsapp.com/'};contents.send=(name,payload)=>sent.push({name,payload});
   const context={conversationId:'123456789@lid',conversationKey:platform+':123456789@lid',conversationType:'private'};
   const record={id:'public-account',view:{webContents:contents},chatConfigRevision:1,context},account={id:record.id,platform,isOff:false},views=new Map([[record.id,record]]);
-  const config={endpoint:'https://api.example.test/v1',apiKeyEncrypted:'encrypted-fixture',audioModel:'gpt-transcribe'},translation={from:'auto',to:'zh',fontSize:16,fontColor:'#18a058'},calls=[];
+  const config={enabled:true,endpoint:'https://api.example.test/v1',apiKeyEncrypted:'encrypted-fixture',audioModel:'gpt-transcribe'},translation={incoming:true,outgoing:true,from:'auto',to:'zh',fontSize:16,fontColor:'#18a058'},calls=[];
   let selected=record.id,readOnly=false,serviceIdentity='fixture-translation-service';
   const bridge=new VoiceBridge({ipcMain,views,cacheFile:callbacks.cacheFile,getAccount:()=>account,getSelectedId:()=>selected,isReadOnly:()=>readOnly,getConfig:()=>config,getTranslation:()=>translation,getTranslationIdentity:()=>serviceIdentity,
     verifyContext:(r,p)=>{if(r.context.conversationId!==p.conversationId||r.context.conversationKey!==p.conversationKey||r.chatConfigRevision!==p.configRevision)throw new Error('changed');return translation;},
@@ -23,6 +23,14 @@ function harness(t,platform='whatsapp',callbacks={}) {
   const run=(requestId,extra={},origin=event)=>handlers.get('free:voice:transcribe')(origin,payload({requestId,data:bytes,mimeType:'audio/ogg',...extra}));
   return {bridge,ipcMain,contents,record,account,views,event,config,translation,calls,sent,payload,begin,run,ready,selected:value=>{selected=value;},readOnly:value=>{readOnly=value;},service:value=>{serviceIdentity=value;},newChallenge:()=>{challenge=sent.at(-1).payload.challenge;return challenge;}};
 }
+function anotherVoicePage(h,id) {
+  const wc=new EventEmitter(),sent=[];wc.isDestroyed=()=>false;wc.mainFrame={url:'https://web.whatsapp.com/'};wc.send=(name,payload)=>sent.push({name,payload});
+  const record={id,view:{webContents:wc},chatConfigRevision:1,context:{...h.record.context}};h.views.set(id,record);h.bridge.register(record);wc.emit('dom-ready');
+  const event={sender:wc,senderFrame:wc.mainFrame},challenge=sent.find(value=>value.name==='free:voice:challenge').payload.challenge,pageToken='public-page-'+id;
+  h.ipcMain.emit('free:voice:ready',event,{pageToken,challenge});
+  const payload={...h.payload(),pageToken,challenge,automatic:true};
+  return {record,event,payload};
+}
 
 test('双WA/TGK/TGZ独立能力仅手动begin后接受原生音频，转写→文字翻译，只回文本',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']) {
@@ -34,6 +42,64 @@ test('双WA/TGK/TGZ独立能力仅手动begin后接受原生音频，转写→�
     assert.equal(h.calls[1].from,'auto');assert.equal(h.calls[1].to,'zh');assert.equal(h.calls[1].options.record,h.record);
     assert.equal(h.bridge.requests.size,0);assert.equal(Object.keys(result).some(key=>/key|config|endpoint|data/.test(key)),false);
   }
+});
+
+test('语音独立关闭与自动翻译开关均不允许自动上传，手动不受文字自动开关影响',async t=>{
+  const h=harness(t);h.config.enabled=false;assert.throws(()=>h.begin(),/语音翻译已关闭/);assert.equal(h.calls.length,0);
+  h.config.enabled=true;h.translation.incoming=false;assert.throws(()=>h.begin({automatic:true}),/自动翻译已关闭/);
+  const manual=h.begin();await h.run(manual.requestId);assert.equal(h.calls.length,2);
+  h.bridge.update();const pushed=h.sent.at(-1);assert.equal(pushed.name,'free:voice:config');assert.deepEqual(pushed.payload,{enabled:true,automatic:true});assert.ok(!JSON.stringify(pushed.payload).includes('encrypted'));
+});
+
+test('后台自动语音共享并发1的独立队列；切换账号只取消手动任务，不取消自动任务',async t=>{
+  const releases=[];let active=0,peak=0;
+  const h=harness(t,'whatsapp',{transcribe:async()=>{active++;peak=Math.max(peak,active);try{return await new Promise(resolve=>releases.push(resolve));}finally{active--;}}});
+  const first=h.begin({automatic:true}),running=h.run(first.requestId,{automatic:true});await new Promise(setImmediate);assert.equal(h.calls.length,1);
+  const wc=new EventEmitter(),sent=[];wc.isDestroyed=()=>false;wc.mainFrame={url:'https://web.whatsapp.com/'};wc.send=(name,payload)=>sent.push({name,payload});
+  const record={id:'public-second',view:{webContents:wc},chatConfigRevision:1,context:{...h.record.context}};h.views.set(record.id,record);h.bridge.register(record);wc.emit('dom-ready');
+  const event={sender:wc,senderFrame:wc.mainFrame},challenge=sent.find(value=>value.name==='free:voice:challenge').payload.challenge;
+  h.ipcMain.emit('free:voice:ready',event,{pageToken:'second-public-page',challenge});
+  const payload={...h.payload(),pageToken:'second-public-page',challenge,automatic:true},second=h.bridge.begin(event,payload);
+  const queued=h.bridge.run(event,{...payload,requestId:second.requestId,data:Uint8Array.of(2,3),mimeType:'audio/ogg'});await new Promise(setImmediate);assert.equal(h.calls.length,1);assert.equal(h.bridge.waiting.length,1);
+  h.selected(record.id);h.bridge.cancelManual(h.record.id);assert.ok(h.bridge.requests.has(first.requestId));assert.throws(()=>h.begin(),/当前语音/);
+  releases[0]({text:'Public first'});await running;await new Promise(setImmediate);assert.equal(h.calls.filter(value=>value.type==='transcribe').length,2);assert.equal(peak,1);
+  releases[1]({text:'Public second'});await queued;assert.equal(h.bridge.active,null);assert.equal(h.bridge.waiting.length,0);assert.equal(h.bridge.requests.size,0);
+});
+
+test('排队语音取消不执行API，自动请求不能在run阶段冒充手动或跨配置结果回填',async t=>{
+  let release;const h=harness(t,'whatsapp',{transcribe:()=>new Promise(resolve=>{release=resolve;})});
+  const first=h.begin({automatic:true});await assert.rejects(h.run(first.requestId),/语音翻译任务/);assert.equal(h.calls.length,0);
+  const running=h.run(first.requestId,{automatic:true});await new Promise(setImmediate);h.config.enabled=false;h.bridge.update();await assert.rejects(running,/取消/);release({text:'Late public response'});await new Promise(setImmediate);assert.equal(h.calls.filter(value=>value.type==='translate').length,0);assert.equal(h.bridge.requests.size,0);
+});
+
+test('语音待处理字节最多25MB、metadata最多16条；取消立即释放队列音频并允许后续任务',async t=>{
+  let release;const h=harness(t,'whatsapp',{transcribe:()=>new Promise(resolve=>{release=resolve;})});
+  const first=h.begin({automatic:true}),running=h.run(first.requestId,{automatic:true});await new Promise(setImmediate);
+  const second=anotherVoicePage(h,'queue-second'),request=h.bridge.begin(second.event,second.payload);
+  const queued=h.bridge.run(second.event,{...second.payload,requestId:request.requestId,data:new Uint8Array(13_000_000),mimeType:'audio/ogg'});await new Promise(setImmediate);
+  assert.equal(h.bridge.queuedAudioBytes,13_000_000);const pending=h.bridge.requests.get(request.requestId);assert.equal(pending.audio.data.byteLength,13_000_000);
+  const third=anotherVoicePage(h,'queue-third'),overflow=h.bridge.begin(third.event,third.payload);
+  await assert.rejects(h.bridge.run(third.event,{...third.payload,requestId:overflow.requestId,data:new Uint8Array(13_000_000),mimeType:'audio/ogg'}),/队列音频较多.*尚未上传/);
+  assert.equal(h.calls.filter(value=>value.type==='transcribe').length,1);assert.equal(h.bridge.requests.has(overflow.requestId),false);
+  const cancelled=assert.rejects(queued,/取消/);h.bridge.cancel(pending);assert.equal(pending.audio,null);assert.equal(h.bridge.queuedAudioBytes,0);await cancelled;
+  for(let index=0;index<15;index++){const page=anotherVoicePage(h,'metadata-'+index);h.bridge.begin(page.event,page.payload);}
+  const last=anotherVoicePage(h,'metadata-overflow');assert.throws(()=>h.bridge.begin(last.event,last.payload),/任务较多/);assert.equal(h.bridge.requests.size,16);
+  release({text:'Public completed voice'});await running;assert.equal(h.bridge.queuedAudioBytes,0);
+});
+
+test('语音缓存使用异步writer，慢写入时实际文字翻译仍完成；关闭取消语音等待并清理writer',async t=>{
+  const {ChatBridge}=require('../src/chat-bridge.cjs'),h=harness(t);let releaseWrite,writeStarted;
+  const writing=new Promise(resolve=>{writeStarted=resolve;});
+  h.bridge.diskCache.set=()=>{throw Error('语音不可使用同步写入');};
+  h.bridge.diskCache.setAsync=()=>{writeStarted();return new Promise(resolve=>{releaseWrite=resolve;});};
+  const {requestId}=h.begin(),voice=h.run(requestId);await writing;
+  const ipcMain=new EventEmitter();ipcMain.handle=()=>{};
+  const contents={isDestroyed:()=>false},record={id:'public-text-only',view:{webContents:contents},chatRevision:1,context:{conversationId:'public-text-chat',conversationKey:'public-text-context',conversationType:'private'}};
+  const chat=new ChatBridge({ipcMain,views:new Map([[record.id,record]]),getAccount:()=>({platform:'demo',translation:{incoming:true,from:'auto',to:'zh'}}),getService:()=>({provider:'google'}),getSelectedId:()=>record.id,translate:async()=>({text:'文字未被语音写盘阻塞'}),getSettings:()=>({historyTranslation:true}),send:()=>{},report:()=>{}});
+  t.after(async()=>{chat.close();await chat.closeCaches();});
+  const translated=await chat.incoming(record,{direction:'incoming',text:'Public text during voice writer wait',conversationId:record.context.conversationId,conversationKey:record.context.conversationKey});
+  assert.equal(translated.text,'文字未被语音写盘阻塞');assert.equal(h.bridge.active?.id,requestId);assert.equal(h.calls.filter(value=>value.type==='translate').length,0);
+  const cancelled=assert.rejects(voice,/取消/);await h.bridge.close();await cancelled;releaseWrite();await new Promise(setImmediate);assert.equal(h.calls.filter(value=>value.type==='translate').length,0);assert.equal(h.bridge.requests.size,0);
 });
 
 test('外域/子frame/非目标平台/只读/非选中/关闭账号以及未知参数都在读取音频前拒绝',t=>{
@@ -111,13 +177,15 @@ test('状态只接收固定元数据，新任务撤销同页旧任务，close清
   const h=harness(t),status={pageToken:h.payload().pageToken,challenge:h.payload().challenge,state:'ready',reason:'',count:2};
   h.ipcMain.emit('free:voice:status',h.event,{...status,body:'must-not-cross'});assert.equal(h.record.voiceStatus,null);
   h.ipcMain.emit('free:voice:status',h.event,status);assert.deepEqual(h.record.voiceStatus,{state:'ready',reason:'',count:2});
+  h.ipcMain.emit('free:voice:status',h.event,{...status,state:'unavailable',reason:'voice-history-limit'});assert.deepEqual(h.record.voiceStatus,{state:'unavailable',reason:'voice-history-limit',count:2});
+  h.ipcMain.emit('free:voice:status',h.event,{...status,state:'unavailable',reason:'arbitrary-private-body'});assert.equal(h.record.voiceStatus.reason,'voice-history-limit');
   const first=h.begin();const second=h.begin();await assert.rejects(h.run(first.requestId));await h.run(second.requestId);
   h.bridge.close();assert.equal(h.bridge.requests.size,0);assert.equal(h.bridge.cache.size,0);assert.equal(h.bridge.transcriptCache.size,0);assert.throws(()=>h.begin());
 });
 
 test('转写和译文持久缓存重启命中；原始音频/密钥不落盘，模型语言与服务身份隔离',async t=>{
   const directory=cacheDirectory(t),cacheFile=path.join(directory,'voice-cache.json');
-  const first=harness(t,'whatsapp',{cacheFile});let {requestId}=first.begin();await first.run(requestId);first.bridge.close();
+  const first=harness(t,'whatsapp',{cacheFile});let {requestId}=first.begin();await first.run(requestId);await first.bridge.close();
   const raw=fs.readFileSync(cacheFile,'utf8');assert.equal(/encrypted-fixture|api\.example\.test|T2dn|79,103,103/.test(raw),false);assert.match(raw,/audio->transcript/);assert.match(raw,/Public audio fixture/);
   const next=harness(t,'whatsapp',{cacheFile});({requestId}=next.begin());assert.equal((await next.run(requestId)).cached,true);assert.equal(next.calls.length,0);
   next.translation.to='en';({requestId}=next.begin());await next.run(requestId);assert.deepEqual(next.calls.map(call=>call.type),['translate']);
@@ -128,7 +196,7 @@ test('转写和译文持久缓存重启命中；原始音频/密钥不落盘，�
 test('缓存写失败仍返回已取得结果，手动再次点击不重复付费；损坏缓存保留原件并明确报错',async t=>{
   const directory=cacheDirectory(t);
   const blocker=path.join(directory,'not-a-directory');fs.writeFileSync(blocker,'fixture blocker');const h=harness(t,'whatsapp',{cacheFile:path.join(blocker,'voice-cache.json')});
-  let {requestId}=h.begin();const result=await h.run(requestId);assert.equal(result.cacheSaved,false);assert.equal(result.text,'公开音频测试');assert.equal(h.calls.length,2);
+  let {requestId}=h.begin();const result=await h.run(requestId);assert.equal(result.cacheSaved,false);assert.match(result.cacheErrorCode,/^[A-Z_0-9]+$/);assert.equal(result.text,'公开音频测试');assert.equal(h.calls.length,2);
   ({requestId}=h.begin());assert.equal((await h.run(requestId)).cacheSaved,false);assert.equal(h.calls.length,2);assert.equal(fs.readFileSync(blocker,'utf8'),'fixture blocker');
   const bad=path.join(directory,'corrupt.json');fs.writeFileSync(bad,'{ broken fixture cache');const corrupt=harness(t,'whatsapp',{cacheFile:bad});assert.throws(()=>corrupt.begin(),/缓存无法读取.*保留原文件/);assert.equal(fs.readFileSync(bad,'utf8'),'{ broken fixture cache');assert.equal(corrupt.calls.length,0);
   const invalid=path.join(directory,'invalid.json');fs.writeFileSync(invalid,JSON.stringify({'auto->zh':{['a'.repeat(64)]:'not valid voice JSON'}}));const malformed=harness(t,'whatsapp',{cacheFile:invalid});assert.throws(()=>malformed.begin(),/缓存无法读取/);assert.equal(malformed.calls.length,0);
@@ -137,8 +205,8 @@ test('缓存写失败仍返回已取得结果，手动再次点击不重复付�
 test('清空缓存先取消在途任务，晚结果不能重新写入；文件失败保留旧缓存和原文件',async t=>{
   const directory=cacheDirectory(t),cacheFile=path.join(directory,'voice-cache.json');
   let resolve;const waiting=harness(t,'whatsapp',{cacheFile,transcribe:()=>new Promise(done=>{resolve=done;})});
-  let {requestId}=waiting.begin();const running=waiting.run(requestId);await new Promise(setImmediate);waiting.bridge.clearCache();await assert.rejects(running,/取消/);resolve({text:'late public fixture'});await new Promise(setImmediate);assert.deepEqual(JSON.parse(fs.readFileSync(cacheFile,'utf8')),{});assert.equal(waiting.calls.filter(call=>call.type==='translate').length,0);
+  let {requestId}=waiting.begin();const running=waiting.run(requestId);await new Promise(setImmediate);const cancelled=assert.rejects(running,/取消/);await waiting.bridge.clearCache();await cancelled;resolve({text:'late public fixture'});await new Promise(setImmediate);assert.deepEqual(JSON.parse(fs.readFileSync(cacheFile,'utf8')),{});assert.equal(waiting.calls.filter(call=>call.type==='translate').length,0);
   const h=harness(t,'whatsapp',{cacheFile});({requestId}=h.begin());await h.run(requestId);const original=fs.readFileSync(cacheFile,'utf8'),blocker=path.join(directory,'blocker');fs.writeFileSync(blocker,'fixture');h.bridge.diskCache.file=path.join(blocker,'cache.json');
-  const before=h.sent.length;assert.throws(()=>h.bridge.clearCache(),/清空失败.*原缓存已保留/);assert.equal(h.sent.length,before);assert.equal(fs.readFileSync(cacheFile,'utf8'),original);({requestId}=h.begin());assert.equal((await h.run(requestId)).cached,true);assert.equal(h.calls.length,2);
-  h.bridge.diskCache.file=cacheFile;h.bridge.clearCache();assert.deepEqual(JSON.parse(fs.readFileSync(cacheFile,'utf8')),{});assert.equal(h.bridge.cache.size,0);assert.equal(h.bridge.transcriptCache.size,0);assert.equal(h.sent.at(-1).name,'free:voice:clear');assert.equal(h.sent.at(-1).payload.pageToken,h.payload().pageToken);
+  const before=h.sent.length;await assert.rejects(h.bridge.clearCache(),/清空失败.*原缓存已保留/);assert.equal(h.sent.length,before);assert.equal(fs.readFileSync(cacheFile,'utf8'),original);({requestId}=h.begin());assert.equal((await h.run(requestId)).cached,true);assert.equal(h.calls.length,2);
+  h.bridge.diskCache.file=cacheFile;await h.bridge.clearCache();assert.deepEqual(JSON.parse(fs.readFileSync(cacheFile,'utf8')),{});assert.equal(h.bridge.cache.size,0);assert.equal(h.bridge.transcriptCache.size,0);assert.equal(h.sent.at(-1).name,'free:voice:clear');assert.equal(h.sent.at(-1).payload.pageToken,h.payload().pageToken);
 });

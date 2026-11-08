@@ -84,4 +84,8 @@ Windows登录自启依据版本匹配的[Electron 44.4.3 app合同](https://gith
 
 Google网页翻译和用户自定义翻译/AI API均保留，可调用远程或本机地址。它们是用户选择的可选HTTP服务，与被移除的原厂后台功能分开；第三方聊天平台本身仍需联网并由用户登录。
 
+## 语音服务固定公开测试样本
+
+`src/renderer/assets/voice-test.wav` 仅供用户点击“测试语音服务”时上传，来自公开 [whisper.cpp JFK 样本](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav)，截取前四秒 PCM 帧并重建 WAV 头；未下载或内置任何模型。上游原文件 SHA-256 为 `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`；本项目样本为 16000Hz／单声道／16-bit PCM，128044 字节，SHA-256 为 `f670520c560d2c5a62a76fd38e1e33f03b2525c16c02f0001278137037f26030`。来源是肯尼迪公开演讲，不是用户或联系人的录音；上游仓库为 MIT 许可。完整来源及派生记录见 [test-audio-provenance.json](../output/voice-service-20261108/test-audio-provenance.json)。
+
 上述是来源和当前代码契约，不是通过清单；实际测试、真实平台/服务/系统验证另读[验证记录](verification.md)。原版未安装或运行；本轮打包及安装验收以对应交付记录为准。

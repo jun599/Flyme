@@ -3,6 +3,168 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const source=fs.readFileSync(require.resolve('../src/caption-preload.cjs'),'utf8'),pageSource=source.slice(0,source.indexOf('(function startManualCaptionAdapter'));
 const contextSource=fs.readFileSync(require.resolve('../src/telegram-context-preload.cjs'),'utf8'),contextPageSource=contextSource.slice(0,contextSource.indexOf('(function startTelegramContextAdapter'));
 const plain=value=>JSON.parse(JSON.stringify(value));
+function previewFixture(t,{platform='whatsapp',hd=false,captions=['公开附言'],outgoing=true,prohibitChinese=true,modulesMissing=false,inheritedModel=false,fakeTimers=false}={}){
+  const listeners=new Map(),messages=[],calls=[],idle=[],promises=[],timers=new Map(),socketEvents=new Map(),runtime={error:null,result:{messageSendResult:'OK'},throwSync:false},owner={value:'16660000000@c.us'},socket={state:'CONNECTED',hasSynced:true,on(event,listener){socketEvents.set(event,listener);},off(event,listener){if(socketEvents.get(event)===listener)socketEvents.delete(event);}};let timerId=0;
+  const root={isConnected:true,parentElement:null,children:[],querySelector(selector){return selector==='[data-flyme-caption-status]'?this.children.find(node=>node.dataset?.flymeCaptionStatus!==undefined):null;},append(node){this.children.push(node);node.parentElement=this;node.isConnected=true;}};
+  const chat={id:{_serialized:'15550000000@lid'}};
+  class Prep{constructor(file){this.mediaData={file};}sendToChat(input){calls.push({receiver:this,input,caption:input.options.caption,file:this.mediaData.file});if(runtime.throwSync)throw runtime.error;const result=runtime.error?Promise.reject(runtime.error):Promise.resolve(runtime.result);promises.push(result);return result;}}
+  class AttachMedia{constructor(caption,index){this.caption=caption;this.originalAttachment={publicFile:index,type:index?'video/mp4':'image/png',size:350*1024*1024};this.mediaPrep=new Prep(this.originalAttachment);}sendToChat(input){return this.mediaPrep.sendToChat(input);}}
+  if(inheritedModel){const sendToChat=AttachMedia.prototype.sendToChat;delete AttachMedia.prototype.sendToChat;Object.setPrototypeOf(AttachMedia.prototype,{sendToChat});}
+  const models=captions.map((caption,index)=>new AttachMedia(caption,index)),collection={getModelsArray:()=>models};chat.attachMediaContents=collection;
+  const hdModule={sendHdImagePair(input){return new Prep(input.source).sendToChat({chat:input.chat,options:{...input.options,pairedMediaType:'SD_IMAGE_PARENT'}});}};
+  const props={theme:'ATTACH',chat,mediaCollection:collection,onSendMedia(){root.isConnected=false;button.isConnected=false;chat.attachMediaContents=null;idle.push(()=>models.map(model=>{const input={chat,options:{caption:model.caption,type:hd?'image':'video'}};return hd?hdModule.sendHdImagePair({...input,childPrep:model.mediaPrep,source:model.originalAttachment}):model.sendToChat(input);}));}};
+  const button={tagName:'BUTTON',isConnected:true,parentElement:root,disabled:false,getAttribute(){return null;},querySelector(selector){return selector.includes('data-icon')?{}:null;},closest(selector){return selector.includes('button')?this:null;},getClientRects(){return[{}];},click(){dispatch('click',false,this);}};
+  Object.defineProperty(button,'__reactFiber$preview',{value:{memoizedProps:props,return:null},configurable:true});
+  const editor={tagName:'DIV',isContentEditable:true,isConnected:true,parentElement:root,closest(){return this;}};
+  const enter={onEnter:(...args)=>props.onSendMedia(...args),enterIsNewLine:false};Object.defineProperty(editor,'__reactFiber$preview',{value:{memoizedProps:enter,return:{memoizedProps:props,return:null}},configurable:true});
+  const document={querySelectorAll:()=>[button],createElement:()=>({dataset:{},attributes:{},setAttribute(key,value){this.attributes[key]=value;},getAttribute(key){return this.attributes[key];},textContent:'',isConnected:false})};
+  const modules={WAWebAttachMediaModel:{AttachMedia},WAWebMediaPrep:Prep,WAWebSendHdImagePair:hdModule,WAWebCollections:{Chat:{get:()=>chat}},WAWebUserPrefsMeUser:{getMaybeMePnUser:()=>({_serialized:owner.value})},WAWebSocketModel:{Socket:socket},WAWebSendMsgResultAction:{SendMsgResult:{OK:'OK'}}};if(modulesMissing)delete modules.WAWebSendHdImagePair;
+  const window={require:name=>{if(!modules[name])throw Error(name);return modules[name];},postMessage:value=>messages.push(value),addEventListener(event,fn){if(!listeners.has(event))listeners.set(event,[]);listeners.get(event).push(fn);},removeEventListener(event,fn){listeners.set(event,(listeners.get(event)||[]).filter(value=>value!==fn));}};
+  const context=vm.createContext({window,document,location:{origin:'https://web.whatsapp.com'},crypto:{randomUUID},setTimeout:fakeTimers?(fn,ms)=>{const id=++timerId;timers.set(id,{fn,ms});return id;}:setTimeout,clearTimeout:fakeTimers?id=>timers.delete(id):clearTimeout,console});vm.runInContext(pageSource,context);
+  let revision=1;const command=(action,extra={})=>context.reconcileManualCaptionsInMainWorld({action,platform,pageToken:'preview-test-page',configRevision:revision,conversationKey:platform+':'+chat.id._serialized,enabled:outgoing||prohibitChinese,outgoing,prohibitChinese,...extra});
+  function dispatch(type,trusted,target,extra={}){const event={type,isTrusted:trusted,target,key:'',preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;},...extra};for(const listener of [...listeners.get(type)||[]]){listener(event);if(event.stopped)break;}if(!event.prevented&&type==='click')props.onSendMedia();return event;}
+  command('configure');t.after(()=>command('disable'));
+  return{command,dispatch,button,editor,enter,root,props,models,collection,chat,owner,socket,socketEvents,calls,messages,idle,hdModule,Prep,AttachMedia,context,window,listeners,modules,promises,runtime,timers,status:()=>root.children.at(-1)?.textContent||'',async flush(){const pending=idle.splice(0).flatMap(fn=>fn());await Promise.all(pending);return pending;},configure(extra={}){if(extra.nextRevision)revision++;return command('configure',extra);},expire(){const entries=[...timers.entries()].filter(([,timer])=>timer.ms===45000);assert.equal(entries.length,1);const [id,timer]=entries[0];timers.delete(id);timer.fn();}};
+}
+async function approvePreview(h,text='Approved caption'){
+  let requests=0;
+  for(let step=0;step<100;step++){
+    const request=h.command('next');
+    if(request.state==='pending'){requests++;h.command('resolve',{requestId:request.requestId,ok:true,text:typeof text==='function'?text(request.text):text});}
+    await new Promise(setImmediate);
+    if(h.idle.length)return requests;
+    if(h.root.isConnected&&!h.window[Symbol.for('free.rebuild.caption.v1')].wa.active)return requests;
+  }
+  throw Error('Preview approval did not settle');
+}
+function startPreviewAdapter(h){
+  const ipcListeners=new Map(),requests=[],sent=[],intervals=new Map();let intervalId=0;
+  h.window.top=h.window;h.window.postMessage=value=>{h.messages.push(value);queueMicrotask(()=>h.dispatch('message',false,h.window,{source:h.window,data:value}));};
+  const electron={ipcRenderer:{on:(channel,listener)=>ipcListeners.set(channel,listener),send:(channel,payload)=>sent.push({channel,payload:plain(payload)}),invoke:(channel,payload)=>new Promise((resolve,reject)=>requests.push({channel,payload:plain(payload),resolve,reject}))},contextBridge:{executeInMainWorld:({func,args})=>Reflect.apply(func,undefined,args)}};
+  Object.assign(h.context,{process:{isMainFrame:true},queueMicrotask,require:name=>{assert.equal(name,'electron');return electron;},setInterval:listener=>{const id=++intervalId;intervals.set(id,listener);return id;},clearInterval:id=>intervals.delete(id)});
+  vm.runInContext(source.slice(source.indexOf('(function startManualCaptionAdapter')),h.context);
+  const state=h.window[Symbol.for('free.rebuild.caption.v1')],config={platform:state.platform,pageToken:'preview-test-page',configRevision:1,conversationKey:state.platform+':'+h.chat.id._serialized,translation:{outgoing:true,prohibitChinese:true},settings:{readOnlyInspection:false}};
+  ipcListeners.get('free:chat:config')({},config);return{requests,sent,intervals,config,ipcListeners};
+}
+
+test('预览前置：翻译未完成不关闭原生预览，HD父图仅同步应用批准附言',async t=>{
+  const h=previewFixture(t,{hd:true}),event=h.dispatch('click',true,h.button);assert.equal(event.prevented,true);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);
+  const request=h.command('next');assert.equal(request.state,'pending');h.command('resolve',{requestId:request.requestId,ok:true,text:'Public HD caption'});await new Promise(setImmediate);
+  assert.equal(h.root.isConnected,false);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Public HD caption');assert.equal(h.calls[0].file,h.models[0].originalAttachment);assert.equal(h.models[0].caption,'公开附言');
+});
+
+test('预览前置：翻译拒绝保留预览、原附件与附言并显示错误，不发文字',async t=>{
+  const h=previewFixture(t);h.dispatch('click',true,h.button);const request=h.command('next');assert.equal(request.state,'pending');h.command('resolve',{requestId:request.requestId,ok:false,error:'Public provider 429'});await new Promise(setImmediate);
+  assert.equal(h.root.isConnected,true);assert.equal(h.chat.attachMediaContents,h.collection);assert.equal(h.models[0].caption,'公开附言');assert.equal(h.calls.length,0);assert.match(h.status(),/未发送|保留/);assert.ok(h.messages.some(message=>message.type==='free-rebuild-caption-failed-v1'));
+});
+
+test('预览前置：双WA、普通/HD及多图视频保留文件身份，无新增格式大小或50项门槛，同文仅请求一次',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])await t.test(`${platform}/${hd}`,async t=>{
+    const h=previewFixture(t,{platform,hd,captions:Array.from({length:51},()=> '同批公开附言')});h.dispatch('click',true,h.button);assert.equal(await approvePreview(h,'Public batch caption'),1);await h.flush();
+    assert.equal(h.calls.length,51);for(let index=0;index<h.calls.length;index++){assert.equal(h.calls[index].file,h.models[index].originalAttachment);assert.equal(h.calls[index].caption,'Public batch caption');assert.equal(h.models[index].caption,'同批公开附言');}
+  });
+});
+
+test('预览前置：不同附言逐项验证，后项失败不能先发前项',async t=>{
+  const h=previewFixture(t,{captions:['公开一','公开二']});h.dispatch('click',true,h.button);const first=h.command('next');h.command('resolve',{requestId:first.requestId,ok:true,text:'First approved'});await new Promise(setImmediate);const second=h.command('next');assert.equal(second.text,'公开二');assert.equal(h.calls.length,0);assert.equal(h.root.isConnected,true);
+  h.command('resolve',{requestId:second.requestId,ok:false,error:'Public second failure'});await new Promise(setImmediate);assert.equal(h.calls.length,0);assert.equal(h.root.isConnected,true);assert.deepEqual(h.models.map(model=>model.caption),['公开一','公开二']);
+});
+
+test('预览前置：包装onEnter和重复Enter均由媒体事务处理，IME与换行不触发发送',async t=>{
+  const h=previewFixture(t);assert.notEqual(h.enter.onEnter,h.props.onSendMedia);
+  for(const extra of [{isComposing:true},{keyCode:229},{shiftKey:true}]){const event=h.dispatch('keydown',true,h.editor,{key:'Enter',...extra});assert.equal(event.prevented,undefined);assert.equal(h.command('next').state,'idle');}
+  assert.equal(h.dispatch('keydown',true,h.editor,{key:'Enter'}).prevented,true);assert.equal(h.dispatch('keydown',true,h.editor,{key:'Enter',repeat:true}).prevented,true);assert.equal(h.root.isConnected,true);assert.equal(await approvePreview(h),1);await h.flush();assert.equal(h.calls.length,1);
+});
+
+test('预览前置：原生Enter换行配置使用修饰Enter发送，按钮Enter/空格也门控',async t=>{
+  for(const mode of ['modified-enter','button-enter','button-space'])await t.test(mode,async t=>{
+    const h=previewFixture(t);h.enter.enterIsNewLine=true;const event=h.dispatch('keydown',true,mode==='modified-enter'?h.editor:h.button,{key:mode==='button-space'?' ':'Enter',ctrlKey:mode==='modified-enter'});assert.equal(event.prevented,true);assert.equal(h.root.isConnected,true);await approvePreview(h);await h.flush();assert.equal(h.calls.length,1);
+  });
+});
+
+test('预览前置：首次模块未载入明确保留，稍后configure恢复，不遗留首调ready闭包',async t=>{
+  const h=previewFixture(t,{modulesMissing:true});h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);assert.match(h.status(),/未就绪/);
+  h.modules.WAWebSendHdImagePair=h.hdModule;assert.equal(h.configure().state,'ready');h.dispatch('click',true,h.button);await approvePreview(h);await h.flush();assert.equal(h.calls.length,1);
+});
+
+test('预览前置：继承原生方法换代后先恢复旧hook再重装，不二次consume批准',async t=>{
+  const h=previewFixture(t,{inheritedModel:true});Object.getPrototypeOf(h.AttachMedia.prototype).sendToChat=function(input){return this.mediaPrep.sendToChat(input);};assert.equal(h.configure().state,'ready');h.dispatch('click',true,h.button);await approvePreview(h);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved caption');
+});
+
+test('预览前置：等价配置不取消，revision、对象、owner、连接、模型或批变化均保留原预览并取消旧请求',async t=>{
+  const changes={revision:h=>h.configure({nextRevision:true}),peer:h=>h.configure({conversationKey:'whatsapp:19990000000@lid'}),owner:h=>{h.owner.value='17770000000@c.us';},socket:h=>{h.socket.state='UNPAIRED';h.socketEvents.get('change:state')();h.socket.state='CONNECTED';h.socketEvents.get('change:state')();},caption:h=>{h.models[0].caption='用户新附言';},prep:h=>{h.models[0].mediaPrep=new h.Prep({publicNewFile:true});},attachment:h=>{h.models[0].originalAttachment={publicNewFile:true};},data:h=>{h.models[0].mediaPrep.mediaData={changed:true};},collection:h=>{h.chat.attachMediaContents={getModelsArray:()=>h.models};},replace:h=>{h.models[0]=new h.AttachMedia('替换内容',99);},remove:h=>h.models.pop(),append:h=>h.models.push(new h.AttachMedia('新内容',99)),method:h=>{h.AttachMedia.prototype.sendToChat=()=>Promise.resolve({messageSendResult:'OK'});}};
+  for(const [name,change]of Object.entries(changes))await t.test(name,async t=>{
+    const h=previewFixture(t);h.dispatch('click',true,h.button);const request=h.command('next');assert.equal(request.state,'pending');change(h);h.command('invalidate',{onlyIfChanged:true});h.command('resolve',{requestId:request.requestId,ok:true,text:'Obsolete translation'});await new Promise(setImmediate);
+    assert.equal(h.calls.length,0);assert.equal(h.root.isConnected,true);assert.equal(h.idle.length,0);assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,0);assert.match(h.status(),/未发送/);
+  });
+  const h=previewFixture(t);h.dispatch('click',true,h.button);h.configure();assert.equal(h.command('invalidate',{onlyIfChanged:true}).state,'idle');assert.equal(await approvePreview(h),1);await h.flush();assert.equal(h.calls.length,1);
+});
+
+test('预览前置：禁止中文独立于翻译，英文/空附言不请求；关闭两项完全保留原生路径',async t=>{
+  for(const hd of [false,true]){
+    const h=previewFixture(t,{hd,outgoing:false});h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');assert.match(h.status(),/汉字/);
+    for(const caption of ['Public caption','',undefined]){const safe=previewFixture(t,{hd,outgoing:false,captions:[caption]});assert.equal(safe.dispatch('click',true,safe.button).prevented,undefined);await safe.flush();assert.equal(safe.calls.length,1);assert.equal(safe.messages.length,0);}
+    const disabled=previewFixture(t,{hd,outgoing:false,prohibitChinese:false});disabled.dispatch('click',true,disabled.button);await disabled.flush();assert.equal(disabled.calls.length,1);assert.equal(disabled.calls[0].caption,'公开附言');
+  }
+});
+
+test('预览前置：批准译文仍含中文不交原生，超长/非字符串附言不关闭预览',async t=>{
+  for(const caption of ['公开附言','x'.repeat(12001),{invalid:true}])await t.test(typeof caption==='string'?caption.length:typeof caption,async t=>{
+    const h=previewFixture(t,{captions:[caption]});h.dispatch('click',true,h.button);const request=h.command('next');if(request.state==='pending')h.command('resolve',{requestId:request.requestId,ok:true,text:'仍是中文'});await new Promise(setImmediate);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);assert.match(h.status(),/未发送/);
+  });
+});
+
+test('预览前置：无批准的明确model/HD附言不能旁路，共享Prep和转发保留原Promise/参数',async t=>{
+  for(const hd of [false,true])await t.test(hd,async t=>{
+    const h=previewFixture(t,{hd}),model=h.models[0],input={chat:h.chat,options:{caption:model.caption},childPrep:model.mediaPrep,source:model.originalAttachment},extra={publicExtra:true};
+    await assert.rejects(hd?h.hdModule.sendHdImagePair(input,extra):model.sendToChat(input,extra),/未获得/);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');assert.ok(h.messages.some(message=>message.code==='caption-native-not-submitted'));
+    const forward={...input,options:{caption:'原生转发中文',forwardedFromWeb:true}},operation=hd?h.hdModule.sendHdImagePair(forward,extra):model.sendToChat(forward,extra);assert.equal(operation,h.promises.at(-1));await operation;assert.equal(h.calls.at(-1).caption,'原生转发中文');
+    assert.equal(Object.hasOwn(h.Prep.prototype.sendToChat,Symbol.for('free.rebuild.caption.original.v1')),false);const original=h.Prep.prototype.sendToChat,prep=new h.Prep({publicUnrelated:true}),raw={chat:{id:'19990000000@g.us'},options:{caption:'共享调用中文'}};const direct=prep.sendToChat(raw,extra);assert.equal(direct,h.promises.at(-1));await direct;assert.equal(h.Prep.prototype.sendToChat,original);assert.equal(h.calls.at(-1).input,raw);
+  });
+});
+
+test('预览前置：已重放的captured批跨UI/配置/disable继续，保留原Promise并在结算后释放hooks',async t=>{
+  for(const hd of [false,true])await t.test(hd,async t=>{
+    const h=previewFixture(t,{hd});h.dispatch('click',true,h.button);await approvePreview(h,'Approved captured batch');const state=h.window[Symbol.for('free.rebuild.caption.v1')];assert.equal(state.wa.batches.size,1);h.configure({nextRevision:true,conversationKey:'whatsapp:19990000000@lid'});h.command('disable');assert.equal(state.hooks.length,2);const promises=await h.flush();assert.equal(promises[0],h.promises[0]);assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved captured batch');assert.equal(state.wa.batches.size,0);assert.equal(state.hooks.length,0);assert.equal(h.socketEvents.size,0);
+  });
+});
+
+test('预览前置：批准后实际owner/附件变化仍拒绝且给有限未提交信号，原生异常/非OK给未明信号不补发',async t=>{
+  for(const change of ['owner','attachment','async-error','sync-error','non-ok'])await t.test(change,async t=>{
+    const h=previewFixture(t);h.dispatch('click',true,h.button);await approvePreview(h);if(change==='owner')h.owner.value='17770000000@c.us';else if(change==='attachment')h.models[0].originalAttachment={replaced:true};else if(change==='non-ok')h.runtime.result={messageSendResult:'ERROR_UNKNOWN'};else{h.runtime.error=new Error('Public native media failure');h.runtime.throwSync=change==='sync-error';}
+    if(change==='non-ok')await h.flush();else await assert.rejects(h.flush(),change==='owner'||change==='attachment'?/已变化/:error=>error===h.runtime.error);await new Promise(setImmediate);
+    assert.equal(h.calls.length,change==='owner'||change==='attachment'?0:1);const codes=h.messages.filter(message=>message.type==='free-rebuild-caption-failed-v1').map(message=>message.code);assert.ok(codes.includes(change==='owner'||change==='attachment'?'caption-native-not-submitted':'caption-native-uncertain'));assert.equal(h.idle.length,0);assert.ok(h.messages.every(message=>!JSON.stringify(message).includes('公开附言')&&!JSON.stringify(message).includes('Public native media failure')));
+  });
+});
+
+test('预览前置：已交意图未进入native时有界释放强批引用，迟到原生仍按批准附言只提交一次',async t=>{
+  const h=previewFixture(t,{fakeTimers:true});h.dispatch('click',true,h.button);await approvePreview(h,'Approved late caption');const state=h.window[Symbol.for('free.rebuild.caption.v1')];assert.equal(h.idle.length,1);assert.equal(h.calls.length,0);h.command('disable');h.expire();
+  assert.equal(state.wa.batches.size,0);assert.equal(state.hooks.length,2);assert.equal(state.wa.pendingHandoffs,1);assert.ok(h.messages.some(message=>message.code==='caption-native-uncertain'));assert.equal(h.calls.length,0);assert.equal(h.timers.size,0);
+  const input={chat:h.chat,options:{caption:h.models[0].caption}},late=h.models[0].sendToChat(input);await assert.rejects(h.models[0].sendToChat(input),/已交|已变化/);assert.equal(late,h.promises[0]);await late;await new Promise(setImmediate);
+  assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved late caption');assert.equal(state.wa.pendingHandoffs,0);assert.equal(state.hooks.length,0);assert.equal(h.socketEvents.size,0);
+});
+
+test('预览前置：未观察native的薄hook只保留至page dispose，不持轮询/强批或Socket监听',async t=>{
+  const h=previewFixture(t,{fakeTimers:true});h.dispatch('click',true,h.button);await approvePreview(h);h.command('disable');h.expire();const state=h.window[Symbol.for('free.rebuild.caption.v1')];assert.equal(state.wa.batches.size,0);h.command('dispose');
+  assert.equal(state.hooks.length,0);assert.equal(state.socketBindings.length,0);assert.equal(h.socketEvents.size,0);assert.equal(h.timers.size,0);assert.equal(state.wa.pendingHandoffs,0);assert.equal(h.calls.length,0);
+});
+
+test('预览前置：生产startup保留具体翻译错误但页面消息/IPC仅有限code，等价config不丢响应',async t=>{
+  const h=previewFixture(t),adapter=startPreviewAdapter(h);h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(adapter.requests.length,1);assert.equal(h.root.isConnected,true);
+  adapter.ipcListeners.get('free:chat:config')({},plain(adapter.config));adapter.requests[0].reject(new Error("Error invoking remote method 'free:chat:caption': Error: Public provider 429 detail"));await new Promise(setImmediate);
+  assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);assert.match(h.status(),/Public provider 429 detail/);assert.ok(adapter.sent.some(value=>value.channel==='free:chat:blocked-send'&&value.payload.code==='caption-prepare-failed'));
+  assert.doesNotMatch(h.status(),/Error invoking remote method|free:chat:caption|Error:/);assert.equal((h.status().match(/原附件和附言已保留/g)||[]).length,1);const notice=h.root.children.at(-1),style=notice.getAttribute('style');assert.match(style,/position:fixed/);assert.match(style,/pointer-events:none/);assert.match(style,/max-width:/);
+  assert.ok(h.messages.every(value=>!JSON.stringify(value).includes('公开附言')&&!JSON.stringify(value).includes('Public provider 429 detail')));h.dispatch('pagehide',false,h.window);assert.equal(adapter.intervals.size,0);
+});
+
+test('预览前置：生产startup原生晚失败使用当前UI上下文通知，pagehide释放未观察native的全部挂点',async t=>{
+  for(const observed of [true,false])await t.test(observed,async t=>{
+    const h=previewFixture(t),adapter=startPreviewAdapter(h);h.dispatch('click',true,h.button);await new Promise(setImmediate);adapter.requests[0].resolve({text:'Approved caption'});await new Promise(setImmediate);assert.equal(h.root.isConnected,false);
+    const current={...adapter.config,configRevision:2,conversationKey:'whatsapp:19990000000@lid',translation:{outgoing:false,prohibitChinese:true}};adapter.ipcListeners.get('free:chat:config')({},current);
+    if(observed){h.runtime.error=new Error('Public native failed');await assert.rejects(h.flush(),error=>error===h.runtime.error);await new Promise(setImmediate);const error=adapter.sent.find(value=>value.channel==='free:chat:blocked-send'&&value.payload.code==='caption-native-uncertain');assert.equal(error.payload.conversationKey,current.conversationKey);assert.equal(error.payload.conversationId,'19990000000@lid');}
+    const state=h.window[Symbol.for('free.rebuild.caption.v1')];h.dispatch('pagehide',false,h.window);assert.equal(state.hooks.length,0);assert.equal(state.wa.pendingHandoffs,0);assert.equal(state.wa.batches.size,0);assert.equal(adapter.intervals.size,0);assert.equal(h.socketEvents.size,0);
+  });
+});
 function fixture(t,platform='whatsapp',{inheritedInvoke=false,inheritedModel=false,mediaExport='direct',peerKind='private'}={}){
   const calls=[],notifications=[],events=new Map(),pageEvents=new Map(),owner={value:'16660000000@c.us'},peer=platform==='telegram-k'?(peerKind==='private'?'123456':'-123456'):'15550000000@lid';
   class Prep{constructor(){this.mediaData={};}sendToChat(input){calls.push({receiver:this,input,caption:input.options.caption});return Promise.resolve({sent:true});}}
@@ -17,7 +179,7 @@ function fixture(t,platform='whatsapp',{inheritedInvoke=false,inheritedModel=fal
   if(inheritedInvoke){const invoke=proxy.invoke;delete proxy.invoke;Object.setPrototypeOf(proxy,{invoke});}
   const root={myId:987654,addEventListener(name,fn){events.set(name,fn);},removeEventListener(name,fn){if(events.get(name)===fn)events.delete(name);}};
   const socketEvents=new Map(),socket={state:'CONNECTED',hasSynced:true,on(name,fn){socketEvents.set(name,fn);},off(name,fn){if(socketEvents.get(name)===fn)socketEvents.delete(name);}};
-  const window={require:name=>name==='WAWebAttachMediaModel'?{AttachMedia}:name==='WAWebMediaPrep'?(mediaExport==='direct'?Prep:{default:Prep}):name==='WAWebCollections'?{Chat:{get:()=>chat}}:name==='WAWebSocketModel'?{Socket:socket}:name==='WAWebUserPrefsMeUser'?{getMaybeMePnUser:()=>({_serialized:owner.value})}:(()=>{throw Error('Unknown native module');})(),apiManagerProxy:proxy,rootScope:root,postMessage:value=>notifications.push(value),addEventListener(name,listener){if(!pageEvents.has(name))pageEvents.set(name,[]);pageEvents.get(name).push(listener);},removeEventListener(name,listener){pageEvents.set(name,(pageEvents.get(name)||[]).filter(value=>value!==listener));}};window.top=window;
+  const window={require:name=>name==='WAWebAttachMediaModel'?{AttachMedia}:name==='WAWebMediaPrep'?(mediaExport==='direct'?Prep:{default:Prep}):name==='WAWebSendHdImagePair'?{sendHdImagePair:()=>Promise.resolve({sent:true})}:name==='WAWebCollections'?{Chat:{get:()=>chat}}:name==='WAWebSocketModel'?{Socket:socket}:name==='WAWebUserPrefsMeUser'?{getMaybeMePnUser:()=>({_serialized:owner.value})}:(()=>{throw Error('Unknown native module');})(),apiManagerProxy:proxy,rootScope:root,postMessage:value=>notifications.push(value),addEventListener(name,listener){if(!pageEvents.has(name))pageEvents.set(name,[]);pageEvents.get(name).push(listener);},removeEventListener(name,listener){pageEvents.set(name,(pageEvents.get(name)||[]).filter(value=>value!==listener));}};window.top=window;
   const context=vm.createContext({window,location:{origin:platform==='telegram-k'?'https://web.telegram.org':'https://web.whatsapp.com',pathname:platform==='telegram-k'?'/k/':'/'},crypto:{randomUUID},setTimeout,clearTimeout,console});
   vm.runInContext(contextPageSource,context);context.installTelegramContextReaderInMainWorld();vm.runInContext(pageSource,context);const page=context.reconcileManualCaptionsInMainWorld;
   const command=(action,extra={})=>page({action,platform,pageToken:'caption-test-page',configRevision:1,conversationKey:platform+':'+peer,enabled:true,outgoing:true,prohibitChinese:false,...extra});
@@ -58,47 +220,6 @@ test('双WA无附言共享调用在owner与多目标识别前严格透传原Prom
   });
 });
 
-test('双WA生产startup保留IPC具体错误到resolve及原生拒绝，原附言不变且不发送',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
-    const h=startupFixture(t,platform),detail='Public fixture provider 429: request limit reached';h.command('arm');
-    const operation=h.invoke(),rejection=assert.rejects(operation,error=>{assert.ok(error.message.includes(detail),error.message);return true;});
-    await new Promise(setImmediate);assert.equal(h.requests.length,1);assert.equal(h.requests[0].channel,'free:chat:caption');
-    h.requests[0].reject(new Error(detail));await rejection;
-    const resolved=h.nativeCommands.find(command=>command.action==='resolve');assert.equal(resolved.ok,false);assert.equal(resolved.error,detail);
-    assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,0);
-  });
-});
-
-test('双WA附言IPC等待时重发等价配置仍按pageToken和revision完成一次原生提交',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
-    const h=startupFixture(t,platform);h.command('arm');const operation=h.invoke(),settled=operation.then(result=>({result}),error=>({error}));
-    try{
-      await new Promise(setImmediate);assert.equal(h.requests.length,1);
-      h.ipcListeners.get('free:chat:config')({},plain(h.config));
-      h.requests[0].resolve({text:'Approved after equivalent config'});await new Promise(setImmediate);
-      assert.equal(h.nativeCommands.filter(command=>command.action==='resolve').length,1,'等价配置不能丢失附言响应');
-      assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved after equivalent config');assert.deepEqual(await settled,{result:{sent:true}});
-      assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,0);
-    }finally{h.command('disable');await settled;}
-  });
-});
-
-test('双WA原生转发即使有附言、目标不同、owner未知、未arm或另有pending也严格透传',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const mode of ['foreign-target','unknown-owner','unarmed','other-pending'])await t.test(`${platform}/${mode}`,async t=>{
-    const h=startupFixture(t,platform),nativeCalls=[],nativePromise=Promise.resolve({forwarded:true});let pending;
-    h.command('disable');h.Prep.prototype.sendToChat=function(...args){nativeCalls.push({receiver:this,args});return nativePromise;};h.command('configure');
-    try{
-      if(mode==='other-pending'){h.command('arm');pending=h.invoke().then(result=>({result}),error=>({error}));await new Promise(setImmediate);assert.equal(h.requests.length,1);}
-      if(mode==='unknown-owner')h.owner.value='';
-      const before=h.requests.length,input={chat:mode==='foreign-target'?{id:{_serialized:'19990000000@g.us'}}:h.chat,options:{caption:'Public forwarded caption',forwardedFromWeb:true}},extra={originalForwardArgument:true},args=[input,extra];
-      const result=h.prep.sendToChat(...args);result?.catch(()=>{});
-      assert.equal(result,nativePromise,'原生转发不得被手动附言Promise替换');await result;await new Promise(setImmediate);
-      assert.equal(nativeCalls.length,1);assert.equal(nativeCalls[0].receiver,h.prep);for(let index=0;index<args.length;index++)assert.equal(nativeCalls[0].args[index],args[index]);
-      assert.equal(input.options.caption,'Public forwarded caption');assert.equal(h.requests.length,before,'转发不得新增附言IPC');
-    }finally{h.command('disable');if(pending)await pending;for(const request of h.requests)request.resolve({text:'Discarded after cleanup'});await new Promise(setImmediate);}
-  });
-});
-
 test('双WA不属于当前原生手动附件collection的Prep调用保留原Promise且不请求翻译',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure'])for(const mode of ['foreign-prep','foreign-chat','empty-collection'])await t.test(`${platform}/${mode}`,async t=>{
     const h=startupFixture(t,platform),nativeCalls=[],nativePromise=Promise.resolve({native:true});
@@ -112,166 +233,11 @@ test('双WA不属于当前原生手动附件collection的Prep调用保留原Prom
   });
 });
 
-test('双WA没有活动原生附件collection时普通页面点击不会授予手动附言发送',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const mode of ['missing','empty'])await t.test(`${platform}/${mode}`,async t=>{
-    const h=startupFixture(t,platform),state=h.window[Symbol.for('free.rebuild.caption.v1')];
-    if(mode==='missing')h.chat.attachMediaContents=null;else h.mediaModels.length=0;
-    h.dispatch('click',{isTrusted:true,target:{tagName:'BUTTON',id:'public-normal-page-action'}});
-    assert.equal(state.gestureUntil,0);assert.equal(state.manualScope??null,null);assert.equal(h.requests.length,0);assert.equal(h.calls.length,0);
-  });
-});
-
-test('双WA手动附言pending期间无关search input不取消请求，仍只提交一次',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
-    const h=startupFixture(t,platform),state=h.window[Symbol.for('free.rebuild.caption.v1')];h.command('arm');const operation=h.invoke(),settled=operation.then(result=>({result}),error=>({error}));
-    try{
-      await new Promise(setImmediate);assert.equal(h.requests.length,1);const epoch=state.epoch,scope=state.manualScope;
-      h.dispatch('input',{isTrusted:true,target:{tagName:'INPUT',id:'public-unrelated-search',value:'Public search'}});await new Promise(setImmediate);
-      assert.equal(state.epoch,epoch);assert.equal(state.manualScope,scope);assert.equal(state.pending.size,1);assert.equal(h.sent.filter(entry=>entry.channel==='free:chat:caption-cancel').length,0);
-      assert.ok(h.nativeCommands.some(command=>command.action==='invalidate'&&command.onlyIfChanged===true));
-      h.requests[0].resolve({text:'Approved despite unrelated search'});assert.deepEqual(await settled,{result:{sent:true}});
-      assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved despite unrelated search');assert.equal(h.nativeCommands.filter(command=>command.action==='resolve').length,1);
-    }finally{h.command('disable');await settled;for(const request of h.requests)request.resolve({text:'Discarded after cleanup'});}
-  });
-});
-
-test('双WA原生附件model的caption、prep或originalAttachment实际变化后input取消旧请求',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const mode of ['caption','prep','attachment'])await t.test(`${platform}/${mode}`,async t=>{
-    const h=startupFixture(t,platform),state=h.window[Symbol.for('free.rebuild.caption.v1')];h.command('arm');const operation=h.invoke(),settled=operation.then(result=>({result}),error=>({error}));
-    try{
-      await new Promise(setImmediate);assert.equal(h.requests.length,1);
-      if(mode==='caption')h.mediaModel.caption=h.options.caption='User edited public caption';else if(mode==='prep')h.mediaModel.mediaPrep=new h.Prep();else h.mediaModel.originalAttachment={changedPublicAttachment:true};
-      const retained=h.options.caption;h.dispatch('input',{isTrusted:true,target:{tagName:'DIV',isContentEditable:true,id:'public-native-caption-editor'}});await new Promise(setImmediate);
-      const outcome=await settled;assert.match(outcome.error?.message??'',/附件或附言已变化/);assert.equal(state.pending.size,0);assert.equal(state.manualScope,null);assert.equal(h.calls.length,0);
-      assert.equal(h.sent.filter(entry=>entry.channel==='free:chat:caption-cancel').length,1);h.requests[0].resolve({text:'Late obsolete translation'});await new Promise(setImmediate);
-      assert.equal(h.calls.length,0);assert.equal(h.options.caption,retained,'取消后不能覆盖用户附言或调用原生发送');
-    }finally{h.command('disable');await settled;for(const request of h.requests)request.resolve({text:'Discarded after cleanup'});}
-  });
-});
-
-test('双WA原生合法清空attachMediaContents后captured模型未变仍可完成附言与提交',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
-    const h=startupFixture(t,platform),state=h.window[Symbol.for('free.rebuild.caption.v1')];h.command('arm');const scope=state.manualScope,operation=h.invoke(),settled=operation.then(result=>({result}),error=>({error}));
-    try{
-      h.chat.attachMediaContents=null;await new Promise(setImmediate);assert.equal(h.requests.length,1);
-      h.dispatch('input',{isTrusted:true,target:{tagName:'INPUT',id:'public-other-search'}});await new Promise(setImmediate);assert.equal(state.manualScope,scope);assert.equal(state.pending.size,1);
-      h.requests[0].resolve({text:'Approved after native UI handoff'});assert.deepEqual(await settled,{result:{sent:true}});assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved after native UI handoff');assert.equal(state.pending.size,0);
-    }finally{h.command('disable');await settled;for(const request of h.requests)request.resolve({text:'Discarded after cleanup'});}
-  });
-});
-
-test('双WA出现新非空附件batch时不能继续提交旧captured模型，即使旧模型自身未变',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const replacement of ['collection','models'])await t.test(`${platform}/${replacement}`,async t=>{
-    const h=startupFixture(t,platform),state=h.window[Symbol.for('free.rebuild.caption.v1')];h.command('arm');const operation=h.invoke(),settled=operation.then(result=>({result}),error=>({error}));
-    try{
-      await new Promise(setImmediate);assert.equal(h.requests.length,1);
-      const next={mediaPrep:new h.Prep(),originalAttachment:{publicReplacement:true},caption:'Public next batch caption'};
-      if(replacement==='collection')h.chat.attachMediaContents={getModelsArray:()=>[next]};else h.mediaModels.splice(0,h.mediaModels.length,next);
-      // A different active batch is not the documented native clear-to-null.
-      // The old model, Prep and attachment remain intact, but no longer own UI.
-      h.dispatch('input',{isTrusted:true,target:{tagName:'INPUT',id:'public-unrelated-search'}});await new Promise(setImmediate);
-      assert.equal(state.pending.size,0,'a new nonempty native batch must invalidate the prior pending scope');assert.equal(state.manualScope,null);assert.equal(h.calls.length,0);assert.equal(h.sent.filter(entry=>entry.channel==='free:chat:caption-cancel').length,1);
-      h.requests[0].resolve({text:'Late obsolete batch translation'});const outcome=await settled;assert.match(outcome.error?.message??'',/附件或附言已变化/);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');assert.equal(next.caption,'Public next batch caption');
-    }finally{h.command('disable');await settled;for(const request of h.requests)request.resolve({text:'Discarded after cleanup'});}
-  });
-});
-
 test('TGK附言与生产metadata reader共用私聊/群/频道类型，未知不靠负号放行',async t=>{
   for(const peerKind of ['private','group','channel']){
     const h=fixture(t,'telegram-k',{peerKind});h.command('arm');const operation=h.invoke(),request=h.command('next');assert.equal(request.conversationType,peerKind);assert.equal(h.calls.length,0);h.command('resolve',{requestId:request.requestId,ok:true,text:'Approved native caption'});await operation;assert.equal(h.calls.length,1);
   }
   const h=fixture(t,'telegram-k');delete h.window[Symbol.for('flyme.telegram.context.v1')];h.command('arm');await assert.rejects(h.invoke(),/未可靠识别/);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');h.options.caption=undefined;assert.deepEqual(await h.invoke(),{sent:true});assert.equal(h.calls.length,1);
-});
-
-test('实机直接构造导出和历史default命名空间均绑定同一附言门，未批准不透传',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const mediaExport of ['direct','namespace']){
-    const h=fixture(t,platform,{mediaExport});h.command('arm');
-    const operation=h.invoke(),rejection=assert.rejects(operation,/翻译未完成/);
-    assert.equal(h.calls.length,0);const request=h.command('next');assert.equal(request.state,'pending');
-    h.command('resolve',{requestId:request.requestId,ok:false});await rejection;
-    assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');
-  }
-});
-
-test('关闭翻译仍独立拦截WA/TGK汉字附言，原文原附件不变；英文和无附言不排队',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure','telegram-k']){
-    const h=fixture(t,platform);h.command('configure',{outgoing:false,prohibitChinese:true});
-    await assert.rejects(h.invoke(),/含汉字/);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');assert.equal(h.command('next').state,'idle');
-    h.options.caption='Public caption 😀';await h.invoke();assert.equal(h.calls.at(-1).caption,'Public caption 😀');assert.equal(h.command('next').state,'idle');
-    h.options.caption=undefined;await h.invoke();assert.equal(h.calls.length,2);
-    h.command('configure',{outgoing:false,prohibitChinese:false});h.options.caption='中文';await h.invoke();assert.equal(h.calls.at(-1).caption,'中文');
-  }
-});
-
-test('双WA正向AttachMedia模型入口在活动collection缺失、为空或不匹配时仍独立阻止中文',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const shape of ['missing','empty','other-model']){
-    const h=fixture(t,platform);h.command('configure',{outgoing:false,prohibitChinese:true});
-    if(shape==='missing')delete h.chat.attachMediaContents;else if(shape==='empty')h.mediaModels.length=0;else h.mediaModels.splice(0,1,new h.AttachMedia());
-    await assert.rejects(h.invokeModel(),/汉字/);assert.equal(h.modelCalls.length,0,shape);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');assert.equal(h.command('next').state,'idle');
-  }
-});
-
-test('双WA模型门在Prep、owner或Socket依赖缺失时仍装入并拒绝手动中文，未知共享Prep仍透传',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const missing of ['WAWebMediaPrep','WAWebUserPrefsMeUser','WAWebSocketModel']){
-    const h=fixture(t,platform);h.command('disable');const loader=h.window.require;
-    h.window.require=name=>{if(name===missing)throw Error('public fixture native dependency unavailable');return loader(name);};
-    assert.equal(h.command('configure',{outgoing:false,prohibitChinese:true}).state,'unavailable');
-    await assert.rejects(h.invokeModel(),/未可靠识别|保护|汉字/);assert.equal(h.modelCalls.length,0,missing);assert.equal(h.calls.length,0);
-    const other=new h.Prep();await other.sendToChat({chat:h.chat,options:{caption:'未知共享Prep中文'}});assert.equal(h.calls.length,1);
-  }
-});
-
-test('双WA模型和Prep共用一次翻译批准，不在嵌套交接时重排队；配置、model与方法owner变化使批准失效',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure'])for(const inheritedModel of [false,true]){
-    const h=fixture(t,platform,{inheritedModel});h.command('configure',{prohibitChinese:true});h.command('arm');
-    const operation=h.invokeModel(),request=h.command('next');assert.equal(request.state,'pending');assert.equal(h.modelCalls.length,0);assert.equal(h.calls.length,0);
-    h.command('resolve',{requestId:request.requestId,ok:true,text:'One approved caption'});assert.deepEqual(await operation,{sent:true});
-    assert.equal(h.modelCalls.length,1);assert.equal(h.calls.length,1);assert.equal(h.calls[0].receiver,h.prep);assert.equal(h.calls[0].caption,'One approved caption');assert.equal(h.command('next').state,'idle');
-    h.command('disable');assert.equal(Object.hasOwn(h.AttachMedia.prototype,'sendToChat'),!inheritedModel);
-  }
-  for(const change of ['model','model-method','inherited-owner','prep-method','config']){
-    const h=fixture(t,'whatsapp',{inheritedModel:change==='inherited-owner'});h.command('configure',{prohibitChinese:true});h.command('arm');const operation=h.invokeModel(),rejection=assert.rejects(operation,/变化|未完成|保护/),request=h.command('next');
-    if(change==='model')h.mediaModel.originalAttachment={newPublicAttachment:true};
-    else if(change==='model-method')h.AttachMedia.prototype.sendToChat=()=>Promise.resolve({mustNotSend:true});
-    else if(change==='inherited-owner')Object.getPrototypeOf(h.AttachMedia.prototype).sendToChat=()=>Promise.resolve({mustNotSend:true});
-    else if(change==='prep-method')h.Prep.prototype.sendToChat=()=>Promise.resolve({mustNotSend:true});
-    else h.command('configure',{configRevision:2,prohibitChinese:true});
-    h.command('resolve',{requestId:request.requestId,ok:true,text:'Stale approval'});await rejection;assert.equal(h.modelCalls.length,0,change);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');
-  }
-});
-
-test('双WA模型原生转发仍完整透传原Promise和参数；独立模型批准不能提交中文译文',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure']){
-    const h=fixture(t,platform),originalPromise=Promise.resolve({nativeForward:true}),input={chat:h.chat,options:{caption:'原生转发中文',forwardedFromWeb:true}},extra={publicExtra:true};let received;
-    h.command('disable');h.AttachMedia.prototype.sendToChat=function(...args){received={receiver:this,args};return originalPromise;};h.command('configure',{prohibitChinese:true});
-    assert.equal(h.mediaModel.sendToChat(input,extra),originalPromise);assert.equal(received.receiver,h.mediaModel);assert.equal(received.args[0],input);assert.equal(received.args[1],extra);assert.equal(h.command('next').state,'idle');
-  }
-  const h=fixture(t);h.command('configure',{prohibitChinese:true});h.command('arm');const operation=h.invokeModel(),rejection=assert.rejects(operation,/汉字|未完成/),request=h.command('next');h.command('resolve',{requestId:request.requestId,ok:true,text:'中文译文'});await rejection;assert.equal(h.calls.length,0);assert.equal(h.modelCalls.length,0);
-});
-
-test('WA手动ATTACH预览保护未装入时阻止发送，普通正文、转发、裁剪取消及英文不受图标误拦',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure']){
-    const h=startupFixture(t,platform),loader=h.window.require;
-    h.command('disable');h.window.require=name=>{if(name==='WAWebAttachMediaModel')throw Error('public fixture model module absent');return loader(name);};
-    h.config.translation={outgoing:false,prohibitChinese:true};h.ipcListeners.get('free:chat:config')({},h.config);
-    const send=()=>{},props={theme:'ATTACH',chat:h.chat,onSendMedia:send,mediaCollection:h.attachMediaContents};
-    const createTarget=(nativeProps=props,{sendIcon=true,input=false,onEnter,enterIsNewLine=false}={})=>{
-      const target={tagName:input?'DIV':'BUTTON',isContentEditable:input,parentElement:null,closest:()=>input?null:target,querySelector:()=>sendIcon?{}:null};
-      target.__reactFiber$public={memoizedProps:onEnter?{onEnter,enterIsNewLine}:nativeProps,return:onEnter?{memoizedProps:nativeProps,return:null}:null};return target;
-    };
-    const fire=(type,target,extra={})=>{const event={isTrusted:true,type,target,key:type==='keydown'?'Enter':undefined,preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;},...extra};h.dispatch(type,event);return event;};
-    assert.equal(fire('click',createTarget()).prevented,true);await new Promise(setImmediate);
-    assert.deepEqual(h.sent.find(value=>value.channel==='free:chat:blocked-send')?.payload,{pageToken:h.config.pageToken,conversationId:h.peer,conversationKey:platform+':'+h.peer,code:'caption-protection-unavailable'});assert.equal(h.requests.length,0);assert.equal(h.calls.length,0);
-    assert.equal(fire('keydown',createTarget(),{key:' '}).prevented,true);
-    assert.equal(fire('keydown',createTarget(props,{input:true,onEnter:send})).prevented,true);
-    assert.equal(fire('keydown',createTarget(props,{input:true,onEnter:()=>{}})).prevented,undefined,'unknown editor Enter is not assumed to send');
-    assert.equal(fire('click',createTarget({theme:'FORWARD',chat:h.chat,onSendMedia:send,mediaCollection:h.attachMediaContents})).prevented,undefined);
-    assert.equal(fire('click',createTarget({chat:h.chat,onSendText:send})).prevented,undefined);
-    assert.equal(fire('click',createTarget(props,{sendIcon:false})).prevented,undefined,'crop/cancel controls are not sends');
-    assert.equal(fire('click',createTarget(),{isTrusted:false}).prevented,undefined);
-    h.mediaModel.caption='Public caption';assert.equal(fire('click',createTarget()).prevented,undefined);
-    h.mediaModel.caption='中文';const before=h.pageEvents.get('click').length;h.config.translation.prohibitChinese=false;h.ipcListeners.get('free:chat:config')({},h.config);assert.equal(h.pageEvents.get('click').length,before-1);assert.equal(fire('click',createTarget()).prevented,undefined);
-  }
 });
 
 test('TGK root或槽位读取器未就绪时固定sendGrouped门仍拒绝中文，其他RPC和无附言保持原生路径',async t=>{
@@ -284,44 +250,6 @@ test('TGK root或槽位读取器未就绪时固定sendGrouped门仍拒绝中文�
   }
 });
 
-test('WA模型放行后原生错误保持原错误，缺集合未arm时拒绝翻译而不落回未知Prep',async t=>{
-  const h=fixture(t),nativeError=Error('public fixture upload rejected');h.command('disable');h.Prep.prototype.sendToChat=()=>Promise.reject(nativeError);h.command('configure');h.command('arm');
-  const operation=h.invokeModel(),rejection=assert.rejects(operation,error=>error===nativeError),request=h.command('next');h.command('resolve',{requestId:request.requestId,ok:true,text:'Approved caption'});await rejection;assert.equal(h.modelCalls.length,1);assert.equal(h.command('next').state,'idle');
-  const noScope=fixture(t);delete noScope.chat.attachMediaContents;await assert.rejects(noScope.invokeModel(),/明确点击/);assert.equal(noScope.modelCalls.length,0);assert.equal(noScope.calls.length,0);
-});
-test('双WA原生合同fixture等待门控，译文批准前不调用，成功只替换caption并保留receiver',async t=>{
-  for(const platform of ['whatsapp','whatsapp-pure']){
-    const h=fixture(t,platform);h.command('arm');const operation=h.invoke();assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');
-    const request=h.command('next');assert.equal(request.state,'pending');assert.equal(request.text,'公开附言');assert.equal(request.conversationId,h.peer);
-    assert.equal(h.command('resolve',{requestId:request.requestId,ok:true,text:'Public caption'}).state,'approved');
-    assert.deepEqual(await operation,{sent:true});assert.equal(h.calls.length,1);assert.equal(h.calls[0].receiver,h.prep);assert.equal(h.calls[0].caption,'Public caption');
-    assert.equal(h.command('resolve',{requestId:request.requestId,ok:true,text:'again'}).state,'expired');assert.equal(h.calls.length,1);
-  }
-});
-test('附言翻译失败、编辑、对象变化、owner变化与配置变化均不触发原生发送或替换原文',async t=>{
-  for(const mutation of ['failed','input','peer','owner','config','disable']){
-    const h=fixture(t);h.command('arm');const operation=h.invoke();const rejection=assert.rejects(operation,/变化|未完成|保留/);const request=h.command('next');
-    if(mutation==='input')h.command('invalidate');
-    else if(mutation==='peer')h.chat.id={_serialized:'19990000000@lid'};
-    else if(mutation==='owner')h.owner.value='18880000000@c.us';
-    else if(mutation==='config')h.command('configure',{configRevision:2});
-    else if(mutation==='disable')h.command('disable');
-    h.command('resolve',{requestId:request.requestId,ok:mutation!=='failed',text:'Should not send'});
-    await rejection;assert.equal(h.calls.length,0,mutation);assert.equal(h.options.caption,'公开附言');
-  }
-});
-test('没有可信发送手势时不提交；无附言保持原平台路径，关闭时恢复原方法',async t=>{
-  const h=fixture(t);await assert.rejects(h.invoke(),/明确点击/);assert.equal(h.calls.length,0);
-  h.options.caption=undefined;assert.deepEqual(await h.invoke(),{sent:true});assert.equal(h.calls.length,1);
-  const wrapped=h.Prep.prototype.sendToChat;assert.equal(typeof wrapped[Symbol.for('free.rebuild.caption.original.v1')],'function');
-  h.command('disable');assert.notEqual(h.Prep.prototype.sendToChat,wrapped);
-});
-test('原生提交已经触发后保留真实Promise；晚配置变化不自动重试或声称撤回',async t=>{
-  const h=fixture(t);let resolve;h.command('disable');h.Prep.prototype.sendToChat=function(input){h.calls.push(input.options.caption);return new Promise(yes=>resolve=yes);};h.command('configure');h.command('arm');
-  const operation=h.invoke(),request=h.command('next');h.command('resolve',{requestId:request.requestId,ok:true,text:'One native handoff'});await new Promise(setImmediate);assert.deepEqual(h.calls,['One native handoff']);
-  h.command('configure',{configRevision:2});assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,1,'in-flight native operation must remain tracked');
-  resolve({sent:true});assert.deepEqual(await operation,{sent:true});assert.equal(h.calls.length,1);assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,0);
-});
 test('TGK仅固定sendGrouped门控，其他RPC透传；后台任务可使用明确original方法',async t=>{
   const h=fixture(t,'telegram-k');await h.proxy.invoke('manager',{name:'appMessagesManager',method:'getMessage',args:[],accountNumber:1},false);assert.equal(h.calls.length,1);
   h.command('arm');const operation=h.invoke();assert.equal(h.calls.length,1);const request=h.command('next');assert.equal(request.conversationId,h.peer);
@@ -340,31 +268,3 @@ test('TGK账号切换事件及slot变化使已翻译的旧附件提交失效',as
   }
 });
 
-test('WA同owner连接离开又恢复也使旧附言失效，关闭移除Socket监听',async t=>{
-  const h=fixture(t);h.command('arm');const operation=h.invoke(),rejection=assert.rejects(operation,/变化/),request=h.command('next');
-  h.socket.state='UNPAIRED';h.socketEvents.get('change:state')();h.socket.state='CONNECTED';h.socketEvents.get('change:state')();
-  h.command('resolve',{requestId:request.requestId,ok:true,text:'Old auth result'});await rejection;assert.equal(h.calls.length,0);assert.equal(h.options.caption,'公开附言');h.command('disable');assert.equal(h.socketEvents.size,0);
-});
-
-test('原生编辑/配置失效发有限取消标识，不把caption内容送到页面消息事件',async t=>{
-  const h=fixture(t);h.command('arm');const operation=h.invoke(),rejection=assert.rejects(operation,/变化/),request=h.command('next');h.command('invalidate');await rejection;
-  const event=h.notifications.find(value=>value.type==='free-rebuild-caption-cancelled-v1');assert.deepEqual(plain(event),{type:'free-rebuild-caption-cancelled-v1',requestId:request.requestId});assert.equal(Object.values(event).some(value=>String(value).includes('公开附言')),false);
-});
-test('无可靠owner、错误来源、过期token与未登记resolve不得授予发送',async t=>{
-  const h=fixture(t);h.owner.value='';h.command('arm');await assert.rejects(h.invoke(),/未可靠识别/);assert.equal(h.calls.length,0);
-  assert.equal(h.command('next',{pageToken:'not-this-page'}).state,'unavailable');assert.equal(h.command('resolve',{requestId:'unknown-request',ok:true,text:'unapproved'}).state,'expired');
-  h.context.location.origin='https://untrusted.invalid';assert.equal(h.command('configure').state,'unavailable');
-});
-
-test('原生中文URL附言串到生产ChatBridge时免API但仍阻断，原附言与原附件不变',async t=>{
-  const {ChatBridge}=require('../src/chat-bridge.cjs'),{EventEmitter}=require('node:events');
-  for(const platform of ['whatsapp','whatsapp-pure','telegram-k']){
-    const h=fixture(t,platform);h.options.caption='https://example.invalid/中文';h.command('arm');const operation=h.invoke(),rejection=assert.rejects(operation,/未完成|保留/),request=h.command('next');
-    const handlers=new Map(),ipcMain=new EventEmitter();ipcMain.handle=(key,value)=>handlers.set(key,value);let apiCalls=0;
-    const webContents={mainFrame:{url:platform==='telegram-k'?'https://web.telegram.org/k/':'https://web.whatsapp.com/'},isDestroyed:()=>false};
-    const account={id:'caption-test-account',platform,translation:{outgoing:true,incoming:true,to:'zh',outgoingTo:'en',prohibitChinese:true}},record={id:account.id,view:{webContents},pageToken:'caption-test-page',chatRevision:1,chatConfigRevision:1,context:{conversationId:h.peer,conversationKey:platform+':'+h.peer,conversationType:'private'}};
-    const bridge=new ChatBridge({ipcMain,views:new Map([[record.id,record]]),getAccount:()=>account,getService:()=>({provider:'google'}),getSelectedId:()=>record.id,translate:async()=>{apiCalls++;return{text:'Should not call'};},getSettings:()=>({readOnlyInspection:false}),send(){},report(){}});
-    const event={sender:webContents,senderFrame:webContents.mainFrame},payload={pageToken:record.pageToken,configRevision:1,requestId:request.requestId,conversationId:h.peer,conversationKey:platform+':'+h.peer,conversationType:'private',text:request.text};
-    await assert.rejects(handlers.get('free:chat:caption')(event,payload),/汉字/);h.command('resolve',{requestId:request.requestId,ok:false});await rejection;bridge.close();assert.equal(apiCalls,0);assert.equal(h.calls.length,0);assert.equal(h.options.caption,'https://example.invalid/中文');
-  }
-});

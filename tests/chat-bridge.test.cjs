@@ -62,6 +62,28 @@ function harness(t, translator = async ({ text }) => ({ text: '译文：' + text
 }
 const incoming = text => ({ direction: 'incoming', text,timestamp:Math.floor(Date.now()/1000),conversationId:'peer-a',conversationKey:'conversation-a' });
 
+test('生产配置传递已验证的当前会话类型，语音仅附独立布尔开关且不改变文字设置',t=>{
+  const h=harness(t);h.bridge.getVoiceSettings=()=>({voiceEnabled:true,voiceAuto:true});
+  h.emit('ready',{pageToken:'public-contract-page'});
+  const latest=()=>h.guest.findLast(item=>item.channel==='free:chat:config').payload;
+  assert.equal(latest().conversationType,'private');assert.equal(latest().settings.voiceEnabled,true);assert.equal(latest().settings.voiceAuto,true);
+  const textSettings=JSON.stringify(h.bridge.getSettings());
+  h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'group'});assert.equal(latest().conversationType,'group');assert.equal(latest().contextOnly,true);
+  h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'unverified-kind'});assert.equal(latest().conversationType,'unknown');
+  h.account.chatSettings={'peer-a':{kind:'private'}};h.bridge.configure(h.record);assert.equal(h.record.context.conversationType,'unknown');assert.equal(latest().conversationType,'private');assert.equal(h.bridge.contextPolicy(h.record,incoming('Public effective private')).incoming,true);
+  h.account.chatSettings['peer-a'].kind='group';h.bridge.configure(h.record);assert.equal(latest().conversationType,'group');assert.throws(()=>h.bridge.contextPolicy(h.record,incoming('Public effective group')),/群组翻译尚未开启/);
+  h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'private'});assert.equal(latest().conversationType,'private','known native kind takes priority over an old override');
+  h.record.context=null;h.bridge.configure(h.record);assert.equal(latest().conversationType,'unknown');assert.equal(JSON.stringify(h.bridge.getSettings()),textSettings);
+  assert.doesNotMatch(JSON.stringify(latest()),/private-api-key|private-proxy-password|endpoint|audioModel|apiKeyEncrypted/);
+});
+
+test('媒体预览失败通知保留准备／未提交／结果未明区别，不接收网页私密错误正文',t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'fixture-page-token'});h.host.length=0;
+  const cases=[['caption-prepare-failed',/原附件和附言已保留/],['caption-native-not-submitted',/未提交/],['caption-native-uncertain',/不要直接重复发送/]];
+  for(const [code,reason]of cases){h.emit('blocked-send',{pageToken:'fixture-page-token',conversationId:'peer-a',conversationKey:'conversation-a',code,text:'private caption fixture',error:'private native error fixture'});const notice=h.host.at(-1);assert.equal(notice.code,code);assert.match(notice.error,reason);assert.doesNotMatch(JSON.stringify(notice),/private caption fixture|private native error fixture/);}
+  assert.equal(h.host.length,cases.length);
+});
+
 for(const platform of ['telegram-k','telegram-z'])test(platform+' 本人展示翻译使用对方语言到我方语言，保留总开关、历史、对象及页面约束',async t=>{
   const h=harness(t);h.account.platform=platform;h.account.translation.from='es';h.account.translation.outgoingTo='en';h.account.translation.to='zh';h.emit('ready',{pageToken:'telegram-self-page'});
   const payload={...incoming('Public own native Telegram message'),direction:'self',pageToken:h.record.pageToken};

@@ -1,0 +1,31 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Public voice service settings fixture</title>
+<style>body{font:15px Arial;margin:0;background:#fafafa}#pane-side{float:left;width:220px;padding:12px}#main{margin-left:240px;padding:14px;min-height:430px}.voice-row{margin:10px;padding:12px;border:1px solid #c5d8c0;background:#e7f8df;width:440px}footer{padding:12px}[contenteditable]{min-height:32px;border:1px solid #bbb}button{padding:5px}</style></head><body>
+<h1>Public audio contract fixture — no real account or send</h1><aside id="pane-side"><div aria-selected="true">Public peer</div></aside><main id="main"><header>Public peer</header><div id="messages"></div><footer><div contenteditable="true" role="textbox"></div><button aria-label="Send">Send</button></footer></main>
+<script>
+const peer='10001@lid',wid={user:'10001',server:'lid',_serialized:peer};
+let next=0,downloads=0,nativeSends=0;const models=[],byKey=new Map(),blobs=new Map(),handlers=new Map();
+function on(names,callback){for(const name of names.split(/\s+/)){if(!handlers.has(name))handlers.set(name,new Set());handlers.get(name).add(callback);}}
+function off(names,callback){for(const name of names.split(/\s+/))handlers.get(name)?.delete(callback);}
+const Msg={_models:models,get:key=>byKey.get(typeof key==='string'?key:key?._serialized),on,off};
+const socketHandlers=new Map(),Socket={state:'CONNECTED',hasSynced:true,on(names,callback){for(const name of names.split(/\s+/)){if(!socketHandlers.has(name))socketHandlers.set(name,new Set());socketHandlers.get(name).add(callback);}},off(names,callback){for(const name of names.split(/\s+/))socketHandlers.get(name)?.delete(callback);}};
+const chat={__x_id:wid,__x_archive:false,__x_mute:{expiration:0},__x_unreadCount:0,__x_pendingInitialLoading:false,msgs:{_models:models,msgLoadState:{__x_contextLoaded:true,__x_noEarlierMsgs:true,__x_isLoadingEarlierMsgs:false,__x_isLoadingRecentMsgs:false,__x_isLoadingAroundMsgs:false,__x_isRepairingMsgHistory:false}}};
+const Chat={_models:[chat],get:id=>id===peer?chat:undefined,on(){},off(){}};
+window.require=name=>{if(name==='WAWebCollections')return{Msg,Chat};if(name==='WAWebChatCollection')return{ChatCollection:Chat};if(name==='WAWebSocketModel')return{Socket};if(name==='WAWebFrontendChatGetters')return{getShouldAppearInList:()=>true};if(name==='WAWebMediaInMemoryBlobCache')return{InMemoryMediaBlobCache:{get:key=>blobs.get(key)}};throw Error('Unavailable public native module '+name);};
+for(const node of [document.querySelector('#main > header'),document.querySelector('#pane-side [aria-selected]')])Object.defineProperty(node,'__reactProps$public',{value:{chat}});
+function append({fresh=false,text='',self=false,voice=true}={}){
+  const short='PUBLIC'+String(++next).padStart(5,'0'),id={id:short,fromMe:self,remote:wid,_serialized:String(self)+'_'+peer+'_'+short};
+  const bytes=Uint8Array.of(79,103,103,83,next),hash='public-voice-'+short;
+  const model={id,__x_id:id,type:voice?'ptt':'chat',mimetype:'audio/ogg',size:bytes.length,__x_t:Math.floor(Date.now()/1000)-(fresh?0:600),__x_star:false,isNewMsg:fresh,mediaData:{mediaStage:'RESOLVED'},mediaObject:{filehash:hash}};
+  model.downloadMedia=async options=>{downloads++;if(options.downloadEvenIfExpensive!==true||options.rmrReason!==1)throw Error('Incorrect public native download contract');};
+  blobs.set(hash,new Blob([bytes],{type:'audio/ogg'}));models.push(model);byKey.set(id._serialized,model);
+  // Native model arrival is intentionally emitted before the DOM is mounted.
+  if(fresh)for(const listener of handlers.get('add')||[])listener(model);
+  const row=document.createElement('div');row.dataset.id=id._serialized;row.dataset.testid='msg-container';row.className=voice?'voice-row':'text-row';
+  const tail=document.createElement('span');tail.dataset.testid=self?'tail-out':'tail-in';row.append(tail);
+  if(voice)row.append(document.createTextNode('Public native audio '+short));else{const body=document.createElement('span');body.dataset.testid='selectable-text';body.className='selectable-text';body.textContent=text;row.append(body);}
+  Object.defineProperty(row,'__reactProps$public',{value:{msg:model}});document.querySelector('#messages').append(row);return id._serialized;
+}
+document.querySelector('footer button').onclick=()=>nativeSends++;
+window.fixture={addVoice:options=>append({...options,voice:true}),addText:text=>append({fresh:true,text,voice:false}),downloads:()=>downloads,nativeSends:()=>nativeSends,metadata:()=>({addListeners:handlers.get('add')?.size||0,socketState:Socket.state,socketSynced:Socket.hasSynced,models:models.map(model=>({id:model.id._serialized,fromMe:model.id.fromMe,isNewMsg:model.isNewMsg,type:model.type}))})};
+fixture.addVoice();
+</script></body></html>

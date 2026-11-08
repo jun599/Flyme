@@ -300,7 +300,7 @@ test('公共open/resume在旧平台拒绝前不取消B草稿确认、不改磁�
 function navigationActions(store){
   const calls=[],scope={store,quitting:false,currentView:{id:A},actions:{},newMessages:{delete:id=>calls.push(['unread',id])},
     accountById:id=>{if(![A,B].includes(id))throw Error('账号不存在');return{id};},
-    chatBridge:{invalidate:id=>calls.push(['invalidate',id])},voiceBridge:{update:id=>calls.push(['voice',id])},
+    chatBridge:{invalidate:id=>calls.push(['invalidate',id])},voiceBridge:{cancelManual:id=>calls.push(['voice',id])},
     state:()=>({selectedId:store.state.selectedId}),sendState:()=>{calls.push(['state',store.state.selectedId]);return{selectedId:store.state.selectedId};},
     activate:id=>{calls.push(['activate',id]);return Promise.resolve();},showError:error=>calls.push(['error',error])};
   vm.runInNewContext('actions={'+section('  selectAccount:async input=>{','  deleteAccount:')+'};'+section('actions.selectPlatform=async input=>{',"for (const action of ['resumeAccount','openAccount'])"),scope);
@@ -326,13 +326,13 @@ test('异步导航失败原样报错且不发布成功或激活；退出时已�
   const gate=deferred();store.selectNavigationAsync=()=>gate.promise;const request=h.scope.actions.selectAccount({id:B});h.scope.quitting=true;store.state.selectedId=B;gate.resolve();assert.equal((await request).selectedId,B);assert.equal(h.calls.some(([kind])=>kind==='activate'),false);
 });
 
-test('退出同时等待导航、译文缓存、任务与代理；任一保存失败留诊断且不提前退出',async()=>{
+test('退出同时等待导航、文字及语音缓存、任务与代理；任一保存失败留诊断且不提前退出',async()=>{
   for(const fail of['none','navigation','cache']){
-    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),events=[],scope={messageJobsShutdownTask:jobsGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
+    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),voiceGate=deferred(),events=[],scope={messageJobsShutdownTask:jobsGate.promise,voiceShutdownTask:voiceGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
     vm.runInNewContext(section("app.on('before-quit',event=>{","app.on('window-all-closed'"),scope);
     scope.handler({preventDefault:()=>events.push('prevent')});await settle();assert.equal(events.includes('quit'),false);assert.equal(events.filter(x=>x==='navigation').length,1);
     if(fail==='navigation')gate.reject(Error('public pending navigation failure'));else gate.resolve();await settle();assert.equal(events.includes('quit'),false);
-    if(fail==='cache')cacheGate.reject(Error('public pending cache failure'));else cacheGate.resolve();await settle();assert.equal(events.includes('quit'),false);jobsGate.resolve();await scope.proxyShutdownTask;
+    if(fail==='cache')cacheGate.reject(Error('public pending cache failure'));else cacheGate.resolve();await settle();assert.equal(events.includes('quit'),false);jobsGate.resolve();await settle();assert.equal(events.includes('quit'),false);voiceGate.resolve();await scope.proxyShutdownTask;
     assert.equal(events.filter(x=>x==='quit').length,1);assert.equal(events.includes('navigation-save-failed'),fail==='navigation');assert.equal(events.includes('translation-cache-save-failed'),fail==='cache');assert.equal(scope.proxyShutdownComplete,true);
     scope.handler({preventDefault:()=>assert.fail('Completed shutdown must not block again')});assert.equal(events.filter(x=>x==='navigation').length,1);
   }

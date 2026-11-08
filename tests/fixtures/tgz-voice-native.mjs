@@ -2,8 +2,8 @@
 window.fixtureModuleExecutions=(window.fixtureModuleExecutions||0)+1;
 const bytes=Uint8Array.of(79,103,103,83,1),callbacks=new Set(),calls=[],cancellations=[];
 let owner={id:'70000001',isSelf:true},list={chatId:'10001',type:'thread',threadId:-1},media={mediaType:'voice',id:'87654321',size:5};
-let message={id:42,chatId:'10001',content:{voice:media}},held=null,mode='ok',removedCallbacks=0;
-const global={currentUserId:owner.id,auth:{state:'authorizationStateReady'},users:{byId:{[owner.id]:owner}}};
+let message={id:42,chatId:'10001',isOutgoing:false,date:Math.floor(Date.now()/1000)-3600,content:{voice:media}},held=null,mode='ok',removedCallbacks=0;
+const global={currentUserId:owner.id,auth:{state:'authorizationStateReady'},users:{byId:{[owner.id]:owner,'10001':{id:'10001'}}},chats:{byId:{'10001':{id:'10001',type:'chatTypePrivate'}},lastMessageIds:{all:{'10001':42}}},messages:{byChatId:{'10001':{byId:{42:message}}}}};
 for(const key of ['sessionData','authKey','contacts','text'])Object.defineProperty(global,key,{get(){throw Error('Unexpected private-field read');}});
 export function Xp(){return global;}
 export function Po(value){if(value!==global)throw Error('global singleton differs');return list;}
@@ -26,7 +26,7 @@ window.fixture={
   resolveAt(index){const call=calls[index];if(held===call)held=null;call?.resolve?.();if(call)delete call.resolve;},
   initializeQueuedWorker(){for(const call of calls)if(call.queued){call.queued=false;call.progress(0.5);call.resolve?.();delete call.resolve;}},
   ownerChange(){global.currentUserId='80000001';notify();},restore(){global.currentUserId=owner.id;global.auth.state='authorizationStateReady';notify();},
-  listChange(){list={...list};notify();},mediaChange(){media={...media};message={...message,content:{voice:media}};notify();},
+  listChange(){list={...list};notify();},mediaChange(){media={...media};message={...message,content:{voice:media}};global.messages.byChatId['10001'].byId[42]=message;notify();},
   stats:()=>({downloads:calls.length,cancellations:cancellations.length,ownCallbacks:cancellations.every(callback=>calls.some(call=>call.progress===callback)),subscribers:callbacks.size,removedCallbacks,moduleExecutions:window.fixtureModuleExecutions,pending:!!held,queued:calls.filter(call=>call.queued).length})
 };
 window.addEventListener('pagehide',()=>sessionStorage.setItem('public-fixture-voice-dispose',JSON.stringify({subscribers:callbacks.size,removedCallbacks})));

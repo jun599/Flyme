@@ -4,10 +4,10 @@ const { ipcRenderer, contextBridge } = require('electron');
 
 const adapters = {
   whatsapp: {
-    incoming: '#main .message-in .selectable-text, #main [data-testid="selectable-text"]', readRoot: '#main',
+    incoming: '#main .message-in .selectable-text, #main [data-testid~="selectable-text"]', readRoot: '#main',
     composer: '#main footer [contenteditable="true"]',
     send: '#main footer button[aria-label="发送"], #main footer button[aria-label="Send"], #main footer [data-icon="send"], #main footer [data-icon="wds-ic-send-filled"]',
-    context: '#main .message-in .selectable-text, #main .message-out .selectable-text, #main [data-testid="selectable-text"]', contextRoot: '.message-in, .message-out, [data-id]', contextSelf: '.message-out',
+    context: '#main .message-in .selectable-text, #main .message-out .selectable-text, #main [data-testid~="selectable-text"]', contextRoot: '.message-in, .message-out, [data-id]', contextSelf: '.message-out',
     identity: '#main > header', active: '#pane-side [aria-selected="true"], [role="grid"] [aria-selected="true"]'
   },
   'telegram-k': {
@@ -696,7 +696,7 @@ function renderedMessages() {
   // ponytail: only the last 300 rendered texts are scanned; virtualized history is handled when mounted.
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
   const candidates=adapter?all(wa||adapterName==='telegram-k'?adapter.context:adapter.incoming):[];
-  if(wa&&whatsappStarredDirections.size)for(const row of all('[data-id][data-testid]'))if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
+  if(wa&&whatsappStarredDirections.size)for(const row of all('[data-id][data-testid]'))if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid~="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
   const elements = candidates.filter(element => visible(element) && !element.closest('.is-service, [data-free-translation], [data-testid="msg-meta"]') && (wa||telegramAdapter()?true:googleAdapter()?!!googleDirection(element):lineZoomAdapter()?lineZoomMessages.has(element):!element.closest('.is-out, .own, .message-out'))).slice(-300);
   if (adapterName !== 'google-chat') return elements;
   // Original Google Chat chooses one text container per message row.
@@ -707,7 +707,7 @@ function whatsappMessageContent(element) {
   const row=whatsappBodyRow(element);
   // The bounded page candidates discover rows; every caller then reads the same
   // whole physical row, so a discovery cutoff cannot upload a partial caption.
-  const selector=whatsappStarredDirections.has(row.getAttribute('data-id'))?'.selectable-text, [data-testid="selectable-text"]':adapter.context;
+  const selector=whatsappStarredDirections.has(row.getAttribute('data-id'))?'.selectable-text, [data-testid~="selectable-text"]':adapter.context;
   const candidates=[...row.querySelectorAll(selector)];
   if(element===row&&row.matches(selector))candidates.unshift(row);
   const selected=candidates.filter(node=>visible(node)&&whatsappBodyRow(node)===row&&!node.closest(MESSAGE_NON_BODY+', .is-service'));
@@ -976,12 +976,18 @@ function invalidate(reason) {
   status();
 }
 function validPending(record) {
-  return !inspectionOnly() && record && record.generation === generation && record.href === location.href && record.element.isConnected && composer() === record.element && (record.composerRevision === undefined || record.composerRevision === composerRevision) && readDraft(record.element) === record.snapshot && (!record.sourceElement || record.sourceElement.isConnected && readDraft(record.sourceElement) === record.sourceSnapshot) && conversationKey(record.element) === record.conversationKey;
+  return !inspectionOnly() && record && record.generation === generation && record.href === location.href && record.element.isConnected && composer() === record.element && (record.sendScope === undefined || record.sendScope === textSendScope(record.element)) && (record.composerRevision === undefined || record.composerRevision === composerRevision) && readDraft(record.element) === record.snapshot && (!record.sourceElement || record.sourceElement.isConnected && readDraft(record.sourceElement) === record.sourceSnapshot) && conversationKey(record.element) === record.conversationKey;
 }
 function checkPending() { if (!inspectionOnly() && pending && !editing && !validPending(pending)) invalidate('页面、会话或草稿已变化'); }
-function resolveSend() {
+const textSendScope = element => ['whatsapp','whatsapp-pure'].includes(adapterName) ? element?.closest?.('#main footer') || null : null;
+function resolveSend(element = composer()) {
   let match;
-  if (adapterName === 'zoom') {
+  if (['whatsapp','whatsapp-pure'].includes(adapterName)) {
+    const scope=textSendScope(element);
+    if(!scope)return null;
+    const buttons=[...new Set([...scope.querySelectorAll(adapter.send)].filter(visible).map(node=>node.matches('button, [role="button"], input[type="submit"]')?node:node.closest('button, [role="button"]')).filter(button=>visible(button)&&!button.disabled&&button.getAttribute('aria-disabled')!=='true'))];
+    return buttons.length===1?buttons[0]:null;
+  } else if (adapterName === 'zoom') {
     const target = zoomEditor();
     const buttons = target ? [...target.panel.querySelectorAll(`[data-testid="${ZOOM_EDITORS[target.mode][1]}"]`)].filter(visible) : [];
     if (buttons.length !== 1) return null;
@@ -1370,6 +1376,45 @@ function eventComposer(event) {
   return candidates.find(element=>path.includes(element)) || (['whatsapp','whatsapp-pure'].includes(adapterName)
     ? path.find(element=>element?.isContentEditable&&element.closest('#main footer')&&visible(element)) : null) || null;
 }
+// ATTACH is a separate native transaction even when WhatsApp places its caption
+// inside #main footer. Read only the gesture's nodes and current chat collection;
+// never let the ordinary text command replace or submit that media draft.
+function readWhatsAppMediaPreviewInMainWorld(editorIndex,buttonIndex,peer) {
+  const field=(value,key)=>{const receiver=value;for(let depth=0;value&&depth<8;depth++,value=Object.getPrototypeOf(value)){const descriptor=Object.getOwnPropertyDescriptor(value,key);if(descriptor)return Object.hasOwn(descriptor,'value')?descriptor.value:typeof descriptor.get==='function'?Reflect.apply(descriptor.get,receiver,[]):undefined;}};
+  const roots=[];
+  if(editorIndex>=0)roots.push(document.querySelectorAll('[contenteditable]')[editorIndex]);
+  if(buttonIndex>=0)roots.push(document.querySelectorAll('button,[role="button"]')[buttonIndex]);
+  const visited=new Set();
+  for(const root of roots)for(let node=root,depth=0;node&&depth<25;node=node.parentElement,depth++){
+    const key=Object.getOwnPropertyNames(node).find(name=>name.startsWith('__reactFiber$'));
+    for(let fiber=key&&field(node,key),count=0;fiber&&count<100&&!visited.has(fiber);fiber=field(fiber,'return'),count++){
+      visited.add(fiber);const props=field(fiber,'memoizedProps');
+      if(field(props,'theme')==='ATTACH'&&typeof field(props,'onSendMedia')==='function'&&typeof field(field(props,'mediaCollection'),'getModelsArray')==='function'&&field(props,'chat'))return true;
+    }
+  }
+  try{
+    const loader=window.require||window.importFn;
+    if(typeof loader!=='function'||!peer)return false;
+    const chats=field(Reflect.apply(loader,window,['WAWebCollections']),'Chat'),get=field(chats,'get');
+    if(typeof get!=='function')return false;
+    const chat=Reflect.apply(get,chats,[peer]),collection=field(chat,'attachMediaContents'),models=field(collection,'getModelsArray');
+    const values=typeof models==='function'?Reflect.apply(models,collection,[]):null;
+    return Array.isArray(values)&&values.length>0;
+  }catch{return false;}
+}
+function whatsappMediaPreview(element,event) {
+  if(!['whatsapp','whatsapp-pure'].includes(adapterName))return false;
+  const target=event?.target?.closest?.('button,[role="button"]');
+  try{return contextBridge.executeInMainWorld({func:readWhatsAppMediaPreviewInMainWorld,args:[element?all('[contenteditable]').indexOf(element):-1,target?all('button,[role="button"]').indexOf(target):-1,context.conversationId]})===true;}
+  catch{return false;}
+}
+function composerForSendButton(button) {
+  if(!['whatsapp','whatsapp-pure'].includes(adapterName))return composer();
+  const scope=textSendScope(button);
+  if(!scope)return composer();
+  const candidates=all(adapter.composer).filter(element=>visible(element)&&textSendScope(element)===scope);
+  return candidates.length===1?candidates[0]:candidates.find(element=>element===document.activeElement)||null;
+}
 // Read only on a send gesture. WA's own plugin uses its Enter preference and
 // Lexical composition state, not KeyboardEvent.isComposing/keyCode alone.
 function readWhatsAppSendStateInMainWorld(index) {
@@ -1404,6 +1449,7 @@ const shouldIntercept = element => {
 };
 function prepare(event, element, source = element) {
   if(inspectionOnly())return;
+  if(whatsappMediaPreview(element,event)){invalidate('附件预览已打开，普通文字发送已暂停');return;}
   // A send command releases pending before awaiting native editing/submit.
   // Keep that in-flight commit as the lock: a second Enter must not create a
   // fresh prepare that makes the host invalidate the first submission.
@@ -1432,7 +1478,7 @@ function prepare(event, element, source = element) {
   if (pending && validPending(pending)) return;
   const draftId = `${Date.now().toString(36)}-${++sequence}`;
   const inputMode = source === auxiliaryInput ? 'auxiliary' : 'native';
-  pending = { draftId, element, text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: conversationKey(element), href: location.href, generation, composerRevision };
+  pending = { draftId, element, sendScope:textSendScope(element), text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: conversationKey(element), href: location.href, generation, composerRevision };
   send('free:chat:prepare-send', { pageToken, draftId, text, inputMode, emotion:'正常',conversationId: context.conversationId, conversationKey: pending.conversationKey, conversationType: context.conversationType });
   if (auxiliary?.isConnected) renderDoubleInput();
   status();
@@ -1512,6 +1558,7 @@ window.addEventListener('keydown', event => {
   if (!event.isTrusted || event.key !== 'Enter' || approved) return;
   const source = eventComposer(event);
   if (!source)return;
+  if(whatsappMediaPreview(source,event)){invalidate('附件预览已打开，普通文字发送已暂停');return;}
   const intent=nativeEnterIntent(event,source);
   if(intent===null){
     if(!/\p{Script=Han}/u.test(readDraft(source))||!currentSendPolicy(event,source))return;
@@ -1538,13 +1585,14 @@ window.addEventListener('click', event => {
   if(inspectionOnly())return;
   if (!event.isTrusted && !approved) return;
   const button = all(adapter?.send).find(node=>visible(node)&&within(event,node)) || (['whatsapp','whatsapp-pure'].includes(adapterName)?event.composedPath().find(node=>node?.matches?.('button, [role="button"]')&&node.closest('#main footer')&&(/^(send|发送)$/i.test(node.getAttribute('aria-label')||'')||node.querySelector('[data-icon="send"], [data-icon="wds-ic-send-filled"]'))):null) || resolveSend();
-  if (within(event, button)) { if (!approved || approved.button !== button) prepare(event, composer()); }
+  if (within(event, button)) { if (!approved || approved.button !== button) prepare(event, composerForSendButton(button)); }
   else if (pending && !within(event, pending.element) && !within(event, pending.sourceElement)) invalidate('页面操作使原确认失效');
 }, true);
 window.addEventListener('submit', event => {
   if(inspectionOnly())return;
   const element = composer(),sources=all(adapter?.composer).filter(node=>visible(node)&&node.closest('form')===event.target);
   if(element?.closest('form')===event.target&&!sources.includes(element))sources.push(element);
+  if(whatsappMediaPreview(element,event)){invalidate('附件预览已打开，普通文字发送已暂停');return;}
   if(!approved&&sources.length){
     const source=sources.find(node=>/\p{Script=Han}/u.test(readDraft(node)))||sources[0];
     if(!currentSendPolicy(event,source))return;
@@ -1585,11 +1633,12 @@ window.addEventListener('keydown',event=>{
 
 async function writeDraft(element, text, commandId) {
   if(inspectionOnly())throw new Error('只读结构检查期间不修改草稿');
+  if(whatsappMediaPreview(element))throw new Error('附件预览已打开，普通文字回填或发送已暂停');
   const revision = generation, href = location.href, key = conversationKey();
   if (stopped || !key || !element?.isConnected || composer() !== element) throw new Error('网页或聊天对象已变化，草稿未替换');
-  const editorRevision = composerRevision, snapshot=readDraft(element), commit=activeCommit, cancelled=commit?.cancelled;
+  const editorRevision = composerRevision, sendScope=textSendScope(element), snapshot=readDraft(element), commit=activeCommit, cancelled=commit?.cancelled;
   const staging=commit?.stageOnly&&text===commit.text&&pending===commit.record;
-  const current=()=>!inspectionOnly()&&!stopped&&generation===revision&&location.href===href&&element.isConnected&&composer()===element&&composerRevision===editorRevision&&conversationKey()===key&&readDraft(element)===snapshot&&(!commit||commit.cancelled===cancelled)&&(!staging||pending===commit.record&&validPending(commit.record));
+  const current=()=>!inspectionOnly()&&!stopped&&generation===revision&&location.href===href&&element.isConnected&&composer()===element&&textSendScope(element)===sendScope&&composerRevision===editorRevision&&conversationKey()===key&&readDraft(element)===snapshot&&(!commit||commit.cancelled===cancelled)&&(!staging||pending===commit.record&&validPending(commit.record))&&!whatsappMediaPreview(element);
   let nativeEdit=null;
   if (snapshot === text) return;
   if(activeNativeEdit)throw new Error('原生草稿编辑仍在处理中，请稍后重试');
@@ -1745,8 +1794,9 @@ async function command(payload) {
       if (payload.action === 'send') {
         await new Promise(resolve => setTimeout(resolve, 0));
         if (commit.cancelled) throw new Error('本次提交已取消，草稿已保留');
-        if (stopped || pending && pending.draftId !== record.draftId || generation !== record.generation || location.href !== record.href || !record.element.isConnected || composer() !== record.element || record.composerRevision !== composerRevision || conversationKey(record.element) !== record.conversationKey || readDraft(record.element) !== payload.text || record.sourceElement !== record.element && (!record.sourceElement?.isConnected || readDraft(record.sourceElement) !== record.sourceSnapshot)) throw new Error('页面、会话或草稿已变化，译文留在输入框中');
-        const button = resolveSend();
+        if (stopped || pending && pending.draftId !== record.draftId || generation !== record.generation || location.href !== record.href || !record.element.isConnected || composer() !== record.element || record.sendScope!==undefined&&record.sendScope!==textSendScope(record.element) || record.composerRevision !== composerRevision || conversationKey(record.element) !== record.conversationKey || readDraft(record.element) !== payload.text || record.sourceElement !== record.element && (!record.sourceElement?.isConnected || readDraft(record.sourceElement) !== record.sourceSnapshot)) throw new Error('页面、会话或草稿已变化，译文留在输入框中');
+        if(whatsappMediaPreview(record.element))throw new Error('附件预览已打开，普通文字发送已暂停');
+        const button = resolveSend(record.element);
         if (!button) throw new Error('未找到真实发送按钮，本次未发送');
         commit.submitted = true;
         approved = { button };

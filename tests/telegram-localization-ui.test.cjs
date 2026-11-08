@@ -9,7 +9,7 @@ const copy=value=>JSON.parse(JSON.stringify(value));
 // Telegram scripts, network, real profiles or language-pack side effects.
 function harness(settings={}) {
   const nodes=new Map(),node=selector=>{
-    if(!nodes.has(selector))nodes.set(selector,{id:selector.slice(1),value:'',checked:false,disabled:false,hidden:true,textContent:'',innerHTML:'',dataset:{},querySelector:()=>null,querySelectorAll:()=>[],setAttribute(){},getAttribute(){return null;},classList:{contains:()=>false,toggle(){}}});
+    if(!nodes.has(selector))nodes.set(selector,{id:selector.slice(1),value:'',checked:false,disabled:false,hidden:true,textContent:'',innerHTML:'',dataset:{},closest:()=>null,querySelector:()=>null,querySelectorAll:()=>[],setAttribute(){},getAttribute(){return null;},classList:{contains:()=>false,toggle(){}}});
     return nodes.get(selector);
   };
   node('#setting-client-close-type').value='2';
@@ -33,7 +33,7 @@ function harness(settings={}) {
     return vm.runInContext((wrap?'run(':'(')+match[1]+')',context);
   }
   const submit=compile(/\$\('#settings-form'\)\.onsubmit = run\((async event => \{[\s\S]*?\n  \})\);/,true);
-  const input=compile(/\$\('#settings-form'\)\.oninput = (event => \{[^\n]*\});/);
+  const input=compile(/\$\('#settings-form'\)\.oninput = (event => \{[\s\S]*?\n  \});/);
   const view=compile(/window\.free\.onView\((view => \{[\s\S]*?\n    \})\);/);
   function push(next=saved){saved=copy(next);context.nextState=copy(next);vm.runInContext('updateState(nextState)',context);}
   push();

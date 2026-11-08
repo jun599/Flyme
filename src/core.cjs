@@ -49,7 +49,8 @@ const DEFAULT_SETTINGS = {
   pauseTransFromSelf:true, tgChinese:false, wsArchive:true, audioModel:'',
   translation:{provider:'google',endpoint:'',model:'',prompt:''},
   translationTool:{from:'auto',to:'zh'},
-  ai:{endpoint:'https://api.openai.com/v1',model:''}
+  ai:{endpoint:'https://api.openai.com/v1',model:''},
+  voice:{enabled:false,reuseTranslation:true,endpoint:'',audioModel:'gpt-transcribe',apiKeyEncrypted:''}
 };
 const TRANSLATION_PROVIDERS=['default','google','openai','libretranslate'];
 const TRANSLATION_FIELDS=['incoming','outgoing','prohibitChinese','from','to','outgoingTo','provider','model','group'];
@@ -223,6 +224,19 @@ function settingsConfig(input={},previous=DEFAULT_SETTINGS,encode=String,stored=
     }
     result[key]=config;
   }
+  // Retain legacy audio fields, but require the new explicit switch before any
+  // automatic upload. Reading an old profile must not grant that consent.
+  if(input.voice===undefined&&input.audioModel!==undefined&&(stored||result.audioModel)) {
+    result.voice={enabled:false,reuseTranslation:false,endpoint:result.ai.endpoint,audioModel:result.audioModel,apiKeyEncrypted:result.ai.apiKeyEncrypted??''};
+  }
+  if(input.voice!==undefined) {
+    const value=record(input.voice,'语音翻译配置'),old=result.voice;
+    const endpoint=webURL(value.endpoint??old.endpoint,'语音 API 地址',true),audioModel=text(value.audioModel??old.audioModel,'语音识别模型',200);
+    if(audioModel&&!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(audioModel))throw new Error('语音识别模型名称无效');
+    const apiKey=text(value.apiKey??'','语音 API Key',4000);
+    result.voice={enabled:value.enabled===undefined?old.enabled:boolean(value.enabled,'语音翻译开关'),reuseTranslation:value.reuseTranslation===undefined?old.reuseTranslation:boolean(value.reuseTranslation,'复用翻译 API'),endpoint,audioModel,apiKeyEncrypted:stored?text(value.apiKeyEncrypted??'','本地语音凭据',20000):value.clearApiKey===true?'':apiKey?encode(apiKey):endpoint===old.endpoint?old.apiKeyEncrypted??'':''};
+  }
+  if(result.voice.enabled&&(!result.voice.audioModel||!(result.voice.reuseTranslation?result.translation.endpoint:result.voice.endpoint)))throw new Error('启用语音翻译前，请配置语音识别模型和有效 API 地址');
   return result;
 }
 function language(value,allowAuto=false) {
@@ -430,7 +444,7 @@ class Store {
       account.proxy.hasPassword=!!account.proxy.passwordEncrypted;
       delete account.proxy.passwordEncrypted;
     }
-    for (const config of [result.settings.translation,result.settings.ai]) {
+    for (const config of [result.settings.translation,result.settings.ai,result.settings.voice]) {
       config.hasApiKey=!!config.apiKeyEncrypted;
       delete config.apiKeyEncrypted;
     }
@@ -525,6 +539,10 @@ class Store {
     const provider=effective?.provider&&effective.provider!=='default'?effective.provider:base.provider;
     if (provider==='google') return {provider:'google',endpoint:'',model:''};
     return {...base,provider,model:effective?.model||base.model};
+  }
+  voiceService() {
+    const voice=this.state.settings.voice,service=voice.reuseTranslation?this.state.settings.translation:voice;
+    return {enabled:voice.enabled,endpoint:service.endpoint,apiKeyEncrypted:service.apiKeyEncrypted??'',audioModel:voice.audioModel};
   }
   deleteAIHistory(input) { return this.mutate('deleteAIHistory',input); }
   mutate(action,input={}) {
@@ -710,7 +728,7 @@ class Store {
   export() {
     const data=this.public();delete data.platforms;delete data.userAgents;
     for (const a of data.accounts) {delete a.proxy.hasPassword;delete a.proxy.username;}
-    for (const key of ['translation','ai']) delete data.settings[key].hasApiKey;
+    for (const key of ['translation','ai','voice']) delete data.settings[key].hasApiKey;
     return data;
   }
 }

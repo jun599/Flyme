@@ -389,7 +389,7 @@ function destroyView(id,{resetBackground=true,preserveErrorScope=false}={}) {
   proxyRouter.release(record.session).catch(error=>{if(!quitting)recordDiagnostic('warn','proxy-cleanup-failed',id,diagnosticErrorCode(error),{operationId:operation?.operationId,viewId});});
   views.delete(id);
 }
-let messageJobsShutdownTask=null;
+let messageJobsShutdownTask=null,voiceShutdownTask=null;
 function beginShutdown() {
   quitting=true;shown=false;++activationTicket;
   for(const id of [...messageNotices.keys()])dismissMessageNotice(id);
@@ -402,7 +402,7 @@ function beginShutdown() {
   }
   taskMediaBridge?.shutdown();
   activityBridge?.close();
-  voiceBridge?.close();
+  if(!voiceShutdownTask)voiceShutdownTask=Promise.resolve(voiceBridge?.close()).catch(error=>recordDiagnostic('error','voice-cache-save-failed','',diagnosticErrorCode(error)));
   telegramLocalization?.close();
   for(const controller of aiRequests.values())controller.abort();
   for(const id of [...views.keys()])destroyView(id);
@@ -586,6 +586,14 @@ async function withCurrentService(kind,operation) {
   if(signature!==JSON.stringify(store.state.settings[kind]))throw new Error('服务配置已变化，旧查询结果已丢弃，请重新测试');
   return result;
 }
+async function withVoiceService(operation,requireModel=true) {
+  if(readOnlyInspection)throw new Error('只读检查期间不调用语音服务');
+  const config=store.voiceService(),signature=JSON.stringify(config);
+  if(!config.endpoint||requireModel&&!config.audioModel)throw new Error('请先保存有效的语音 API 地址和识别模型');
+  const result=await operation(config);
+  if(signature!==JSON.stringify(store.voiceService()))throw new Error('语音服务配置已变化，旧结果已丢弃，请重新测试');
+  return result;
+}
 function isForegroundView(record) {
   return !!record&&currentView===record&&views.get(record.id)===record&&store.state.selectedId===record.id&&shown&&!!win&&!win.isDestroyed()&&win.isVisible()&&!win.isMinimized()&&win.isFocused();
 }
@@ -712,6 +720,7 @@ const actions={
   },
   saveSettings:input=>{
     const previous=store.state.settings;
+    const previousVoice=JSON.stringify(store.voiceService());
     const next=structuredClone(store.state);next.settings=settingsConfig(input,previous,encode);
     let nextLoginStartup;
     applyWindowPresentation(next.settings,()=>{nextLoginStartup=updateLoginStartup({app,execPath:process.execPath,previous,next:next.settings,input,persist:()=>store.commit(next)});});
@@ -719,7 +728,7 @@ const actions={
     applyMessageNoticeMode();
     const current=store.state.settings;
     if(Object.hasOwn(input,'tgChinese'))telegramLocalization?.update();
-    if(previous.audioModel!==current.audioModel||JSON.stringify(previous.ai)!==JSON.stringify(current.ai)||JSON.stringify(previous.translation)!==JSON.stringify(current.translation))voiceBridge?.update();
+    if(previousVoice!==JSON.stringify(store.voiceService()))voiceBridge?.update();
     if(JSON.stringify(previous.translation)!==JSON.stringify(current.translation)||JSON.stringify(previous.ai)!==JSON.stringify(current.ai)||['historyTranslation','doubleInput','confirmSend','removeEndpoint','pauseTransFromSelf'].some(key=>previous[key]!==current[key]))chatBridge.update();
     if(JSON.stringify(previous.ai)!==JSON.stringify(current.ai)) {
       for(const controller of aiRequests.values())controller.abort();
@@ -735,10 +744,10 @@ const actions={
   setLocale:input=>{store.mutate('setLocale',input);return state();},
   selectAccount:async input=>{
     accountById(input.id);
-    if(store.state.selectedId&&store.state.selectedId!==input.id){voiceBridge?.update(store.state.selectedId);chatBridge.invalidate(store.state.selectedId,'已切换账号，旧发送确认已取消');}
+    if(store.state.selectedId&&store.state.selectedId!==input.id){voiceBridge?.cancelManual(store.state.selectedId);chatBridge.invalidate(store.state.selectedId,'已切换账号，旧发送确认已取消');}
     await store.selectNavigationAsync('selectAccount',input);
     if(quitting)return state();
-    if(currentView?.id&&currentView.id!==input.id){voiceBridge?.update(currentView.id);chatBridge.invalidate(currentView.id,'已切换账号，旧发送确认已取消');}
+    if(currentView?.id&&currentView.id!==input.id){voiceBridge?.cancelManual(currentView.id);chatBridge.invalidate(currentView.id,'已切换账号，旧发送确认已取消');}
     newMessages.delete(input.id);
     const result=sendState();activate(input.id).catch(showError);return result;
   },
@@ -845,6 +854,8 @@ const actions={
   copyText:({text})=>{if (typeof text!=='string'||text.length>100000) throw new Error('复制内容无效');clipboard.writeText(text);return {ok:true};},
   translate:input=>translateTool(input),
   testTranslation:()=>withCurrentService('translation',async()=>{const started=Date.now();const result=await translate(store.translationService(),{text:'Hello world',from:'en',to:'zh'},decode);return {...result,elapsedMs:Date.now()-started};}),
+  testVoice:()=>withVoiceService(async config=>{const started=Date.now(),data=new Uint8Array(await fs.promises.readFile(path.join(__dirname,'renderer/assets/voice-test.wav')));const result=await transcribeAudio(config,{data,mimeType:'audio/wav',filename:'voice-test.wav'},{decode,maxTextChars:12000});return{transcript:result.text,elapsedMs:Date.now()-started};}),
+  voiceModels:()=>withVoiceService(config=>listModels(config,{decode}),false),
   confirmChatSend:input=>chatBridge.confirm(input),
   askAI:async input=>{
     const id=typeof input.requestId==='string'?input.requestId:String(Date.now());
@@ -1027,6 +1038,7 @@ app.on('before-quit',event=>{
   event.preventDefault();
   if(!proxyShutdownTask)proxyShutdownTask=Promise.all([
     messageJobsShutdownTask,
+    voiceShutdownTask,
     proxyRouter.closeAll().catch(error=>recordDiagnostic('error','proxy-cleanup-failed','','UNAVAILABLE')),
     store?.closeNavigation().catch(error=>recordDiagnostic('error','navigation-save-failed','',diagnosticErrorCode(error))),
     chatBridge?.closeCaches().catch(error=>recordDiagnostic('error','translation-cache-save-failed','',diagnosticErrorCode(error)))
@@ -1081,13 +1093,13 @@ app.whenReady().then(async()=>{
   if(!readOnlyInspection)messageJobs.start();
   activityBridge=new ActivityBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,onMessage:onNewMessage,onState:record=>reportView(record)});
   voiceBridge=new VoiceBridge({ipcMain,views,getAccount:accountById,getSelectedId:()=>store.state.selectedId,isReadOnly:()=>readOnlyInspection,cacheFile:path.join(dataDir,'voice-cache.json'),
-    getConfig:()=>({...store.state.settings.ai,audioModel:store.state.settings.audioModel}),
+    getConfig:()=>store.voiceService(),
     getTranslation:(id,cid)=>store.effectiveTranslation(id,cid),
     getTranslationIdentity:(id,cid)=>JSON.stringify(store.translationService(id,cid)),
     verifyContext:(record,payload)=>{const translation=chatBridge.contextPolicy(record,{...payload,conversationType:record.context?.conversationType});if(!chatBridge.serviceReady(record))throw new Error('请先配置可用的文字翻译服务');return translation;},
     transcribe:(input,signal)=>transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000}),
     translate:(text,from,to,{signal,record})=>{const input={text,from,to};Object.defineProperty(input,'signal',{value:signal,enumerable:false});return translateFor(input,record);},onState:record=>reportView(record)});
-  chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
+  chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
   chatBridge.prepareCaches().catch(error=>recordDiagnostic('error','translation-cache-writer-start-failed','',diagnosticErrorCode(error)));
   telegramLocalization=new TelegramLocalizationBridge({views,getAccount:accountById,getEnabled:()=>store.state.settings.tgChinese,getIntent:()=>store.getTelegramLocalizationIntent(),claimAccount:id=>store.claimTelegramLocalizationAccount(id),isReadOnly:()=>readOnlyInspection,onState:record=>reportView(record),run:(record,input)=>record.view.webContents.executeJavaScript('('+runTelegramLocalization.toString()+')('+JSON.stringify(input)+')')});
   contactBridge=new ContactBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,getSelectedId:()=>store.state.selectedId,store:new ContactStore(path.join(dataDir,'contact-notes.json'))});
