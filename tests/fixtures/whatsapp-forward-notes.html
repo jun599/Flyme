@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"><title>Public forwarding note fixture</title>
+<style>html,body{margin:0;font:16px/20px Arial,sans-serif;color:#17362e;background:#f6faf8}body{display:flex;height:100vh}#pane-side{width:360px;flex:none;background:white;overflow:auto;border-right:1px solid #ccd7d3}[role=row],[role=listitem]{height:72px;box-sizing:border-box;padding:8px;position:relative;overflow:hidden;border-bottom:1px solid #ddd}[data-testid=cell-frame-title]{line-height:20px;white-space:nowrap;margin-left:28px}[data-preview]{font-size:12px;line-height:18px;color:#60736a;margin-left:28px}#main{flex:1;min-width:0}#main>header{height:72px;box-sizing:border-box;padding:8px;position:relative;background:white;border-bottom:1px solid #ddd}#messages{padding:24px}button{padding:8px 12px;cursor:pointer}#fixture-blur-target{padding:16px;background:#e5f2eb}#native-forward-dialog{position:fixed;left:410px;top:25px;width:360px;background:white;border:1px solid #a4b5ac;box-shadow:0 10px 30px #0002;padding:12px;z-index:5000}#native-forward-dialog>header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}#native-forward-dialog input[type=checkbox]{position:absolute;left:5px;top:23px;width:16px;height:16px}</style></head>
+<body><aside id="pane-side"><div role="grid"><div role="row" aria-selected="true" data-public-peer="120000-1@g.us"><div data-testid="cell-frame-title"><span dir="auto" title="Public current group">Public current group</span></div><div data-preview>Public current group preview</div></div><div role="row" aria-selected="false" data-public-peer="120000-2@g.us"><div data-testid="cell-frame-title"><span dir="auto" title="Public forwarding group">Public forwarding group</span></div><div data-preview>Public forwarding group preview</div></div><div role="row" aria-selected="false" data-public-peer="90002@lid"><div data-testid="cell-frame-title"><span dir="auto" title="Public LID recipient">Public LID recipient</span></div><div data-preview>Public phone alias recipient</div></div></div></aside><section id="main"><header><span data-testid="conversation-info-header-chat-title" title="Public current group">Public current group</span></header><div id="messages"><button id="open-native-forward" type="button">Open public forwarding picker</button><p id="fixture-blur-target">Public isolated content. There is no account, network service or sending action.</p></div><footer><div contenteditable="true" role="textbox" aria-label="Public fixture draft">Public draft</div></footer></section>
+<script>
+(() => {
+  const wid=id=>{const [user,server]=id.split('@');return{user,server,_serialized:id};};
+  const models=Object.fromEntries(['120000-1@g.us','120000-2@g.us'].map(id=>[id,{__x_id:wid(id),__x_contact:{__x_id:wid(id),__x_name:id.endsWith('1@g.us')?'Public current group':'Public forwarding group'}}]));
+  models['90002@lid']={__x_id:wid('90002@lid'),__x_contact:{__x_id:wid('90002@lid'),__x_name:'Public LID recipient',__x_phoneNumber:wid('190002@c.us')}};
+  const forwardLid={__x_id:wid('90002@lid'),__x_contact:{__x_id:wid('90002@lid'),__x_name:'Public LID recipient'}};
+  for(const row of document.querySelectorAll('#pane-side [role=row]'))row.__reactProps$public={chat:models[row.dataset.publicPeer]};
+  document.querySelector('#main>header').__reactProps$public={chat:models['120000-1@g.us']};
+  localStorage.setItem('last-wid-md','"70000001@c.us"');
+  const counters={row:0,checkbox:0,opened:0,closed:0,sent:0,submits:0,shortcutKeys:0};
+  document.addEventListener('keydown',event=>{if(event.target.closest('#native-forward-form')&&['j','k','/',' ','Enter'].includes(event.key))counters.shortcutKeys++;},true);
+  function close(){const dialog=document.querySelector('#native-forward-dialog');if(dialog){dialog.remove();counters.closed++;}}
+  function open(){
+    close();const dialog=document.createElement('section');dialog.id='native-forward-dialog';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','Public forwarding picker');
+    dialog.innerHTML='<header><strong>Forward message to</strong><button id="close-native-forward" type="button">Close</button></header><form id="native-forward-form"><div role="listitem" data-public-forward-peer="120000-2@g.us"><input type="checkbox" aria-label="Select public forwarding group"><div data-testid="cell-frame-title"><span dir="auto" title="Public forwarding group">Public forwarding group</span></div><div data-preview>Public native group members</div></div><div role="listitem" data-public-forward-peer="90002@lid"><input type="checkbox" aria-label="Select public LID recipient"><div data-testid="cell-frame-title"><span dir="auto" title="Public LID recipient">Public LID recipient</span></div><div data-preview>Public native recipient</div></div><button type="submit">Public fixture forward submit</button></form>';
+    dialog.querySelector('#native-forward-form').addEventListener('submit',event=>{event.preventDefault();counters.submits++;counters.sent++;});
+    for(const row of dialog.querySelectorAll('[role=listitem]')){
+      const checkbox=row.querySelector('input'),title=row.querySelector('span[dir=auto][title]'),nameContainer=title.parentElement,nameHost=document.createElement('span'),nameOuterHost=document.createElement('span');
+      nameHost.style.display='block';nameOuterHost.style.display='block';nameContainer.replaceChild(nameOuterHost,title);nameOuterHost.append(nameHost);nameHost.append(title);
+      // Reproduce the observed current forwarding component boundary, using
+      // public IDs only. The outer listitem does not carry chat/contact props.
+      row.__reactProps$public={data:[],renderItem:()=>null};title.__reactProps$public={className:'public-name',dir:'auto'};
+      const isPerson=row.dataset.publicForwardPeer==='90002@lid',props=isPerson?{contact:forwardLid.__x_contact}:{chatId:wid(row.dataset.publicForwardPeer)},depth=isPerson?8:6;
+      let fiber={stateNode:dialog,memoizedProps:{chat:models['120000-1@g.us']}};
+      for(let index=31;index>=0;index--){
+        fiber={stateNode:index===0?title:index===2?nameHost:index===4?nameOuterHost:index===10?nameContainer:index===31?row:null,memoizedProps:index===depth||index===(isPerson?9:8)?props:{},return:fiber};
+        if(index===31)row.__reactFiber$public=fiber;
+      }
+      title.__reactFiber$public=fiber;
+      row.addEventListener('click',event=>{counters.row++;if(event.target!==checkbox)checkbox.checked=!checkbox.checked;});checkbox.addEventListener('click',()=>counters.checkbox++);
+    }
+    dialog.querySelector('#close-native-forward').addEventListener('click',close);document.body.append(dialog);window.publicForwardFixture.lastOpenedAt=performance.now();counters.opened++;
+  }
+  document.querySelector('#open-native-forward').addEventListener('click',open);
+  window.publicForwardFixture={counters,setOwner(owner){if(!['70000001@c.us','70000002@c.us'].includes(owner))throw Error('Unsupported public fixture owner');localStorage.setItem('last-wid-md',JSON.stringify(owner));},close};
+})();
+</script></body></html>

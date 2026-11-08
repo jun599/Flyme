@@ -1,0 +1,70 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Public WA/TG parity fixture</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px Arial,sans-serif;background:#fbfcfc;color:#17312b}h1{font-size:15px;margin:8px}#surface{display:flex;height:68vh}#pane-side{width:180px;padding:8px;background:#eef7f3}#main,.tg-surface{flex:1;min-width:0;padding:10px}header{padding:8px;background:#e8f1ed}#messages{min-height:150px;padding:10px}.bubble,.message-list-item,[data-testid=msg-container]{margin:8px 0;padding:8px;background:#e4f3eb}footer,.chat-input,.middle-column-footer{display:flex;gap:10px;padding:8px}[contenteditable]{min-height:35px;min-width:200px;flex:1;padding:6px;border:1px solid #9cb0a8;background:white}button{padding:7px}#caption-tools{padding:10px;background:#e9eff6;display:flex;gap:8px;align-items:center}#caption-input{width:260px;height:42px}#starred{padding:12px}.caption-result{font-size:12px}
+</style></head><body><h1>Public authored native contract: no login or external sending</h1><div id="surface"></div><div id="caption-tools"><label>Public caption <textarea id="caption-input"></textarea></label><button id="caption-send" type="button">Submit local native attachment</button><button id="caption-cancel" type="button">Cancel local native attachment</button><span id="caption-result"></span></div><div id="starred"></div>
+<script>
+'use strict';
+const tg=location.origin==='https://web.telegram.org',platform=tg?location.pathname.startsWith('/k')?'telegram-k':'telegram-z':'whatsapp';
+const peer=tg?'10001':'90001@lid',owner='70000001@c.us';let serial=0,pendingCaption=null;
+const surface=document.querySelector('#surface');
+surface.innerHTML=!tg?'<aside id="pane-side"><div aria-selected="true">Public current chat</div></aside><section id="main"><header>Public current chat</header><div id="messages" role="application"></div><footer><div contenteditable="true" role="textbox" aria-label="Public native composer"></div><button aria-label="Send" type="button"><span data-icon="send">Send locally</span></button></footer></section>':platform==='telegram-k'?'<section class="tg-surface" data-peer-id="10001"><header class="chat-info"><span class="peer-title">Public current chat</span></header><div class="bubbles" id="messages"></div><div class="chat-input" data-peer-id="10001"><div class="input-message-input" contenteditable="true" role="textbox" aria-label="Public native composer"></div><button class="btn-send send" type="button">Send locally</button></div></section>':'<section class="tg-surface" data-chat-id="10001"><header class="MiddleHeader"><div class="ChatInfo">Public current chat</div></header><div class="messages-layout"><div class="MessageList" id="messages"></div></div><div class="middle-column-footer"><div id="editable-message-text" contenteditable="true" role="textbox" aria-label="Public native composer"></div><button class="send Button" type="button"><span class="icon-send">Send locally</span></button></div></section>';
+const editor=document.querySelector('[contenteditable]'),textSent=[],captionCalls=[],captionResults=[];
+const nativeEnter={composing:false,enterIsSend:true};
+const wid=value=>{const [user,server]=value.split('@');return {user,server,_serialized:value};};
+class Events{constructor(){this.handlers=new Map();}on(name,fn){const list=this.handlers.get(name)||[];list.push(fn);this.handlers.set(name,list);}off(name,fn){this.handlers.set(name,(this.handlers.get(name)||[]).filter(value=>value!==fn));}emit(name,...args){for(const fn of [...(this.handlers.get(name)||[])])fn(...args);}}
+const Socket=new Events();Socket.state='CONNECTED';Socket.hasSynced=true;
+const chat={id:wid(tg?'90001@lid':peer),__x_id:wid(tg?'90001@lid':peer),archive:false,mute:{expiration:0},__x_unreadCount:0,__x_pendingInitialLoading:false,msgs:{_models:[],msgLoadState:{__x_contextLoaded:true,__x_noEarlierMsgs:true,__x_isLoadingEarlierMsgs:false,__x_isLoadingRecentMsgs:false,__x_isLoadingAroundMsgs:false,__x_isRepairingMsgHistory:false}}};
+const Msg=new Events();Msg._models=[];Msg.get=key=>Msg._models.find(value=>value.id._serialized===key);
+function bindChat(){if(tg)return;for(const node of [document.querySelector('#main>header'),document.querySelector('#pane-side [aria-selected]')])Object.defineProperty(node,'__reactProps$public',{configurable:true,value:{chat}});}
+bindChat();
+localStorage.setItem('last-wid-md',JSON.stringify('70000001:4@c.us'));
+class Prep{constructor(){this.mediaData={fixture:true};}sendToChat(input){captionCalls.push({caption:input.options.caption,peer:input.chat.id._serialized,receiverBound:this instanceof Prep});return Promise.resolve({localSubmitted:true});}}
+// Public native AttachMediaCollection/AttachMedia shape captured in the
+// official AttachMediaFlow. This is a local boundary, not WA delivery.
+let manualMedia=null;
+function captionDraft(){if(tg)return;if(!chat.attachMediaContents||!manualMedia?.mediaPrep?.mediaData){manualMedia={mediaPrep:new Prep(),originalAttachment:{publicFixture:true},caption:''};const model=manualMedia;chat.attachMediaContents={getModelsArray:()=>[model]};}manualMedia.caption=document.querySelector('#caption-input').value;}
+document.querySelector('#caption-input').addEventListener('input',captionDraft);captionDraft();
+const rootScope={myId:70000001,handlers:new Map(),addEventListener(name,fn){const list=this.handlers.get(name)||[];list.push(fn);this.handlers.set(name,list);},removeEventListener(name,fn){this.handlers.set(name,(this.handlers.get(name)||[]).filter(value=>value!==fn));}};
+const apiManagerProxy={mirrors:{peers:tg?{[peer]:{_:'user',id:Number(peer),pFlags:{}}}:{},messages:tg?{[peer+'_history']:{}}:{}},getTabState:()=>({accountNumber:1}),invoke(kind,input,unused){if(kind!=='manager'||input.name!=='appMessagesManager'||input.method!=='sendGrouped'||input.accountNumber!==1||unused!==false)throw Error('Unexpected native fixture request');captionCalls.push({caption:input.args[0].caption,peer:String(input.args[0].peerId),receiverBound:this===apiManagerProxy});return Promise.resolve({localSubmitted:true});}};
+window.rootScope=rootScope;window.apiManagerProxy=apiManagerProxy;window.appImManager={chat:{peerId:tg?peer:0}};window.telegramContextFixture={list:{chatId:peer,type:'thread'},global:{auth:{state:'authorizationStateReady'},chats:{byId:{[peer]:{id:peer,type:'chatTypePrivate'}},lastMessageIds:{all:{}}},messages:{byChatId:{[peer]:{byId:{}}}}}};
+window.require=name=>{
+  if(name==='Lexical')return {getNearestEditorFromDOMNode:node=>node===editor?{getRootElement:()=>editor,isComposing:()=>nativeEnter.composing}:null};
+  if(name==='WAWebChatPreferenceCollection')return {getDefault:()=>nativeEnter};
+  if(name==='WAWebMediaPrep')return Prep;if(name==='WAWebUserPrefsMeUser')return {getMaybeMePnUser:()=>wid(owner)};
+  if(name==='WAWebSocketModel')return {Socket};if(name==='WAWebCollections')return {Msg,Chat:{get:()=>chat}};if(name==='WAWebChatCollection')return {ChatCollection:{_models:[chat]}};if(name==='WAWebFrontendChatGetters')return {getShouldAppearInList:()=>true};throw Error('Unavailable public fixture module: '+name);
+};
+function nativeText(){const text=editor.innerText;if(!text.trim())return;textSent.push(text);editor.textContent='';editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}
+document.querySelector('footer button,.chat-input button,.middle-column-footer button').addEventListener('click',event=>{event.preventDefault();nativeText();});
+editor.addEventListener('keydown',event=>{if(event.key!=='Enter')return;const modified=event.ctrlKey||event.altKey||event.shiftKey;
+  // WAWebOnEnterPlugin + Lexical internal composing state, retained official
+  // contract. This local callback records handoff; it never sends externally.
+  const sends=tg?!event.shiftKey&&!event.isComposing:!nativeEnter.composing&&(nativeEnter.enterIsSend?!modified:modified||event.metaKey);
+  if(sends){event.preventDefault();nativeText();}});
+document.querySelector('#caption-send').addEventListener('click',()=>{
+  const caption=document.querySelector('#caption-input').value,options={caption},prep=tg?new Prep():manualMedia.mediaPrep,values=[{peerId:Number(peer),caption,sendFileDetails:[]}];pendingCaption={options,prep,chat,values,cancelled:false};
+  const operation=platform==='telegram-k'?apiManagerProxy.invoke('manager',{name:'appMessagesManager',method:'sendGrouped',args:values,accountNumber:1},false):prep.sendToChat({chat,options});
+  if(!tg)chat.attachMediaContents=null;
+  const current=pendingCaption;Promise.resolve(operation).then(()=>{captionResults.push({ok:true});document.querySelector('#caption-result').textContent='Local native handoff complete';}).catch(error=>{captionResults.push({ok:false,error:error.message});document.querySelector('#caption-result').textContent='Blocked: '+error.message;}).finally(()=>{if(pendingCaption===current)pendingCaption=null;});
+});
+document.querySelector('#caption-cancel').addEventListener('click',()=>{if(pendingCaption){pendingCaption.cancelled=true;pendingCaption.prep.mediaData=null;if(platform==='telegram-k')pendingCaption.values[0]=null;}document.querySelector('#caption-result').textContent='Local attachment cancelled';});
+function message(text,{id='PUBLIC-'+(++serial),remote=peer,star=false,old=false}={}){
+  const row=document.createElement('div'),body=document.createElement('span');
+  if(!tg){
+    row.dataset.id=id;row.dataset.testid='msg-container';const key={id,remote:wid(remote),fromMe:false,_serialized:'false_'+remote+'_'+id},native={id:key,__x_id:key,__x_t:Math.floor(Date.now()/1000)-(old?172800:0),__x_star:star,type:'chat',isNewMsg:!old};
+    Object.defineProperty(row,'__reactProps$public',{configurable:true,value:{msg:native}});body.dataset.testid='selectable-text';const tail=document.createElement('span');tail.dataset.testid='tail-in';row.append(tail);Msg._models.push(native);if(remote===peer)chat.msgs._models.push(native);
+  }else if(platform==='telegram-k'){row.className='bubble';row.dataset.mid=id.replace(/\D/g,'')||String(1000+serial);row.dataset.peerId=peer;body.className='message';}
+  else{row.className='message-list-item';row.dataset.messageId=id.replace(/\D/g,'')||String(1000+serial);body.className='text-content';}
+  if(tg){const mid=row.dataset.mid||row.dataset.messageId,date=Math.floor(Date.now()/1000)-(old?172800:0);apiManagerProxy.mirrors.messages[peer+'_history'][mid]={mid:Number(mid),peerId:Number(peer),date,pFlags:{}};telegramContextFixture.global.messages.byChatId[peer].byId[mid]={id:Number(mid),chatId:peer,date,isOutgoing:false};telegramContextFixture.global.chats.lastMessageIds.all[peer]=Math.max(telegramContextFixture.global.chats.lastMessageIds.all[peer]||0,Number(mid));}
+  row.dataset.publicId=id;body.textContent=text;row.append(body);document.querySelector(star?'#starred':'#messages').append(row);return id;
+}
+window.fixture={platform,peer,owner,textSent,captionCalls,captionResults,message,nativeEnter,value:()=>editor.innerText,
+  clear(){document.querySelector('#messages').replaceChildren();chat.msgs._models.length=0;},
+  stars(){editor.closest('footer,.chat-input,.middle-column-footer').hidden=true;document.querySelector('#messages').replaceChildren();},
+  clearStars(){document.querySelector('#starred').replaceChildren();},
+  retargetStar(id,remote){const row=[...document.querySelectorAll('#starred [data-public-id]')].find(node=>node.dataset.publicId===id);if(!row)throw Error('Public starred row missing');const model=row.__reactProps$public.msg,key={...model.__x_id,remote:wid(remote),_serialized:'false_'+remote+'_'+id};Object.defineProperty(row,'__reactProps$public',{configurable:true,value:{msg:{...model,id:key,__x_id:key}}});row.dataset.fixtureRevision=String(Date.now());},
+  remove(id){document.querySelector('[data-public-id="'+id+'"]')?.remove();},
+  bumpSocket(){Socket.state='TIMEOUT';Socket.emit('change:state');Socket.state='CONNECTED';Socket.emit('change:state');Socket.emit('change:hasSynced');},
+  stats(){return {captions:captionCalls.length,captionResults:captionResults.map(value=>({...value})),textSent:[...textSent],pending:!!pendingCaption,pendingCaption:pendingCaption?.options.caption||'',owner};}
+};
+message('Public historical baseline',{id:'100',old:true});
+</script></body></html>

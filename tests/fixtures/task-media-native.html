@@ -1,0 +1,64 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Public native task media contract fixture</title>
+<style>html,body{margin:0;height:100%;font:16px sans-serif}body{background:#f8faf9;color:#173b32}#surface{display:flex;height:100%}aside{width:260px;border-right:1px solid #bbb;padding:16px}#main{flex:1;display:flex;flex-direction:column}header,footer{padding:16px;background:#e8f0ed}.bubbles{flex:1;padding:20px}.input-message-input{min-height:32px;border:1px solid #aaa}#fixture-ready{font-size:16px}</style>
+<div id="surface"><aside id="pane-side" class="chatlist"><div role="row" aria-selected="true" class="chatlist-chat active" data-peer-id="456"><span title="Public contact">Public contact</span></div></aside><section id="main"><header class="chat-info"><span class="peer-title" data-testid="conversation-info-header-chat-title" title="Public contact">Public contact</span></header><div class="bubbles"><h1 id="fixture-ready">Public isolated native media contract</h1><p>No real account, native website scripts, remote upload or external sending.</p></div><footer class="chat-input" data-peer-id="456"><div contenteditable="true" role="textbox" class="input-message-input" aria-label="Public draft"></div></footer></section></div>
+<script>
+'use strict';
+(()=>{
+  const wa=location.origin==='https://web.whatsapp.com',listeners=new Map(),counts={},calls=[],sent=[],accepted=[],gates=[],sync=[],randoms=new Set();
+  let owner=123,slot=3,keySequence=0,mediaSequence=900,callSequence=0,frameTicks=0,lastFrame=0,maxFrameGap=0;
+  const frame=stamp=>{if(document.visibilityState==='visible'&&lastFrame)maxFrameGap=Math.max(maxFrameGap,stamp-lastFrame);lastFrame=stamp;frameTicks++;requestAnimationFrame(frame);};requestAnimationFrame(frame);
+  const assert=(ok,message)=>{if(!ok)throw Error('Public fixture contract: '+message);};
+  const on=(name,fn)=>{const list=listeners.get(name)||[];list.push(fn);listeners.set(name,list);},off=(name,fn)=>listeners.set(name,(listeners.get(name)||[]).filter(value=>value!==fn)),emit=name=>{for(const fn of listeners.get(name)||[])fn();};
+  async function enter(stage,detail={}){const number=counts[stage]=(counts[stage]||0)+1,counter=++callSequence;calls.push({stage,number,counter,...detail});const gate=gates.find(value=>!value.entered&&value.stage===stage&&value.number===number);if(gate){gate.entered=true;gate.counter=counter;await gate.promise;if(gate.reject)throw Error('Public controlled native rejection');}return counter;}
+  const wid=(user,server='c.us')=>({user:String(user),server,_serialized:String(user)+'@'+server}),chat=(user,server='c.us')=>({id:wid(user,server),canSend:true,isSuspendedOrTerminated:()=>false,formattedTitle:'Public '+user,contact:{id:wid(user,server)}});
+  const chats=[chat(456),{...chat(789,'g.us'),groupMetadata:{}}],collection={_models:chats},socket={state:'CONNECTED',hasSynced:true,on,off},phones=new Map([['456','456@c.us'],['18005550999','99000@lid'],['18005550888','88000@lid']]);
+  const selected=chats[0];for(const node of [document.querySelector('#main>header'),document.querySelector('#pane-side [aria-selected]')])Object.defineProperty(node,'__reactProps$mediafixture',{value:{chat:selected}});
+  class MsgKey{#wire;constructor({fromMe,remote,id,wire,self,participant}){this.fromMe=fromMe;this.remote=remote;this.id=id;if(self!==undefined)this.self=self;if(participant!==undefined)this.participant=participant;this.#wire=wire;}toString(){return this.#wire;}clone(){return new MsgKey({fromMe:this.fromMe,remote:this.remote,id:this.id,wire:this.#wire,self:this.self,participant:this.participant});}equals(other){return other instanceof MsgKey&&this.toString()===other.toString();}}
+  const modules={
+    WAWebChatCollection:{ChatCollection:collection},WAWebSocketModel:{Socket:socket},WAWebMsgKey:MsgKey,
+    WAWebWidFactory:{createWid(uid){const [user,server]=uid.split('@');return wid(user,server);}},
+    WAWebFindChatAction:{async findOrCreateLatestChat(id,origin){assert(origin==='createChat','fixed resolver origin');await enter('wa-resolve',{uid:id._serialized});const canonical=phones.get(id.user);assert(canonical,'known fixture phone');let value=chats.find(item=>item.id._serialized===canonical);if(!value){const [user,server]=canonical.split('@');value=chat(user,server);chats.push(value);}return{chat:value,created:true};}},
+    WAWebSendTextMsgChatAction:{async sendTextMsgToChat(target,text,options){const counter=await enter('wa-text',{uid:target.id._serialized,text});sent.push({stage:'wa-text',counter,uid:target.id._serialized,text});accepted.push({counter,uid:target.id._serialized,text});return{messageSendResult:'OK'};}},
+    WAWebUserPrefsMeUser:{getMaybeMePnUser(){return wid(owner);},getMaybeMeLidUser(){return wid(owner+1,'lid');}},
+    WAWebMsgDataUtils:{async genOutgoingMsgData(target,type){const from=wid(owner);await enter('wa-raw',{uid:target.id._serialized});const id='public-'+(++keySequence),key=new MsgKey({wire:'true_'+target.id._serialized+'_'+id,id,fromMe:true,remote:target.id});assert(key._serialized===undefined,'native MsgKey uses prototype.toString, not WID _serialized');return{id:key,from,to:target.id,type};}},
+    WAWebMediaOpaqueData:class MediaOpaqueData{static async createFromData(file,type){assert(file instanceof File&&file.type===type&&file.size>0,'actual cloned File');await enter('wa-opaque',{name:file.name,type,size:file.size});return{file,type};}},
+    WAWebPrepRawMedia:{prepRawMedia(opaque,options){assert(options.asDocument===false&&options.isPtt===false&&options.isAudio===false,'no implicit document/audio conversion');return{opaque,async waitForPrep(){await enter('wa-wait',{type:opaque.type});return{type:opaque.type.startsWith('image/')?'image':'video'};}};}},
+    WAWebSendMsgResultAction:{SendMsgResult:{OK:'OK'}},
+    WAWebMediaPrepSendToChat:async function mediaPrepSendToChat({chat:target,prep,options}){const file=prep.opaque.file,raw=options.productMsgOptions;assert(raw.to===target.id&&raw.id instanceof MsgKey&&raw.id.fromMe===true,'native product key/target');const info={stage:'wa-send',uid:target.id._serialized,caption:options.caption,name:file.name,type:file.type,size:file.size,key:raw.id.toString(),from:raw.from._serialized,to:raw.to._serialized};sent.push(info);await enter('wa-send',info);options.onMsgKeyCreated(raw.id.clone());accepted.push({...info});return{messageSendResult:'OK',msg:{id:raw.id.clone(),from:raw.from,to:raw.to}};}
+  };
+  localStorage.setItem('last-wid-md',JSON.stringify('123@c.us'));window.require=name=>{assert(wa,'WA loader only in WA origin');assert(Object.hasOwn(modules,name),'unknown module '+name);return modules[name];};
+  const peers={123:{_:'user',id:123,pFlags:{self:true},first_name:'Public self'},456:{_:'user',id:456,pFlags:{},first_name:'Public contact'}},messages={'456_history':{}},root={myId:123,addEventListener:on,removeEventListener:off};
+  const proxy={mirrors:{peers,messages},getTabState(){return{accountNumber:slot};},async invoke(channel,payload,ack){
+    assert(!wa&&channel==='manager'&&ack===false&&payload.accountNumber===slot,'fixed TG slot/channel');const method=payload.name+'.'+payload.method,arg=payload.args[0],uid=String(arg);calls.push({stage:'tg-call',method,accountNumber:payload.accountNumber});
+    switch(method){
+      case'rootScope.getMyId':return owner;
+      case'appPeersManager.getPeer':return structuredClone(peers[uid]);
+      case'appPeersManager.getInputPeerById':return{_:'inputPeerUser',user_id:Number(uid),access_hash:'77'};
+      case'appMessagesManager.canSendToPeer':return !!peers[uid]&&payload.args[2]==='send_messages';
+      case'appUsersManager.getRequirementToContact':return{_:'requirementToContactEmpty'};
+      case'appPeersManager.getStarsAmount':return undefined;
+      case'apiManager.getAppConfig':return{};
+      case'appUsersManager.resolvePhone':assert(uid==='18005550999','public TG phone');peers[999]??={_:'user',id:999,pFlags:{},first_name:'Public resolved'};return structuredClone(peers[999]);
+      case'appMessagesManager.uploadRichMessageMedia':{
+        const file=arg.sendFileDetails.file,photo=file.type.startsWith('image/');assert(file instanceof File&&arg.asFile===false&&arg.uploadingFileName.startsWith('free-rebuild-'),'actual File upload intent');assert(arg.sendFileDetails.width>0&&arg.sendFileDetails.height>0,'real decoded metadata');if(!photo)assert(Number.isFinite(arg.sendFileDetails.duration),'actual video duration');await enter('tg-upload',{uid:String(arg.peerId),name:file.name,type:file.type,size:file.size,width:arg.sendFileDetails.width,height:arg.sendFileDetails.height,duration:arg.sendFileDetails.duration??null});return{type:photo?'photo':'video',[photo?'photo':'document']:{_:photo?'photo':'document',id:String(++mediaSequence),access_hash:'77',file_reference:new Uint8Array([1,2,3])}};
+      }
+      case'appMessagesManager.cancelRichMessageMedia':await enter('tg-cancel-upload',{uploadKey:String(arg)});return;
+      case'apiManager.invokeApi':{
+        assert(arg==='messages.sendMedia','fixed native API');const params=payload.args[1],photo=params.media._==='inputMediaPhoto',id=params.media.id.id,receiver=String(params.peer.user_id);assert(params.clear_draft===false&&params.entities.length===0&&params.update_stickersets_order===false,'no native draft/mention side effect');assert(!randoms.has(params.random_id),'one random ID, no replays');randoms.add(params.random_id);const value={stage:'tg-send',uid:receiver,caption:params.message,mediaId:id,kind:photo?'image':'video',randomId:params.random_id,accountNumber:payload.accountNumber};sent.push(value);await enter('tg-send',value);accepted.push({...value});const messageId=10000+accepted.length;return{_:'updates',updates:[{_:'updateMessageID',random_id:params.random_id,id:messageId},{_:'updateNewMessage',message:{id:messageId,pFlags:{out:true},from_id:{_:'peerUser',user_id:owner},peer_id:{_:'peerUser',user_id:Number(receiver)},media:{_:photo?'messageMediaPhoto':'messageMediaDocument',[photo?'photo':'document']:{id}}}}]};
+      }
+      case'apiUpdatesManager.processUpdateMessage':await enter('tg-sync');sync.push('applied');return;
+      default:throw Error('Unexpected public TG manager '+method);
+    }
+  }};
+  window.rootScope=root;window.apiManagerProxy=proxy;
+  window.fixture={
+    hold(stage,offset=1){assert(['wa-resolve','wa-raw','wa-opaque','wa-wait','wa-send','tg-upload','tg-send','tg-sync'].includes(stage),'known fixture hold');let resolve;const promise=new Promise(done=>resolve=done),id=crypto.randomUUID();gates.push({id,stage,number:(counts[stage]||0)+offset,promise,resolve,entered:false,released:false,reject:false});return id;},
+    release(id,reject=false){const gate=gates.find(value=>value.id===id);assert(gate&&!gate.released,'one owned gate release');gate.reject=reject;gate.released=true;gate.resolve();},
+    identity(value=123){owner=value;localStorage.setItem('last-wid-md',JSON.stringify(value+'@c.us'));for(const peer of Object.values(peers))delete peer.pFlags.self;peers[value]??={_:'user',id:value,pFlags:{}};peers[value].pFlags.self=true;root.myId=value;emit('user_auth');emit('change:state');},
+    snapshot(){return{platform:wa?'whatsapp':'telegram-k',owner,slot,calls:structuredClone(calls),sent:structuredClone(sent),accepted:structuredClone(accepted),sync:[...sync],mediaExports:{opaque:typeof modules.WAWebMediaOpaqueData,opaqueDefault:typeof modules.WAWebMediaOpaqueData.default,create:typeof modules.WAWebMediaOpaqueData.createFromData,send:typeof modules.WAWebMediaPrepSendToChat,sendDefault:typeof modules.WAWebMediaPrepSendToChat?.default,msgKey:typeof modules.WAWebMsgKey,msgKeyToString:typeof modules.WAWebMsgKey.prototype.toString,msgKeySerialized:typeof modules.WAWebMsgKey.prototype._serialized},gates:gates.map(({id,stage,number,entered,released,counter})=>({id,stage,number,entered,released,counter})),frames:{ticks:frameTicks,maxGap:maxFrameGap,visibility:document.visibilityState},chatIds:chats.map(value=>value.id._serialized)};},
+    resetFrames(){frameTicks=0;lastFrame=0;maxFrameGap=0;},
+    evict(uid){const index=chats.findIndex(value=>value.id._serialized===uid);assert(index>=0,'known fixture Chat eviction');chats.splice(index,1);},
+    dropMediaExports(){delete modules.WAWebMediaPrepSendToChat;}
+  };
+})();
+</script></html>

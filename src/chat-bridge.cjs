@@ -1,0 +1,613 @@
+'use strict';
+const {randomUUID}=require('node:crypto');
+const path=require('node:path');
+const fs=require('node:fs');
+const {prohibitsChinese}=require('./core.cjs');
+const {normalizeGuestDiagnostics}=require('./diagnostics.cjs');
+const {TranslationCache}=require('./translation-cache.cjs');
+const {AtomicWriter}=require('./atomic-writer.cjs');
+const {TranslationQueue}=require('./translation-queue.cjs');
+const BLOCKED_SEND_MESSAGES=Object.freeze({
+  'composer-unavailable':'未识别当前聊天输入框，发送已暂停，草稿已保留。',
+  'send-control-unavailable':'未识别当前网页发送按钮，发送已暂停，草稿已保留。',
+  'send-state-unavailable':'网页回车发送设置尚未就绪，草稿已保留；请等待页面就绪或使用发送按钮。',
+  'unidentified-conversation':'当前聊天对象或会话类型未可靠识别，翻译发送已暂停，草稿已保留。',
+  'context-loading':'当前聊天对象配置尚未就绪，请稍后重试；草稿已保留。',
+  'group-disabled':'当前为群组或频道，群组翻译未开启；发送已暂停，草稿已保留。',
+  'draft-too-long':'草稿超过12000字符，发送已暂停；请缩短后重试。',
+  'translation-unavailable':'翻译服务未就绪，发送已暂停；请检查服务设置，原文未发送。',
+  'chinese-prohibited':'文本含汉字，已阻止发送；请修改内容或关闭“禁止发中文”。',
+  'caption-protection-unavailable':'附件发送保护尚未就绪，已阻止本次发送；请等待页面完成后重试。',
+  'preparation-failed':'发送准备未完成，草稿已保留；请检查聊天对象、账号和翻译设置后重试。'
+});
+const CHINESE_SYMBOLS=Object.freeze({'！':'!','（':'(','）':')','【':'[','】':']','：':':','；':';','“':'"','”':'"','，':',','。':'.','？':'?'});
+const normalizeChineseSymbols=text=>text.replace(/[！（）【】：；“”，。？]/g,char=>CHINESE_SYMBOLS[char]);
+// Free's isSkipText is a text-shape rule, not a language detector. Only the
+// proven TG K text caller and manual media-caption callers use it on send.
+const skipOutgoingTranslation=text=>{const value=String(text??'').trim();return !value||/^[~|$￥^=><\s\d+\-*/.😀-🙏\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1F018}-\u{1F270}\u{1F300}-\u{1F5FF}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1FA70}-\u{1FAFF}\u{1F3FB}-\u{1F3FF}]+$/u.test(value)||/^[\s\d\p{P}\p{Emoji}❤️^]+$/u.test(value)||/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(value)||/^https?:\/\/[^\s/$.?#].[^\s]*$/.test(value)||/^(?=.*\d)(?=.*[a-zA-Z])[\da-zA-Z]{10,}$/.test(value);};
+const waConversation=value=>typeof value==='string'&&value.length<=150&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(value);
+const nativeStagedPlatform=platform=>['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(platform);
+
+// 可信主窗口与隔离聊天 preload 之间的有限消息协议。
+class ChatBridge {
+  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),onMessage=()=>{},onUnread=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
+    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,onMessage,onUnread,onSmartReply,getScenePosition,onScenePosition});
+    this.getTranslation=getTranslation??((id)=>getAccount(id).translation);
+    this.pending=new Map();this.commands=new Map();this.cache=new Map();this.inflight=new Map();this.supersededIncoming=new WeakSet();this.nativeEditing=new WeakSet();
+    this.cacheWriter=cacheFile?new AtomicWriter(path.dirname(path.resolve(cacheFile))):null;
+    this.translationCache=new TranslationCache(cacheFile,this.cacheWriter);
+    this.cacheFile=cacheFile;this.getCacheIdentity=getCacheIdentity;this.translationCaches=new Map([['',this.translationCache]]);this.captionRequests=new Map();
+    this.cacheGeneration=0;this.cacheClearTask=null;this.cacheClosing=false;this.cacheCloseTask=null;
+    this.cancelling=new Map();this.submitted=new Set();
+    this.closed=false;this.translationQueue=new TranslationQueue({onChange:record=>{record.chatInFlight=this.translationQueue.active(record,'incoming');}});
+    ipcMain.on('free:chat:ready',(event,payload)=>{
+      const record=this.record(event);if (!record) return;
+      this.translationQueue.cancel(record,'网页已变化，旧翻译已取消');
+      this.invalidate(record.id,'网页已更新，旧的发送确认已取消');
+      record.context=null;record.chatStatus=null;
+      this.resetUnread(record);
+      record.pageToken=typeof payload?.pageToken==='string'&&/^[\w-]{8,100}$/.test(payload.pageToken)?payload.pageToken:'';
+      const boundary=payload?.historyBoundary,day=new Date(boundary);
+      record.historyBoundary=Number.isFinite(boundary)&&boundary>=0&&boundary<=Date.now()&&day.getHours()===0&&day.getMinutes()===0&&day.getSeconds()===0&&day.getMilliseconds()===0?boundary:null;
+      record.chatRevision=(record.chatRevision??0)+1;this.configure(record);this.report(record);
+    });
+    ipcMain.on('free:chat:context',(event,payload)=>{
+      const record=this.record(event);if (!record||!payload||typeof payload!=='object') return;
+      const conversationId=typeof payload.conversationId==='string'?payload.conversationId.slice(0,500):'';
+      const conversationKey=conversationId&&typeof payload.conversationKey==='string'?payload.conversationKey.slice(0,2000):'';
+      const conversationType=conversationKey&&['private','group','channel'].includes(payload.conversationType)?payload.conversationType:'unknown';
+      const context={conversationId,conversationKey,conversationType,reason:String(payload.reason??'').slice(0,400)};
+      if (JSON.stringify(context)===JSON.stringify(record.context)) return;
+      this.translationQueue.cancel(record,'聊天对象已变化，旧翻译已取消',['whatsapp','whatsapp-pure'].includes(this.getAccount(record.id).platform)?'outgoing':undefined);
+      record.smartReplyController?.abort();
+      this.invalidate(record.id,'当前聊天对象已变化，旧发送确认已取消');
+      record.contextRevision=(record.contextRevision??0)+1;
+      for (const [id,command] of this.commands) if(command.accountId===record.id&&!command.requestId) {this.commands.delete(id);clearTimeout(command.timer);command.reject(new Error('聊天对象已变化，草稿操作已失效'));}
+      record.context=context;record.chatStatus=null;this.configure(record,{contextOnly:true});this.report(record);
+    });
+    ipcMain.on('free:chat:new-message',(event,payload)=>{
+      const record=this.record(event);if (!record||!record.context?.conversationKey||payload?.conversationKey!==record.context.conversationKey||payload.conversationId!==record.context.conversationId) return;
+      if(['whatsapp','whatsapp-pure'].includes(this.getAccount(record.id).platform))return;
+      this.onMessage(record,{conversationId:payload.conversationId,preview:String(payload.preview??'').slice(0,200)});
+    });
+    ipcMain.on('free:chat:unread',(event,payload)=>{
+      const record=this.record(event);
+      const settings=this.getSettings();
+      if(!record||settings.readOnlyInspection&&!settings.metadataInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||payload.pageToken!==record.pageToken||payload.source!=='whatsapp-native')return;
+      const account=this.getAccount(record.id);
+      if(account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform))return;
+      try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')return;}catch{return;}
+      let snapshot;
+      if(payload.state==='ready'&&Object.keys(payload).every(key=>['pageToken','source','state','count'].includes(key))&&Number.isSafeInteger(payload.count)&&payload.count>=0&&payload.count<=1000000000)snapshot={source:'whatsapp-native',state:'ready',count:payload.count};
+      else if(payload.state==='unavailable'&&Object.keys(payload).every(key=>['pageToken','source','state','reason'].includes(key))&&['origin-unconfirmed','module-unavailable','models-unconfirmed','inspection-paused'].includes(payload.reason))snapshot={source:'whatsapp-native',state:'unavailable',reason:payload.reason};
+      else return;
+      if(JSON.stringify(record.unreadSnapshot)===JSON.stringify(snapshot))return;
+      record.unreadSnapshot=snapshot;this.onUnread(record,snapshot);
+    });
+    ipcMain.on('free:chat:page-state',(event,payload)=>{
+      const record=this.record(event);
+      const settings=this.getSettings();
+      if(!record||settings.readOnlyInspection&&!settings.metadataInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||payload.pageToken!==record.pageToken||Object.keys(payload).some(key=>!['pageToken','pageReady','pageReadySource','connection'].includes(key))||typeof payload.pageReady!=='boolean')return;
+      const connection=payload.connection,account=this.getAccount(record.id);
+      if(!connection||typeof connection!=='object'||Array.isArray(connection)||Object.keys(connection).some(key=>!['state','source'].includes(key)))return;
+      if(!['unknown','offline','login-required'].includes(connection.state)||!['browser-network','platform-ui'].includes(connection.source))return;
+      if(connection.state==='login-required'&&(!['whatsapp','whatsapp-pure'].includes(account.platform)||connection.source!=='platform-ui'))return;
+      if(payload.pageReadySource==='application-ui'||connection.source==='platform-ui'){try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')return;}catch{return;}}
+      if(payload.pageReadySource==='local-demo'&&!event.senderFrame.url.startsWith('file:'))return;
+      const source=payload.pageReadySource;
+      if(!['','application-ui','chat-adapter','local-demo'].includes(source)||payload.pageReady&&!source)return;
+      if(source==='application-ui'&&!['whatsapp','whatsapp-pure'].includes(account.platform)||source==='local-demo'&&account.platform!=='demo')return;
+      const next={pageReady:payload.pageReady,pageReadySource:source,connection:{state:connection.state,source:connection.source}};
+      if(JSON.stringify(record.pageState)===JSON.stringify(next))return;
+      record.pageState=next;this.report(record);
+    });
+    ipcMain.on('free:chat:status',(event,payload)=>{
+      const record=this.record(event);if (!record||!payload||typeof payload!=='object'||payload.conversationId!==(record.context?.conversationId??'')||payload.conversationKey!==(record.context?.conversationKey??'')||payload.conversationType!==(record.context?.conversationType??'unknown')) return;
+      const count=value=>Number.isFinite(value)?Math.max(0,Math.min(100000,Math.round(value))):0;
+      record.chatStatus={...record.context,supported:payload.supported===true,adapter:String(payload.adapter??'').slice(0,80),canRead:payload.canRead===true,canCompose:payload.canCompose===true,reason:String(payload.reason||record.context?.reason||'').slice(0,400),translatedCount:count(payload.translatedCount),pendingCount:count(payload.pendingCount),observedNewMessages:count(payload.observedNewMessages)};
+      this.report(record);
+    });
+    ipcMain.handle('free:chat:translate',(event,payload)=>{
+      const record=this.record(event);if (!record) throw new Error('无权访问聊天翻译接口');
+      if(payload?.sourceConversationId!==undefined||payload?.sourceKind!==undefined){try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')throw new Error();}catch{throw new Error('消息来源页面未确认');}}
+      return this.incoming(record,payload);
+    });
+    ipcMain.handle('free:chat:caption',async(event,payload)=>{
+      const record=this.record(event);if(!record)throw new Error('无权访问附件附言翻译');
+      try{const url=new URL(event.senderFrame.url),platform=this.getAccount(record.id).platform,tg=['telegram-k','telegram-z'].includes(platform);if(tg?url.origin!=='https://web.telegram.org'||!(platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/(?:a|z)(?:\/|$)/).test(url.pathname):url.origin!=='https://web.whatsapp.com')throw new Error();}catch{throw new Error('附件所属网页未确认');}
+      this.send({stage:'translating',accountId:record.id});
+      try{return await this.caption(record,payload);}
+      catch(error){this.send({stage:'blocked',accountId:record.id,code:'caption-failed',error:error.message});throw error;}
+    });
+    ipcMain.on('free:chat:caption-cancel',(event,payload)=>{
+      const record=this.record(event),request=record&&this.captionRequests.get(record);
+      if(!record||!request||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','requestId'].includes(key))||payload.pageToken!==record.pageToken||payload.requestId!==request.id)return;
+      request.controller.abort(new Error('附件或附言已变化，翻译已取消'));
+    });
+    ipcMain.handle('free:chat:insert-text',(event,payload)=>this.insertText(event,payload));
+    ipcMain.handle('free:chat:smart-reply',async(event,payload)=>{
+      const record=this.localCapability(event,payload,['replyId']);
+      if(typeof payload.replyId!=='string'||!/^[-\w]{8,100}$/.test(payload.replyId))throw new Error('智能回复消息锚点无效');
+      this.contextPolicy(record,payload);
+      let result;
+      try{result=await this.onSmartReply({accountId:record.id,conversationKey:record.context.conversationKey,replyId:payload.replyId});}
+      catch{throw new Error('智能回复服务未完成，请在程序设置检查 OpenAI 服务；草稿已保留');}
+      return {filled:result?.filled===true,reason:String(result?.reason??'').slice(0,300)};
+    });
+    ipcMain.handle('free:chat:scene-position',async(event,payload)=>{
+      const record=this.localCapability(event,payload,['position']);
+      const position=payload.position;
+      if(!position||typeof position!=='object'||Array.isArray(position)||Object.keys(position).length!==2||!['sceneLeft','sceneBottom'].every(key=>Object.hasOwn(position,key)&&typeof position[key]==='string'&&/^-?(?:0|[1-9]\d{0,5})(?:\.\d{1,4})?px$/.test(position[key])&&Math.abs(Number(position[key].slice(0,-2)))<=100000))throw new Error('情感控件位置无效');
+      await this.onScenePosition({accountId:record.id,position:{sceneLeft:position.sceneLeft,sceneBottom:position.sceneBottom}});
+      return {ok:true};
+    });
+    ipcMain.on('free:chat:prepare-send',(event,payload)=>{
+      const record=this.record(event);if (!record) return;
+      const revision=record.chatRevision;
+      this.prepare(record,payload).catch(()=>{
+        if(this.valid(record,revision))this.blocked(record,'preparation-failed');
+      });
+    });
+    ipcMain.handle('free:chat:commit-staged',(event,payload)=>{
+      const record=this.record(event);
+      if(this.getSettings().readOnlyInspection)throw new Error('只读结构检查期间不提交消息');
+      if(!record||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','draftId','conversationKey','text'].includes(key))||payload.pageToken!==record.pageToken||payload.conversationKey!==record.context?.conversationKey)throw new Error('两步草稿的页面或对象已变化');
+      const request=[...this.pending.values()].find(value=>value.record===record&&value.draftId===payload.draftId&&value.conversationKey===payload.conversationKey);
+      if(!request||request.stage!=='ready'||!(request.stagedNative||request.inputMode==='auxiliary'&&this.doubleInputEnabled(record)))throw new Error('两步译文尚未就绪或已失效，请重新翻译');
+      if(!request.stagedNative&&payload.text!==undefined)throw new Error('辅助原文变化后请重新翻译');
+      return this.confirm({requestId:request.id,action:'send',...(request.stagedNative?{text:this.input(payload.text,'已编辑译文')}:{})});
+    });
+    ipcMain.on('free:chat:blocked-send',(event,payload)=>{
+      const record=this.record(event);
+      if(!record||!record.pageToken||payload?.pageToken!==record.pageToken||typeof payload.code!=='string'||payload.code==='preparation-failed'||!Object.hasOwn(BLOCKED_SEND_MESSAGES,payload.code))return;
+      if(payload.conversationId!==(record.context?.conversationId??'')||payload.conversationKey!==(record.context?.conversationKey??''))return;
+      this.blocked(record,payload.code);
+    });
+    ipcMain.on('free:chat:draft-invalidated',(event,payload)=>{
+      const record=this.record(event);if (!record) return;
+      for (const request of this.pending.values()) if (request.accountId===record.id&&request.draftId===payload?.draftId) this.cancel(request,String(payload.reason??'草稿或会话已变化').slice(0,300)).catch(()=>{});
+    });
+    ipcMain.on('free:chat:command-result',(event,payload)=>{
+      const record=this.record(event),command=this.commands.get(payload?.commandId);
+      if (!record||!command||command.accountId!==record.id) return;
+      this.commands.delete(payload.commandId);clearTimeout(command.timer);
+      if (payload.ok===true) {
+        const result={ok:true};
+        if(command.action==='get-context') {
+          if(!Array.isArray(payload.messages)||payload.messages.length>10||!['both-sides','incoming-only'].includes(payload.scope)||payload.messages.some(message=>!message||!['self','other'].includes(message.sender)||typeof message.text!=='string'||!message.text.trim()||message.text.length>2000||payload.scope==='incoming-only'&&message.sender!=='other')) {command.reject(new Error('会话上下文格式无效'));return;}
+          result.messages=payload.messages.map(({sender,text})=>({sender,text}));
+          result.scope=payload.scope;
+          result.scopeReason=String(payload.scopeReason??'').slice(0,300);
+          if(command.replyId){
+            if(payload.replyId!==command.replyId||!['正常','幽默','快乐','兴奋','激动','自豪','感激','悲伤','沮丧','愤怒','失望'].includes(payload.emotion)||payload.scope!=='both-sides'){command.reject(new Error('逐消息智能回复上下文无效'));return;}
+            result.contextText=result.messages.map(message=>(message.sender==='self'?'X：':'Y：')+message.text.trim()).join('\n');result.emotion=payload.emotion;
+          }
+        }
+        if(command.action==='get-diagnostics') {
+          if(!command.pageToken||payload.pageToken!==command.pageToken||record.pageToken!==command.pageToken){command.reject(new Error('诊断页面已变化或标识无效'));return;}
+          try {result.diagnostics=normalizeGuestDiagnostics(payload.diagnostics);}catch(error){command.reject(error);return;}
+        }
+        command.resolve(result);
+      }else {const error=new Error(String(payload.error??'网页拒绝执行发送操作').slice(0,500));error.submitted=payload.submitted===true;command.reject(error);}
+    });
+  }
+  record(event) {
+    for (const record of this.views.values()) if (!record.view.webContents.isDestroyed()&&record.view.webContents===event.sender&&event.senderFrame===event.sender.mainFrame) return record;
+    return null;
+  }
+  localCapability(event,payload,fields) {
+    if(this.getSettings().readOnlyInspection)throw new Error('只读结构检查期间不执行本地网页工具');
+    const record=this.record(event);
+    if(!record||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','configRevision','conversationId','conversationKey',...fields].includes(key))||this.getSelectedId()!==record.id||!record.pageToken||payload.pageToken!==record.pageToken||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||payload.conversationId!==(record.context?.conversationId??'')||payload.conversationKey!==(record.context?.conversationKey??''))throw new Error('当前网页、账号或会话已变化，请重新操作');
+    return record;
+  }
+  async insertText(event,payload) {
+    if(this.getSettings().readOnlyInspection)throw new Error('只读结构检查期间不修改草稿');
+    const record=this.record(event);
+    if(!record||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['commandId','pageToken','conversationKey','text'].includes(key)))throw new Error('无权执行聊天编辑');
+    const command=this.commands.get(payload.commandId);
+    const active=()=>this.record(event)===record&&this.commands.get(payload.commandId)===command&&command?.accountId===record.id&&this.getSelectedId()===record.id&&!!record.pageToken&&payload.pageToken===record.pageToken&&command.pageToken===record.pageToken&&!!command.conversationKey&&payload.conversationKey===command.conversationKey&&record.context?.conversationKey===command.conversationKey&&this.valid(record,command.revision)&&(record.contextRevision??0)===command.contextRevision;
+    if(!command||!['send','fill','stage','fill-draft','fill-smart-reply','cancel'].includes(command.action)||!active())throw new Error('聊天编辑命令、页面或对象已失效');
+    if(typeof payload.text!=='string'||payload.text.length>12000)throw new Error('聊天编辑文本必须为0–12000字');
+    if(command.insertBusy)throw new Error('此聊天编辑命令正在执行，请勿并发写入');
+    if(this.nativeEditing.has(record))throw new Error('当前账号的原生编辑尚未完成，不允许其他命令并发写入');
+    const attempts=command.insertAttempts??0;
+    if(attempts>=2)throw new Error('此聊天编辑命令的写入次数已用完');
+    if(attempts===0&&(['send','fill','stage','fill-smart-reply'].includes(command.action)&&payload.text!==command.text||command.action==='fill-draft'&&!payload.text.endsWith(command.text)))throw new Error('聊天编辑文本与已批准命令不符');
+    if(typeof record.view.webContents.insertText!=='function')throw new Error('当前运行时不支持原生聊天编辑');
+    // The guest can restore its pre-edit website snapshot, which can differ from
+    // an auxiliary source draft. Restoration is bounded to this active command;
+    // no independent editing or sending capability is exposed to the page.
+    command.insertAttempts=attempts+1;command.insertBusy=true;this.nativeEditing.add(record);
+    try {
+      await record.view.webContents.insertText(payload.text);
+      if(!active())throw new Error('聊天编辑完成前页面、对象或命令已变化，请检查草稿');
+      return {ok:true};
+    } finally {command.insertBusy=false;this.nativeEditing.delete(record);}
+  }
+  blocked(record,code) {
+    if(this.getSelectedId()!==record.id||this.views.get(record.id)!==record||record.view.webContents.isDestroyed()||!Object.hasOwn(BLOCKED_SEND_MESSAGES,code))return;
+    this.send({stage:'blocked',accountId:record.id,code,error:BLOCKED_SEND_MESSAGES[code]});
+  }
+  serviceReady(record,conversationId=record?.context?.conversationId) {
+    const config=this.getService(record?.id,conversationId);
+    return config.provider==='google'||['libretranslate','openai'].includes(config.provider)&&!!config.endpoint&&(config.provider!=='openai'||!!config.model);
+  }
+  doubleInputEnabled(record) { return this.getSettings().doubleInput===true||this.getAccount(record.id).platform==='google-chat'; }
+  configure(record,{contextOnly=false}={}) {
+    if (record.view.webContents.isDestroyed()) return;
+    const account=this.getAccount(record.id);
+    record.chatConfigRevision=(record.chatConfigRevision??0)+1;
+    const conversationTypes=Object.fromEntries(Object.entries(account.chatSettings??{}).map(([id,value])=>[id,value.kind]));
+    record.view.webContents.send('free:chat:config',{pageToken:record.pageToken,platform:account.platform,translation:this.getTranslation(record.id,record.context?.conversationId),settings:{...this.getSettings(),doubleInput:this.doubleInputEnabled(record),scenePosition:this.getScenePosition(record.id)},conversationTypes,conversationKey:record.context?.conversationKey??'',serviceReady:this.serviceReady(record),serviceProvider:this.getService(record.id,record.context?.conversationId).provider,customSelectors:account.chatSelectors,configRevision:record.chatConfigRevision,contextOnly});
+  }
+  update(id) {
+    this.cache.clear();
+    for (const record of this.views.values()) if (!id||record.id===id) {
+      this.translationQueue.cancel(record,'翻译配置已变化，旧翻译已取消');
+      this.invalidate(record.id,'翻译配置已更新，请重新确认草稿');
+      record.smartReplyController?.abort();
+      this.configure(record);
+      this.report(record);
+    }
+  }
+  safePromptCacheFile(file) {
+    const read=target=>{try{return fs.lstatSync(target);}catch(error){if(error.code==='ENOENT')return null;throw error;}};
+    const directory=read(path.dirname(file));
+    if(directory&&(!directory.isDirectory()||directory.isSymbolicLink()))throw new Error('提示词缓存目录不是独立目录，未清除任何链接目标');
+    for(const target of [file,file+'.tmp']){const stat=read(target);if(stat&&(!stat.isFile()||stat.isSymbolicLink()||stat.nlink>1))throw new Error('提示词缓存含链接或异常文件，未跟随或覆盖');}
+  }
+  clearCache() {
+    if(this.closed||this.cacheClosing)throw new Error('译文缓存已关闭');
+    const all=new Map(this.translationCaches);
+    if(this.cacheFile){
+      const parsed=path.parse(this.cacheFile),directory=parsed.dir||'.',prefix=parsed.name+'.prompt-',fold=value=>process.platform==='win32'?value.toLowerCase():value;
+      this.safePromptCacheFile(this.cacheFile);
+      if(fs.existsSync(directory))for(const name of fs.readdirSync(directory)){
+        if(!fold(name).startsWith(fold(prefix))||!fold(name).endsWith(fold(parsed.ext)))continue;
+        const identity=fold(name.slice(prefix.length,parsed.ext?-parsed.ext.length:undefined));if(!/^[a-f0-9]{64}$/.test(identity))continue;
+        const file=path.join(directory,name);this.safePromptCacheFile(file);
+        if(!all.has(identity)){const cache=new TranslationCache(undefined,this.cacheWriter);cache.file=file;all.set(identity,cache);}
+      }
+    }
+    // Preflight all paths before writing any namespace. Only exact owned
+    // sidecar names participate; settings and arbitrary sibling files do not.
+    for(const cache of all.values())if(cache.file)this.safePromptCacheFile(cache.file);
+    this.cache.clear();this.cacheGeneration++;
+    this.translationCaches=all;
+    const task=Promise.all([...all.values()].map(cache=>cache.clearAsync())).then(()=>undefined);
+    this.cacheClearTask=task;task.then(()=>{if(this.cacheClearTask===task)this.cacheClearTask=null;},()=>{});
+    return task;
+  }
+  prepareCaches() {return this.cacheWriter?this.cacheWriter.prepare():Promise.resolve();}
+  async flushCaches() {
+    const results=await Promise.allSettled([...(this.cacheClearTask?[this.cacheClearTask]:[]),...[...this.translationCaches.values()].map(cache=>cache.flush())]);
+    const failed=results.find(result=>result.status==='rejected');if(failed)throw failed.reason;
+  }
+  closeCaches() {
+    this.cacheClosing=true;
+    if(!this.cacheCloseTask)this.cacheCloseTask=(async()=>{
+      const results=await Promise.allSettled([...(this.cacheClearTask?[this.cacheClearTask]:[]),...[...this.translationCaches.values()].map(cache=>cache.close())]);
+      if(this.cacheWriter)results.push(...await Promise.allSettled([this.cacheWriter.close()]));
+      const failed=results.find(result=>result.status==='rejected');if(failed)throw failed.reason;
+    })();
+    return this.cacheCloseTask;
+  }
+  cacheFor(record,conversationId=record?.context?.conversationId,provider) {
+    if(this.cacheClosing)throw new Error('译文缓存已关闭');
+    const identity=this.getCacheIdentity(record.id,conversationId,provider)||'';
+    if(identity!==''&&!/^[a-f0-9]{64}$/.test(identity))throw new Error('翻译提示词缓存标识无效');
+    if(!this.translationCaches.has(identity)){
+      const parsed=this.cacheFile?path.parse(this.cacheFile):null;
+      const file=parsed?path.join(parsed.dir,parsed.name+'.prompt-'+identity+parsed.ext):undefined;
+      if(file)this.safePromptCacheFile(file);
+      this.translationCaches.set(identity,new TranslationCache(file,this.cacheWriter));
+    }
+    return this.translationCaches.get(identity);
+  }
+  valid(record,revision) {
+    return this.views.get(record.id)===record&&!record.view.webContents.isDestroyed()&&record.chatRevision===revision;
+  }
+  beginNavigation(record) {
+    if(this.views.get(record.id)!==record)return;
+    this.translationQueue.cancel(record,'网页开始跳转，旧翻译已取消');
+    this.invalidate(record.id,'网页开始跳转，旧操作已失效');
+    this.resetUnread(record);
+    record.chatRevision=(record.chatRevision??0)+1;record.contextRevision=(record.contextRevision??0)+1;
+    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;
+    for(const [id,command] of this.commands)if(command.accountId===record.id){clearTimeout(command.timer);this.commands.delete(id);command.reject(new Error('网页开始跳转，旧操作已失效'));}
+  }
+  resetUnread(record) {
+    if(!record.unreadSnapshot)return;
+    record.unreadSnapshot=null;
+    this.onUnread(record,{source:'whatsapp-native',state:'unavailable',reason:'page-reloaded'});
+  }
+  input(value,name='消息') {
+    if (typeof value!=='string'||!value.trim()||value.length>12000) throw new Error(`${name}必须为1–12000字`);
+    return value;
+  }
+  translationInput(value,signal) {return Object.defineProperty(value,'signal',{value:signal});}
+  signature(record) {return JSON.stringify([record.chatConfigRevision,this.getService(record.id,record.context?.conversationId),this.getTranslation(record.id,record.context?.conversationId),this.getSettings(),record.context]);}
+  subjectSignature(record,subject) {return JSON.stringify([subject.nativeSource||subject.starredSource?[record.id,record.pageToken,record.chatRevision,this.getSettings()]:this.signature(record),subject,this.getService(record.id,subject.conversationId),this.getTranslation(record.id,subject.conversationId)]);}
+  translationSubject(record,payload) {
+    if(payload?.sourceConversationId===undefined){if(payload?.sourceKind!==undefined)throw new Error('消息来源未确认');return {conversationId:record.context?.conversationId,conversationKey:record.context?.conversationKey,conversationType:record.context?.conversationType};}
+    const platform=this.getAccount(record.id).platform,id=payload.sourceConversationId;
+    const native=payload.sourceKind==='native-message';
+    if(!['whatsapp','whatsapp-pure'].includes(platform)||payload.sourceKind!==undefined&&!native||!native&&payload.star!==true||!waConversation(id)||payload.sourceConversationKey!==platform+':'+id||payload.sourceConversationType!==(id.endsWith('@g.us')?'group':id.endsWith('@newsletter')?'channel':'private'))throw new Error('消息来源未确认');
+    return {conversationId:id,conversationKey:payload.sourceConversationKey,conversationType:payload.sourceConversationType,...(native?{nativeSource:true}:{starredSource:true})};
+  }
+  contextPolicy(record,payload) {
+    const context=record.context;
+    if (!context?.conversationId||!context.conversationKey) throw new Error('请先进入可识别的聊天会话');
+    if (payload?.conversationKey!==context.conversationKey||payload.conversationId!==context.conversationId) throw new Error('聊天对象已变化，请重新操作');
+    const override=this.getAccount(record.id).chatSettings?.[context.conversationId]?.kind;
+    const kind=context.conversationType==='unknown'&&override&&override!=='unknown'?override:context.conversationType;
+    if (!kind||kind==='unknown') throw new Error('无法确认会话类型，请先明确是私聊还是群聊');
+    const translation=this.getTranslation(record.id,context.conversationId);
+    if (['group','channel'].includes(kind)&&!translation.group) throw new Error('此会话为群组/频道，群组翻译尚未开启');
+    return translation;
+  }
+  async incoming(record,payload) {
+    if(this.cacheClearTask)await this.cacheClearTask;
+    if(this.closed)throw new Error('程序已退出，翻译已取消');
+    const settings=this.getSettings();
+    if(settings.readOnlyInspection)throw new Error('只读结构检查已暂停翻译');
+    const self=payload?.direction==='self',platform=this.getAccount(record.id).platform,wa=['whatsapp','whatsapp-pure'].includes(platform),telegram=['telegram-k','telegram-z'].includes(platform);
+    if(payload?.direction!=='incoming'&&(!self||!wa&&!telegram))throw new Error('仅允许已适配消息的展示翻译');
+    if((wa||self&&telegram)&&(!record.pageToken||payload.pageToken!==record.pageToken))throw new Error('消息所属页面已变化');
+    if(payload?.retry!==undefined&&typeof payload.retry!=='boolean')throw new Error('手动翻译参数无效');
+    if(payload?.actionSwitchType!==undefined&&!['google','gpt'].includes(payload.actionSwitchType))throw new Error('重译通道无效');
+    if(payload?.actionSwitchType&&!payload.retry)throw new Error('切换重译通道须由手动操作触发');
+    const subject=this.translationSubject(record,payload);
+    const messageSource=subject.starredSource||subject.nativeSource;
+    const text=this.input(payload.text).trim(),languages=messageSource?this.getTranslation(record.id,subject.conversationId):this.contextPolicy(record,payload),from=self?languages.outgoingTo:languages.from,to=languages.to,retry=payload.retry===true;
+    if(messageSource&&['group','channel'].includes(subject.conversationType)&&!languages.group)throw new Error('此消息来自群组/频道，群组翻译尚未开启');
+    if(retry&&this.getSelectedId()!==record.id)throw new Error('请先切换到这个账号后手动翻译');
+    // A disabled effective switch shows only the original message. Old retry
+    // clicks must not revive its translation tools, cache display or API work.
+    if(!languages.incoming)return {code:-777,manual:'received',text:''};
+    if(!wa&&!this.serviceReady(record,subject.conversationId))throw new Error('请先配置翻译服务');
+    const revision=record.chatRevision;
+    const cacheGeneration=this.cacheGeneration;
+    const signature=this.subjectSignature(record,subject);
+    const provider=payload.actionSwitchType==='gpt'?'openai':payload.actionSwitchType==='google'?'google':null;
+    const displayResult=result=>messageSource?{...result,provider:provider||this.getService(record.id,subject.conversationId).provider}:result;
+    const persistentCache=this.cacheFor(record,subject.conversationId,provider);
+    if(!retry) {
+      const cached=wa?persistentCache.get(from,to,text):undefined;
+      if(cached!==undefined)return displayResult({text:cached});
+      if(self&&payload.star!==true&&!languages.outgoing&&settings.pauseTransFromSelf!==false)return {code:-999,manual:'manual',text:''};
+      let old=payload?.isOld===true;
+      if(wa) {
+        if(payload.star===true)old=false;
+        else if(payload.star===false&&Number.isFinite(payload.timestamp)&&payload.timestamp>0&&Number.isFinite(record.historyBoundary))old=payload.timestamp*1000<record.historyBoundary;
+        else if(settings.historyTranslation!==true)return {code:-888,manual:'old',text:'',unknownAge:true};
+      }
+      if(telegram)old=Number.isSafeInteger(payload.timestamp)&&payload.timestamp>0&&Number.isFinite(record.historyBoundary)?payload.timestamp*1000<record.historyBoundary:true;
+      if(old&&settings.historyTranslation!==true)return {code:-888,manual:'old',text:''};
+    }
+    if(!provider&&!this.serviceReady(record,subject.conversationId))throw new Error('请先配置翻译服务');
+    if(provider&&typeof this.translateOverride!=='function')throw new Error('当前运行时尚未接通所选重译服务');
+    record.translationQueueToken??=randomUUID();
+    const keyParts=[record.id,record.translationQueueToken,revision,signature,cacheGeneration,from,to,text,provider],key=JSON.stringify([...keyParts,retry]),automaticKey=JSON.stringify([...keyParts,false]);
+    if(!retry&&this.cache.has(key))return this.cache.get(key);
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    const operation=this.translationQueue.run(record,'incoming',signal=>{
+      if(!this.valid(record,revision)||signature!==this.subjectSignature(record,subject)||this.getSettings().readOnlyInspection)throw new Error('页面或翻译配置已变化，已取消旧翻译');
+      const input=this.translationInput({text,from,to},signal);
+      return provider?this.translateOverride(input,record,provider,subject):this.translate(input,record,subject);
+    });
+    const current=()=>!this.closed&&!this.cacheClosing&&this.cacheGeneration===cacheGeneration&&this.valid(record,revision)&&signature===this.subjectSignature(record,subject)&&!this.getSettings().readOnlyInspection&&!this.supersededIncoming.has(promise);
+    const promise=operation.then(async result=>{
+      if (!current()) throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
+      if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
+      const displayed=displayResult(result);
+      // Supersede automatic work before awaiting disk: an old HTTP result may
+      // finish while this explicit retry is queued for persistence.
+      if(retry&&!provider){const old=this.inflight.get(automaticKey);if(old&&old!==promise)this.supersededIncoming.add(old);}
+      await persistentCache.setAsync(from,to,text,result.text,current);
+      if(!current())throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
+      if(retry&&!provider)this.cache.set(automaticKey,displayed);
+      this.cache.set(key,displayed);while(this.cache.size>500)this.cache.delete(this.cache.keys().next().value);
+      return displayed;
+    }).finally(()=>{if(this.inflight.get(key)===promise)this.inflight.delete(key);});
+    this.inflight.set(key,promise);return promise;
+  }
+  async caption(record,payload) {
+    const account=this.getAccount(record.id),platform=account.platform;
+    if(this.closed||this.getSettings().readOnlyInspection||this.getSelectedId()!==record.id||account.isOff)throw new Error('附件附言翻译当前不可用');
+    if(!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(platform)||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','configRevision','requestId','conversationId','conversationKey','conversationType','text'].includes(key))||payload.pageToken!==record.pageToken||!record.pageToken||payload.configRevision!==record.chatConfigRevision||typeof payload.requestId!=='string'||!/^[-\w]{8,100}$/.test(payload.requestId))throw new Error('附件页面或配置已变化');
+    const id=payload.conversationId,kind=payload.conversationType;
+    const telegram=['telegram-k','telegram-z'].includes(platform);
+    if(telegram?!/^-?[1-9]\d{0,19}$/.test(id||''):!waConversation(id))throw new Error('附件目标未可靠识别');
+    // TG's signed peer id does not distinguish groups from channels. Use the
+    // current native metadata supplied by the independent context reader.
+    const expectedKind=telegram?(record.context?.conversationId===id?record.context.conversationType:'unknown'):id.endsWith('@g.us')?'group':id.endsWith('@newsletter')?'channel':'private';
+    if(!['private','group','channel'].includes(expectedKind))throw new Error('附件目标未可靠识别');
+    if(payload.conversationKey!==platform+':'+id||kind!==expectedKind||record.context?.conversationId&&record.context.conversationId!==id)throw new Error('附件目标与当前会话不符');
+    if(typeof payload.text!=='string'||payload.text.length>12000)throw new Error('附件附言超过12000字符或格式无效');
+    const subject={conversationId:id,conversationKey:payload.conversationKey,conversationType:kind},languages=this.getTranslation(record.id,id),original=payload.text;
+    if(!languages.outgoing){if(prohibitsChinese(languages,original))throw new Error('附言含汉字，已阻止附件发送；关闭翻译不会绕过禁止发中文');return {text:original,translated:false,skipped:true};}
+    if(skipOutgoingTranslation(original)){
+      if(prohibitsChinese(languages,original))throw new Error('附言含汉字，已阻止附件发送；跳过翻译不会绕过禁止发中文');
+      return {text:original,translated:false,skipped:true};
+    }
+    if(['group','channel'].includes(kind)&&!languages.group)throw new Error('附件来自群组/频道，群组翻译尚未开启');
+    if(this.captionRequests.has(record))throw new Error('附件附言正在翻译，请勿重复提交');
+    const revision=record.chatRevision,configRevision=record.chatConfigRevision,cacheGeneration=this.cacheGeneration,signature=this.subjectSignature(record,subject);
+    const active=()=>!this.closed&&!this.cacheClosing&&!this.getSettings().readOnlyInspection&&this.cacheGeneration===cacheGeneration&&this.getSelectedId()===record.id&&this.valid(record,revision)&&record.chatConfigRevision===configRevision&&this.subjectSignature(record,subject)===signature;
+    const request={id:payload.requestId,controller:new AbortController()};this.captionRequests.set(record,request);
+    try{
+      let result;
+      if(/^zh/i.test(languages.to)&&!/\p{Script=Han}/u.test(original))result={text:normalizeChineseSymbols(original)};
+      else{
+        if(!this.serviceReady(record,id))throw new Error('请先配置翻译服务');
+        result=await this.translationQueue.run(record,'outgoing',signal=>{if(!active()||request.controller.signal.aborted)throw new Error('附件页面或配置已变化');return this.translate(this.translationInput({text:original,from:languages.to,to:languages.outgoingTo},signal),record,subject);},{signal:request.controller.signal});
+      }
+      if(!active()||request.controller.signal.aborted)throw new Error('附件页面、账号或配置已变化，未继续发送');
+      if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>12000)throw new Error('翻译服务未返回有效附言');
+      if(prohibitsChinese(languages,result.text))throw new Error('译文仍含汉字，已阻止附件发送');
+      await this.cacheFor(record,id).setAsync(languages.outgoingTo,languages.to,result.text.trim(),original.trim(),()=>active()&&!request.controller.signal.aborted);
+      if(!active()||request.controller.signal.aborted)throw new Error('附件页面、账号或配置已变化，未继续发送');
+      return {text:result.text,translated:true};
+    }catch(error){throw new Error(`附件附言翻译未完成，原附件与附言已保留，未继续发送：${error.message}`);}
+    finally{if(this.captionRequests.get(record)===request)this.captionRequests.delete(record);}
+  }
+  envelope(request,stage,extra={}) {
+    return {requestId:request.id,accountId:request.accountId,accountName:request.accountName,original:request.original,from:request.from,to:request.to,inputMode:request.inputMode||'native',automatic:request.automatic===true,...(request.stagedNative?{stagedNative:true}:{}),...(request.translationRule?{translationRule:request.translationRule}:{}),stage,...extra};
+  }
+  async prepare(record,payload) {
+    if(this.closed)throw new Error('程序已退出，翻译已取消');
+    if(this.getSettings().readOnlyInspection)throw new Error('只读结构检查期间不准备或提交消息');
+    if (this.getSelectedId()!==record.id) throw new Error('请先切换到这个账号');
+    const account=this.getAccount(record.id);
+    if(payload?.inputMode!==undefined&&!['native','auxiliary'].includes(payload.inputMode))throw new Error('输入模式无效');
+    const auxiliary=payload?.inputMode==='auxiliary';
+    const stagedNative=!auxiliary&&nativeStagedPlatform(account.platform);
+    if(auxiliary&&(!this.doubleInputEnabled(record)||payload.pageToken!==record.pageToken))throw new Error('双输入模式未开启或页面已变化');
+    if(stagedNative&&(!record.pageToken||payload.pageToken!==record.pageToken))throw new Error('原生草稿页面已变化，请重新翻译');
+    const translation=this.contextPolicy(record,payload);
+    if (!translation.outgoing) throw new Error('此账号已关闭发送翻译');
+    const original=this.input(payload?.text,'草稿');
+    if(stagedNative&&!/\p{Script=Han}/u.test(original))throw new Error('原生非中文草稿应直接由网页发送，不调用发送翻译');
+    const emotion=payload?.emotion??'正常';if(!['正常','幽默','快乐','兴奋','激动','自豪','感激','悲伤','沮丧','愤怒','失望'].includes(emotion))throw new Error('翻译情感无效');
+    if (typeof payload.draftId!=='string'||!payload.draftId||payload.draftId.length>160||typeof payload.conversationKey!=='string'||payload.conversationKey.length>2000) throw new Error('草稿标识无效');
+    this.invalidate(record.id,'新的草稿已替换上一次发送确认');
+    const request={id:randomUUID(),accountId:record.id,accountName:account.name,draftId:payload.draftId,conversationKey:payload.conversationKey,conversationId:payload.conversationId,original,from:translation.to,to:translation.outgoingTo,emotion,inputMode:auxiliary?'auxiliary':'native',stagedNative,automatic:!auxiliary&&!stagedNative&&this.getSettings().confirmSend===false,revision:record.chatRevision,record,stage:'translating',text:'',busy:false,created:Date.now(),controller:new AbortController()};
+    if(/^zh/i.test(request.from)&&!/\p{Script=Han}/u.test(original))request.translationRule='source-zh-no-han';
+    if(!stagedNative&&account.platform==='telegram-k'&&skipOutgoingTranslation(original))request.translationRule='skip-text';
+    this.pending.set(request.id,request);this.send(this.envelope(request,'translating'));
+    const cacheGeneration=this.cacheGeneration;
+    const configRevision=record.chatConfigRevision;
+    const signature=this.signature(record);
+    const active=()=>!this.closed&&!this.cacheClosing&&!this.getSettings().readOnlyInspection&&this.cacheGeneration===cacheGeneration&&this.getSelectedId()===record.id&&this.pending.get(request.id)===request&&this.valid(record,request.revision)&&record.chatConfigRevision===configRevision&&this.signature(record)===signature&&!request.controller.signal.aborted;
+    try {
+      let result;
+      if(request.translationRule==='skip-text')result={text:original};
+      else if(request.translationRule==='source-zh-no-han') {
+        result={text:normalizeChineseSymbols(original)};
+      }else {
+        if (!this.serviceReady(record)) throw new Error('请先在设置中选择翻译服务；原文尚未发送');
+        result=await this.translationQueue.run(record,'outgoing',signal=>{
+          if(!this.pending.has(request.id)||!this.valid(record,request.revision))throw new Error('草稿或页面已变化，旧翻译已取消');
+          return this.translate(this.translationInput({text:original,from:request.from,to:request.to,...(emotion==='正常'?{}:{emotion})},signal),record);
+        },{signal:request.controller.signal});
+      }
+      if(!active())throw new Error('页面、配置或译文缓存已变化，原草稿已保留');
+      if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
+      await this.cacheFor(record,request.conversationId).setAsync(request.to,request.from,result.text.trim(),original.trim(),active);
+      if(!active())throw new Error('页面、配置或译文缓存已变化，原草稿已保留');
+      request.stage='ready';request.text=result.text;
+      if (auxiliary||stagedNative) {request.stage='staging';await this.command(request,'stage',request.text);if(this.pending.get(request.id)===request){request.stage='ready';this.send(this.envelope(request,'ready',{text:request.text}));}}
+      else if (request.automatic) {await this.confirm({requestId:request.id,action:'send'});this.send(this.envelope(request,'sent'));}
+      else this.send(this.envelope(request,'ready',{text:request.text}));
+    } catch(error) {
+      if (!this.pending.has(request.id)) return;
+      request.stage='error';this.send(this.envelope(request,'error',{error:error.message}));
+      if((auxiliary||stagedNative)&&this.valid(record,request.revision))record.view.webContents.send('free:chat:staged-status',{pageToken:record.pageToken,draftId:request.draftId,state:'error',error:'翻译未完成，原文已保留，请重试'});
+      if(request.automatic)await this.cancel(request,'提交未完成，请检查原草稿').catch(()=>{});
+    }
+  }
+  async contextCommand(id,action,text='',expectedKey,options={}) {
+    if(this.getSettings().readOnlyInspection&&action!=='get-diagnostics')throw new Error('只读结构检查期间仅允许控件诊断');
+    const record=this.views.get(id);
+    if (!record||record.view.webContents.isDestroyed()) throw new Error('请先打开账号会话');
+    if(action==='clear-translations')this.translationQueue.cancel(record,'译文已清除，旧接收翻译已取消','incoming');
+    const key=record.context?.conversationKey??'';
+    if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(key=>key!=='replyId')||options.replyId!==undefined&&(!['get-context','fill-smart-reply'].includes(action)||typeof options.replyId!=='string'||!/^[-\w]{8,100}$/.test(options.replyId)))throw new Error('智能回复消息锚点无效');
+    if(action==='fill-smart-reply'&&!options.replyId)throw new Error('逐消息智能回复缺少锚点');
+    if (['fill-draft','fill-smart-reply','get-context'].includes(action)&&(!key||expectedKey&&expectedKey!==key)) throw new Error('请先选择可识别且未变化的聊天对象');
+    if (['fill-draft','fill-smart-reply'].includes(action)) this.input(text,'草稿');
+    const revision=record.chatRevision,contextRevision=record.contextRevision??0,commandId=randomUUID();
+    const result=await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{this.commands.delete(commandId);reject(new Error('网页没有确认草稿操作'));},8000);
+      this.commands.set(commandId,{accountId:id,action,text,pageToken:record.pageToken,conversationKey:key,revision,contextRevision,...options,resolve,reject,timer});
+      try {record.view.webContents.send('free:chat:command',{commandId,action,text,conversationKey:key,pageToken:record.pageToken,...options});}
+      catch(error){clearTimeout(timer);this.commands.delete(commandId);reject(error);}
+    });
+    if (!this.valid(record,revision)||(record.contextRevision??0)!==contextRevision||(record.context?.conversationKey??'')!==key) throw new Error('聊天对象已经变化，请检查草稿');
+    return result;
+  }
+  command(request,action,text) {
+    if(this.getSettings().readOnlyInspection)return Promise.reject(new Error('只读结构检查期间不修改草稿或提交消息'));
+    if (!this.valid(request.record,request.revision)) return Promise.reject(new Error('网页已变化，请重新操作'));
+    const commandId=randomUUID(),record=request.record,contextRevision=record.contextRevision??0;
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{this.commands.delete(commandId);reject(new Error('网页没有确认操作结果，请检查草稿，不要重复发送'));},8000);
+      this.commands.set(commandId,{accountId:request.accountId,requestId:request.id,action,text,pageToken:record.pageToken,conversationKey:request.conversationKey,revision:request.revision,contextRevision,resolve,reject,timer});
+      try {record.view.webContents.send('free:chat:command',{commandId,draftId:request.draftId,action,text,conversationKey:request.conversationKey,pageToken:record.pageToken});}
+      catch(error) {clearTimeout(timer);this.commands.delete(commandId);reject(error);}
+    });
+  }
+  async confirm(input) {
+    if(this.getSettings().readOnlyInspection)throw new Error('只读结构检查期间不确认或提交消息');
+    const request=this.pending.get(input.requestId);
+    if (!request) {
+      if (input.action==='cancel') {
+        if(this.cancelling.has(input.requestId))return this.cancelling.get(input.requestId);
+        if(this.submitted.has(input.requestId))throw new Error('提交已触发，无法撤回，请检查网页聊天记录');
+        return {ok:true};
+      }
+      throw new Error('发送确认已失效，请回到聊天框重试');
+    }
+    if (input.action==='cancel') return this.cancel(request,'已取消提交，草稿已保留');
+    if (!['send','fill','original'].includes(input.action)) throw new Error('未知发送操作');
+    if(request.stagedNative&&input.action!=='send')throw new Error('请在原网页编辑译文并再次发送，不能跳过翻译发送原文');
+    if (request.busy) throw new Error('正在处理此草稿，请勿重复操作');
+    if (this.getSelectedId()!==request.accountId) throw new Error('当前账号已改变，请重新准备发送');
+    if (Date.now()-request.created>5*60000) {this.cancel(request,'发送确认已过期');throw new Error('发送确认已过期，请重新操作');}
+    if (input.action!=='original'&&request.stage!=='ready') throw new Error('尚未取得译文');
+    const text=input.action==='original'?request.original:this.input(input.text??request.text,'译文');
+    const translation=this.contextPolicy(request.record,request);
+    if (input.action!=='fill'&&prohibitsChinese(translation,text)) throw new Error('译文仍含汉字，已阻止发送；请修改内容或关闭“禁止发中文”');
+    request.busy=true;
+    try {
+      await this.command(request,input.action==='fill'?'fill':'send',text);
+      if (this.pending.get(request.id)!==request||!this.valid(request.record,request.revision)||this.getSelectedId()!==request.accountId) throw new Error('发送确认状态已变化，请先检查网页聊天记录再操作');
+      this.pending.delete(request.id);
+      if(input.action!=='fill')this.rememberSubmission(request.id);
+      return {ok:true};
+    } finally {request.busy=false;}
+  }
+  rememberSubmission(id) {this.submitted.add(id);if(this.submitted.size>100)this.submitted.delete(this.submitted.values().next().value);}
+  cancel(request,reason) {
+    if(this.cancelling.has(request.id))return this.cancelling.get(request.id);
+    if (!this.pending.delete(request.id)) return Promise.resolve({ok:true});
+    request.controller?.abort(new Error(reason||'发送翻译已取消'));
+    for (const [id,command] of this.commands) if (command.requestId===request.id) {
+      clearTimeout(command.timer);this.commands.delete(id);command.reject(new Error('发送确认已取消，请先核对网页聊天记录再操作'));
+    }
+    const operation=(async()=>{
+      try {
+        if(!this.valid(request.record,request.revision))throw new Error('网页已关闭，无法确认先前提交状态，请核对聊天记录');
+        await this.command(request,'cancel','');
+        this.send(this.envelope(request,'cancelled',{error:reason}));
+        return {ok:true};
+      }catch(error){
+        if(error.submitted)this.rememberSubmission(request.id);
+        this.send(this.envelope(request,'cancel-failed',{error:error.message}));
+        throw error;
+      }
+    })();
+    this.cancelling.set(request.id,operation);
+    operation.finally(()=>this.cancelling.delete(request.id)).catch(()=>{});
+    return operation;
+  }
+  invalidate(id,reason='账号会话已关闭') {
+    const caption=this.captionRequests.get(this.views.get(id));caption?.controller.abort(new Error(reason));
+    this.views.get(id)?.smartReplyController?.abort();
+    for (const request of [...this.pending.values()]) if (request.accountId===id) this.cancel(request,reason).catch(()=>{});
+  }
+  drop(id) {
+    const record=this.views.get(id);if(record)this.translationQueue.cancel(record,'账号会话已关闭，翻译已取消');
+    this.views.get(id)?.smartReplyController?.abort();
+    this.invalidate(id);this.cache.clear();
+    for (const [commandId,command] of this.commands) if(command.accountId===id) {clearTimeout(command.timer);this.commands.delete(commandId);command.reject(new Error('账号会话已关闭'));}
+  }
+  close() {
+    if(this.closed)return;this.closed=true;this.translationQueue.close();
+    for(const request of [...this.pending.values()])this.cancel(request,'程序已退出，发送已取消').catch(()=>{});
+    for(const command of this.commands.values()){clearTimeout(command.timer);command.reject(new Error('程序已退出，网页操作已取消'));}this.commands.clear();
+  }
+}
+module.exports={ChatBridge,skipOutgoingTranslation};

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Authored Telegram language contract fixture</title>
+<link rel="icon" href="data:,">
+<style>body{font:17px/1.6 sans-serif;background:#fff;color:#222;margin:28px}button{font:inherit;margin:6px;padding:7px 14px}.chat-input{margin-top:24px;border:1px solid #ccc;padding:12px}</style>
+<h1 id="language-heading" class="i18n">Initializing authored language contract…</h1>
+<p id="fixture-ready">Waiting for isolated IndexedDB</p>
+<p>Only self-authored page code and public synthetic language labels. No platform scripts, accounts or network RPC.</p>
+<button id="native-fr" type="button">Native French choice</button><button id="native-zh" type="button">Native Chinese choice, including same code</button>
+<aside class="chatlist"><div class="chatlist-chat active" data-peer-id="456">Public fixture contact</div></aside>
+<div class="chat-info"><span class="peer-title">Public fixture contact</span></div><div class="bubbles"></div>
+<div class="chat-input" data-peer-id="456"><div class="input-message-input" role="textbox" contenteditable="true"></div></div>
+<script>
+'use strict';
+(async()=>{
+  const initial=location.pathname==='/k/200'?'de':'en',labels={en:'Authored Telegram language — English',de:'Authored Telegram language — Deutsch',fr:'Authored Telegram language — Français','zh-hans':'本机 Telegram 原生语言合同 · 中文'};
+  const calls=[],writes=[],gates=[],events=[],listeners=new Map();let sequence=0,activeRpc=0,maxRpc=0,activeWrites=0,maxWrites=0,requested,applied,committed;
+  const makePack=code=>({_: 'langPackDifference',lang_code:code,version:7,localVersion:4,strings:[{key:'Fixture.LanguageHeading',value:labels[code]||code}]});
+  const meta=value=>value?{code:value.lang_code,version:value.version,localVersion:value.localVersion,count:value.strings.length}:null;
+  const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('tweb-common',8);request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('session'))request.result.createObjectStore('session');};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  async function readPack(){return new Promise((resolve,reject)=>{let result;const transaction=db.transaction(['session'],'readonly'),request=transaction.objectStore('session').get('langPack');request.onsuccess=()=>{result=request.result;};transaction.oncomplete=()=>resolve(result);transaction.onabort=transaction.onerror=()=>reject(transaction.error||Error('Fixture read failed'));});}
+  function findGate(kind,code){const value=gates.find(gate=>gate.kind===kind&&!gate.entered&&(!gate.code||gate.code===code));if(value){value.entered=true;events.push({kind:'gate-entered',id:value.id,operation:kind,code});}return value;}
+  const newGate=(kind,{code,fail=false}={})=>{if(!['rpc','idb'].includes(kind))throw Error('Unknown fixture gate');let release;const gate={id:++sequence,kind,code,fail,entered:false,released:false,promise:new Promise(resolve=>release=resolve)};gate.release=()=>{gate.released=true;release();};gates.push(gate);return gate.id;};
+  const nativeStorage={
+    save(keys,values){
+      if(!Array.isArray(keys)||!Array.isArray(values)||keys.some(key=>key!=='langPack'))throw Error('Only the fixture language key may be written');
+      const value=values[keys.indexOf('langPack')],gate=findGate('idb',value.lang_code),entry={sequence:writes.length+1,code:value.lang_code,transactionStarted:false,transactionCompleted:false,failed:false};writes.push(entry);activeWrites++;maxWrites=Math.max(maxWrites,activeWrites);
+      return new Promise((resolve,reject)=>{
+        const transaction=db.transaction(['session'],'readwrite'),store=transaction.objectStore('session');entry.transactionStarted=true;let written=false,finished=false;
+        const timeout=setTimeout(()=>{if(gate&&!gate.released){gate.fail=true;gate.release();}},45000);
+        transaction.oncomplete=()=>{if(finished)return;finished=true;clearTimeout(timeout);activeWrites--;entry.transactionCompleted=true;committed=meta(value);resolve();};
+        transaction.onabort=()=>{if(finished)return;finished=true;clearTimeout(timeout);activeWrites--;entry.failed=true;reject(transaction.error||Error('Authored IDB failure'));};
+        const pulse=()=>{
+          if(gate?.fail){transaction.abort();return;}
+          if(gate&&!gate.released){const request=store.get('langPack');request.onsuccess=pulse;return;}
+          if(!written){written=true;store.put(structuredClone(value),'langPack');}
+        };
+        pulse();
+      });
+    }
+  };
+  let stored=await readPack();if(!stored){stored=makePack(initial);await nativeStorage.save(['langPack'],[stored]);}committed=meta(stored);
+  const cache={langPack:stored};requested=applied=stored.lang_code;
+  const rootScope={myId:123,dispatchEvent(name,...args){for(const listener of [...(listeners.get(name)||[])])listener(...args);},dispatchEventSingle(name,...args){for(const listener of [...(listeners.get(name)||[])])listener(...args);},addEventListener(name,fn){listeners.set(name,[...(listeners.get(name)||[]),fn]);},removeEventListener(name,fn){listeners.set(name,(listeners.get(name)||[]).filter(value=>value!==fn));}};
+  const commonStateStorage={savingFreezed:false,isAvailable(){return true;},getStorage(){return Promise.resolve(nativeStorage);},getFromCache(key){if(key!=='langPack')throw Error('Fixture key not allowed');return cache[key];},set(object){
+    if(Object.keys(object).some(key=>key!=='langPack'))throw Error('Fixture set only permits langPack');Object.assign(cache,object);
+    return new Promise(resolve=>queueMicrotask(()=>{try{Promise.resolve(nativeStorage.save(Object.keys(object),Object.values(object))).catch(()=>{});}finally{resolve();}}));
+  }};
+  const apiManagerProxy={mirrors:{peers:{123:{_:'user',id:123,pFlags:{self:true}}},messages:{}},getTabState(){return {accountNumber:3};},async invoke(channel,payload,ack){
+    if(channel!=='manager'||payload.name!=='appLangPackManager'||payload.method!=='getLangPack'||payload.args[1]!=='web')throw Error('Unexpected authored language RPC');
+    const code=payload.args[0],gate=findGate('rpc',code),entry={code,completed:false,failed:false};calls.push(entry);activeRpc++;maxRpc=Math.max(maxRpc,activeRpc);let timeout;
+    try{if(gate){timeout=setTimeout(()=>{gate.fail=true;gate.release();},45000);if(!gate.fail)await gate.promise;if(gate.fail)throw Error('Authored language RPC failure');}entry.completed=true;return structuredClone(makePack(code));}
+    catch(error){entry.failed=true;throw error;}finally{clearTimeout(timeout);activeRpc--;}
+  }};
+  const paint=pack=>{document.documentElement.lang=pack.lang_code;document.querySelector('#language-heading').textContent=pack.strings.find(value=>value.key==='Fixture.LanguageHeading')?.value||pack.lang_code;};
+  const apply=pack=>{if(pack.lang_code!==requested)return;const changed=applied!==pack.lang_code;applied=pack.lang_code;paint(pack);events.push({kind:'apply',code:applied});if(changed)rootScope.dispatchEvent('language_change',applied);};
+  // Deliberately lexical calls, so tests do not accidentally make namespace
+  // replacement alone appear to guard cache/save/apply side effects.
+  const save=(pack,shouldApply)=>shouldApply?commonStateStorage.set({langPack:pack}).then(()=>{apply(pack);return pack;}):pack;
+  let cacheApply;
+  const I18n={strings:new Map(stored.strings.map(value=>[value.key,value])),getLastRequestedLangCode(){return requested;},getLastAppliedLangCode(){return applied;},getLangPackAndApply(code,web,ignoreCache){
+    const previous=requested;requested=code;
+    return apiManagerProxy.invoke('manager',{name:'appLangPackManager',method:'getLangPack',args:[code,'web',ignoreCache],accountNumber:3},false).catch(error=>{if(requested===code)requested=previous;throw error;}).then(pack=>save(pack,true));
+  },saveLangPack:save,getCacheLangPackAndApply(){return cacheApply||=Promise.resolve(cache.langPack).then(pack=>{requested=pack.lang_code;apply(pack);return pack;}).finally(()=>{cacheApply=null;});}};
+  rootScope.addEventListener('language_change',code=>{I18n.getLangPackAndApply(code).catch(()=>{});});
+  Object.assign(window,{I18n,commonStateStorage,apiManagerProxy,rootScope});paint(stored);
+  const nativeSelect=code=>I18n.getLangPackAndApply(code,true).catch(error=>{events.push({kind:'native-choice-error',code,message:error.message});throw error;});
+  document.querySelector('#native-fr').onclick=()=>{nativeSelect('fr').catch(()=>{});};document.querySelector('#native-zh').onclick=()=>{nativeSelect('zh-hans').catch(()=>{});};
+  window.fixture={
+    hold:kind=>newGate(kind),failNext:kind=>newGate(kind,{fail:true}),release(id){const gate=gates.find(value=>value.id===id);if(!gate)throw Error('Unknown gate');gate.release();},
+    async persisted(){return meta(await readPack());},
+    snapshot(){return {initial,requested,applied,heading:document.querySelector('#language-heading').textContent,cache:meta(cache.langPack),committed,calls:structuredClone(calls),writes:structuredClone(writes),gates:gates.map(({id,kind,entered,released,fail})=>({id,kind,entered,released,fail})),activeRpc,maxRpc,activeWrites,maxWrites,events:structuredClone(events),markers:Object.fromEntries(Object.keys(localStorage).filter(key=>key.startsWith('free.rebuild.telegram-language.v1:')).map(key=>{const raw=localStorage.getItem(key);try{return [key,JSON.parse(raw)];}catch{return [key,{corrupt:true}];}}))};},
+    corruptMarker(accountId){localStorage.setItem('free.rebuild.telegram-language.v1:'+accountId,'{invalid fixture journal');},
+    removeMarker(accountId){localStorage.removeItem('free.rebuild.telegram-language.v1:'+accountId);}
+  };
+  document.querySelector('#fixture-ready').textContent='Authored native language contract ready';
+})().catch(error=>{document.querySelector('#fixture-ready').textContent='Fixture initialization failed: '+error.message;throw error;});
+</script></html>

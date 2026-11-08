@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Public Telegram context metadata fixture</title></head><body>
+<h1>Read-only metadata fixture</h1><div class="MessageList"></div><div class="bubbles"></div>
+<script>
+'use strict';
+const entries=[['1001','chatTypePrivate','user',{}],['1002','chatTypePrivate','user',{bot:true}],['-2001','chatTypeBasicGroup','chat',{}],['-2002','chatTypeSuperGroup','channel',{megagroup:true}],['-2003','chatTypeChannel','channel',{broadcast:true}],['-2004','chatTypeSuperGroup','channel',{megagroup:true,forum:true}]],peers={},global={auth:{state:'authorizationStateReady'},chats:{byId:{}},users:{byId:{}}};
+for(const [id,type,native,flags]of entries){peers[id]={_:native,id:Number(id.replace('-','')),pFlags:flags};global.chats.byId[id]={id,type};if(native==='user')global.users.byId[id]={id};}
+for(const key of ['messages','contacts','authKey','sessionData'])Object.defineProperty(global,key,{get(){throw Error('Unexpected private field');}});
+window.telegramContextFixture={global,list:{chatId:'1001',type:'thread'}};
+window.apiManagerProxy={mirrors:{peers},invoke(){throw Error('Context reader must not call RPC');}};
+window.appImManager={chat:{peerId:1001}};
+window.fixture={choose(id){window.appImManager.chat.peerId=Number(id);window.telegramContextFixture.list={chatId:id,type:'thread'};},signOut(){global.auth.state='authorizationStateWaitPassword';},signIn(){global.auth.state='authorizationStateReady';},stats(){return{moduleExecutions:window.telegramContextModuleExecutions||0,editors:document.querySelectorAll('[contenteditable],textarea,input').length};}};
+if(location.pathname.startsWith('/a')){const script=document.createElement('script');script.type='module';script.src='/a/assets/index-NeLJdjHU.js';document.head.append(script);const link=document.createElement('link');link.rel='modulepreload';link.href='/a/assets/InputText-uDC29-rO.js';document.head.append(link);}
+</script></body></html>

@@ -1,2 +1,66 @@
 # Flyme
-Flyme Windows 多账号聊天与翻译客户端源码（WhatsApp / Telegram）
+
+Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.25**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
+
+保留独立账号 session、自动翻译、原生输入框两步发送、独立翻译工具、消息级翻译／重试、联系人备注和本地群发任务。不搭建本软件配套后台，不包含原厂激活、计费、云同步或云更新。项目依据静态行为和功能规格重建，不是恢复出的原厂源码，也不宣称完整等价。
+
+## 开发运行
+
+需要 Windows x64 和 Node.js >=22。
+
+```powershell
+npm ci
+npm run prepare-runtime
+npm start
+```
+
+运行时准备脚本复用已有的 Electron 官方 Windows x64 ZIP 缓存；没有缓存时，先取得官方 ZIP，再通过 `ELECTRON_ZIP` 指定其绝对路径。仓库不包含 Electron 二进制或 node_modules。
+
+程序默认使用项目下的 `data/`。调试或测试时，把 `FREE_REBUILD_DATA_DIR` 指向新建的隔离目录，不要重置真实数据。账号由使用者自行登录，第三方平台、Google 翻译及用户配置的 API 需要对应网络。
+
+## 检查
+
+```powershell
+npm test
+npm run test:desktop
+npm run test:chat
+```
+
+桌面和聊天检查额外需要 Playwright；必要时通过 `FREE_PLAYWRIGHT_PATH` 指向本机已安装的包。集成测试需要准备 Electron 运行时，默认使用隔离目录、公开 fixture 和本机 mock；通过这些测试不等于真实平台送达或长期运行已验收。
+
+### 可选的原包来源检查
+
+默认 `npm test` 保留三语 206 键、固定聊天 UI 文案及交互功能断言，使用已审查的纯文案 fixture；不需要原安装包或分析目录。
+
+`npm run test:original-evidence` 单独核对桌面字典源文件、聊天字面量源文件的 SHA-256，以及提示音与原包 WAV 的逐字节一致性。这三项是本地来源检查，不属于默认功能套件；仓库不附原包 JS、BIN、媒体或证据目录。
+
+需自行提供已有的本地证据，目录下包含相应的 `app/dist/` 文件。默认查找仓库的 `evidence/`，也可显式指定：
+
+```powershell
+$env:FREE_ORIGINAL_EVIDENCE_DIR = 'C:\local-original-evidence'
+npm run test:original-evidence
+```
+
+证据缺失或哈希不符会明确失败，检查不会下载或执行原包。`test:fixes` 的音频检查仍验证实际播放和非零信号；原包字节身份由上述可选命令另行核对。
+
+## Windows 打包
+
+```powershell
+npm run package -- release/Flyme-portable
+npm run test:package -- release/Flyme-portable
+npm run package:installer -- release/Flyme-installer --payload release/Flyme-portable
+```
+
+安装器构建还需要 NSIS 免安装编译器，可用 `FREE_NSIS_MAKENSIS` 指定其路径。生成器拒绝覆盖已有输出目录。打包仅包含运行所需源码、依赖和发行文件，不能包含真实账号数据、登录态、密钥或原包分析材料。
+
+## 本次修复
+
+0.1.25 将“禁止发中文”作为账号强制规则，关闭自动翻译后仍生效；补齐 Enter／输入法状态、切换对象旧配置、多输入框／按钮、手动媒体附言及群发异步准备期间的漏拦。拦截保留草稿，失败不自动发送原文或重试；原生转发维持原站路径。
+
+## 源码范围
+
+`src/` 为87份业务源码，与本地0.1.25交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
+
+真实 data、登录目录、密钥、原安装包和分析捕获、构建产物、本机现场诊断脚本及真实服务器部署配置不在本仓库。部分历史文档中的 output/release/evidence 链接仅是本地证据索引，对应材料不随源码上传。
+
+通信约定见 [IPC 契约](docs/ipc-contract.md)，实现取舍见 [实现记录](docs/implementation-decisions.md)，运行时与素材来源见 [来源说明](docs/source-provenance.md)。

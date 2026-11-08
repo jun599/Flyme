@@ -1,0 +1,234 @@
+'use strict';
+// Self-authored contract fixture only. No Telegram/Free scripts, live account,
+// real message, paid API, altered production timer, or production data directory.
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),{createHash}=require('node:crypto');
+function playwright(){try{return require('playwright');}catch{return require(process.env.FREE_PLAYWRIGHT_PATH||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');}}
+const pw=playwright(),root=path.resolve(__dirname,'..'),base=path.join(root,'output');
+fs.mkdirSync(base,{recursive:true});
+const output=fs.mkdtempSync(path.join(base,'message-jobs-tgk-')),profile=path.join(output,'profile');
+fs.mkdirSync(profile);
+const fixtureURL='https://web.telegram.org/k',fixtureURLs=new Set([fixtureURL,fixtureURL+'/']),fixture=fs.readFileSync(path.join(__dirname,'fixtures','telegram-message-native.html'),'utf8');
+const sourceFiles=['src/main.cjs','src/core.cjs','src/preload.cjs','src/message-jobs.cjs','src/message-platform.cjs','src/native-submit-guard.cjs','src/renderer/message-jobs.js'];
+const sourceHashes=()=>Object.fromEntries(sourceFiles.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
+const beforeHashes=sourceHashes(),checks=[],snapshots=[],completedJobs=[],errors=[],blockedNetwork=[],launchedPids=[];
+let app,page,guest,accountId,passed=false,error='',bootNumber=0,failureMetadata=[];
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(fn,label='condition',timeout=25000){const end=Date.now()+timeout;let last;while(Date.now()<end){try{const value=await fn();if(value)return value;}catch(value){last=value;}await sleep(75);}throw new Error('TGK contract timeout: '+label,{cause:last});}
+const invoke=(action,payload)=>page.evaluate(({action,payload})=>free.invoke(action,payload),{action,payload});
+const state=()=>invoke('getState'),jobs=()=>invoke('getMessageJobs');
+const snapshot=()=>guest.evaluate(()=>fixture.snapshot());
+const job=id=>jobs().then(value=>value.jobs.find(item=>item.id===id));
+async function record(label){snapshots.push({label,boot:bootNumber,fixture:await snapshot(),jobs:await jobs()});}
+async function boot(){
+  const env={...process.env,FREE_REBUILD_DATA_DIR:profile};
+  for(const key of ['ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION'])delete env[key];
+  app=await pw._electron.launch({executablePath:path.join(root,'runtime','electron.exe'),cwd:root,env,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  // Install immediately after launch, before locating a window or creating an account.
+  await app.context().route('**/*',route=>{
+    const url=new URL(route.request().url()),document=route.request().resourceType()==='document';
+    if(document&&fixtureURLs.has(url.href))return route.fulfill({status:200,contentType:'text/html;charset=utf-8',body:fixture});
+    if(['file:','data:','about:','devtools:'].includes(url.protocol))return route.continue();
+    blockedNetwork.push({boot:bootNumber+1,url:url.href,type:route.request().resourceType()});
+    return route.abort('blockedbyclient');
+  });
+  const pid=app.process().pid;
+  assert.ok(Number.isSafeInteger(pid)&&pid>0);
+  assert.notEqual(pid,8624,'The protected existing application must never be this test process');
+  launchedPids.push(pid);bootNumber++;
+  page=await app.firstWindow();page.setDefaultTimeout(15000);page.on('pageerror',value=>errors.push({boot:bootNumber,surface:'desktop',message:value.message}));
+  await page.getByTestId('platform-demo').waitFor();
+  assert.equal(path.resolve((await state()).runtime.dataDir),profile,'Production Store must use only the fresh test profile');
+  await page.evaluate(()=>{window.fixtureJobUpdates=[];free.onMessageJobs(snapshot=>window.fixtureJobUpdates.push(snapshot));});
+}
+async function attachGuest(){
+  await page.getByTestId('nav-workspace').click();
+  guest=await until(()=>app.context().pages().find(candidate=>candidate!==page&&candidate.url()===fixtureURL),'exact authored TGK origin');
+  guest.on('pageerror',value=>errors.push({boot:bootNumber,surface:'guest',message:value.message}));
+  await guest.locator('#fixture-ready').waitFor();
+  assert.equal(guest.url(),fixtureURL);
+}
+async function close(){if(app){const own=app;app=null;assert.notEqual(own.process().pid,8624);await own.close();}}
+async function ownPageMetadata(){
+  if(!app)return [];
+  const result=[];
+  for(const candidate of app.context().pages()){
+    const value={url:candidate.url(),closed:candidate.isClosed()};
+    if(!value.closed&&fixtureURLs.has(value.url))try{
+      value.fixture=await candidate.evaluate(()=>({ready:document.getElementById('fixture-ready')?.textContent==='本机 TGK 原生文字合同 fixture',present:typeof window.fixture?.snapshot==='function',state:document.getElementById('fixture-ready')?.textContent==='本机 TGK 原生文字合同 fixture'&&typeof window.fixture?.snapshot==='function'?window.fixture.snapshot():null}));
+    }catch(error){value.fixtureError=error.message;}
+    result.push(value);
+  }
+  return result;
+}
+async function openManager(){
+  await page.locator('[data-select-account="'+accountId+'"] .account-tab-name').click({button:'right'});
+  await page.locator('#menu-local-more').click();await page.locator('#menu-broadcast').click();
+  await page.locator('#message-job-form').waitFor();
+  const binding=await invoke('messageTargets',{accountId});
+  assert.equal(binding.ready,true);assert.equal(binding.ownerId,'123');assert.match(binding.sessionId,/:\d+:3$/);
+}
+async function save(title,text,{selected=['menu_456'],manual=''}={}){
+  const form=page.locator('#message-job-form');
+  await form.locator('[name=title]').fill(title);
+  for(const input of await form.locator('[data-job-target]').all())await input.uncheck();
+  for(const uid of selected)await form.locator('[data-job-target][value="'+uid+'"]').check();
+  await form.locator('[name=manualInput]').fill(manual);
+  await form.locator('[data-job-text]').first().fill(text);
+  await form.locator('[name=stepMin]').fill('0');await form.locator('[name=stepMax]').fill('0');
+  await page.locator('#job-save').click();
+  const saved=await until(async()=>(await jobs()).jobs.find(value=>value.title===title),'save '+title);
+  assert.equal(saved.status,'paused');assert.equal(saved.platform,'telegram-k');assert.equal(saved.ownerId,'123');
+  return saved;
+}
+async function action(id,command){await page.locator('[data-job-id="'+id+'"][data-job-command="'+command+'"]').click();}
+async function inactive(id,predicate,label){
+  return until(async()=>{const value=await jobs(),item=value.jobs.find(entry=>entry.id===id);return !value.runtime.activeAccountIds.includes(accountId)&&predicate(item)?item:null;},label);
+}
+async function completedAndCleaned(id,label){
+  const terminal=await until(()=>page.evaluate(id=>fixtureJobUpdates.flatMap(snapshot=>snapshot.jobs).find(job=>job.id===id&&job.status==='complete'&&job.members.every(member=>member.status==='complete'&&member.submitted===true)),id),label+' confirmed terminal notification');
+  assert.equal(terminal.accountId,accountId);assert.equal(terminal.platform,'telegram-k');assert.equal(terminal.ownerId,'123');
+  await until(async()=>{const value=await jobs();return !value.runtime.activeAccountIds.includes(accountId)&&!value.jobs.some(job=>job.id===id);},label+' successful history removed after native scope release');
+  completedJobs.push({boot:bootNumber,job:terminal});return terminal;
+}
+async function hold(method){return guest.evaluate(method=>fixture.hold(method),method);}
+async function entered(gate){return until(async()=>(await snapshot()).gates.find(value=>value.id===gate&&value.entered),'native hold '+gate);}
+async function release(gate){await guest.evaluate(gate=>fixture.release(gate),gate);}
+async function assertNoNewSend(count){await sleep(250);assert.equal((await snapshot()).sent.length,count);}
+async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('messageJobAction',payload),pattern);}
+(async()=>{
+  await boot();
+  await invoke('saveAccount',{platform:'telegram-k',name:'Public TGK jobs',translation:{from:'auto',to:'zh',incoming:false,outgoing:false}});
+  accountId=(await state()).selectedId;await attachGuest();await openManager();
+  const paused=await save('TGK deduplicated paused task','Public TGK accepted text',{manual:'+1 (555) 000-456\n1555000456'});
+  assert.deepEqual(paused.members.map(value=>value.uid),['menu_456']);
+  assert.equal((await snapshot()).sent.length,0);
+  assert.equal((await snapshot()).calls.filter(value=>value.method==='resolvePhone').length>0,true);
+  checks.push('production-menu-ui-saves-paused-and-deduplicates-menu-plus-formatted-phone-by-confirmed-native-uid');
+
+  const unknown=await save('TGK new native User reference','Public TGK recovered User text',{selected:[],manual:'+1 (800) 555-0199'});
+  assert.deepEqual(unknown.members.map(value=>value.uid),['menu_999']);
+  assert.equal(unknown.targetReferences?.menu_999,'18005550199');
+  assert.ok((await snapshot()).peerIds.includes('999'));assert.ok(!(await snapshot()).historyKeys.includes('999_history'));
+  const reassigned=await save('TGK reassigned phone must block','Public TGK never reassigned',{selected:[],manual:'+1 (800) 555-0222'});
+  assert.equal(reassigned.targetReferences?.menu_888,'18005550222');
+  await assertNoNewSend(0);await page.screenshot({path:path.join(output,'saved-paused.png')});
+  checks.push('unknown-phone-is-saved-only-after-native-User-and-inputPeer-confirmation-with-trusted-recovery-reference');
+  await record('saved-paused-before-first-restart');
+  await close();
+
+  await boot();await attachGuest();await guest.evaluate(()=>fixture.clearPeers());await openManager();
+  assert.equal((await job(paused.id)).status,'paused');assert.equal((await job(unknown.id)).status,'paused');
+  assert.equal((await snapshot()).sent.length,0);assert.deepEqual((await snapshot()).peerIds,['123']);
+  await action(paused.id,'start');
+  const completed=await completedAndCleaned(paused.id,'explicit original start');
+  assert.equal(completed.members[0].status,'complete');assert.equal(completed.members[0].submitted,true);
+  assert.equal((await snapshot()).sent.length,1);
+  assert.deepEqual((await snapshot()).accepted.map(({uid,text,accountNumber})=>({uid,text,accountNumber})),[{uid:'456',text:'Public TGK accepted text',accountNumber:3}]);
+  checks.push('persisted-paused-intent-does-not-run-until-explicit-start-and-fixed-slot3-native-Promise-void-is-accepted-once');
+
+  await action(unknown.id,'start');
+  await completedAndCleaned(unknown.id,'restore new User by trusted phone');
+  assert.equal((await snapshot()).accepted.filter(value=>value.text==='Public TGK recovered User text').length,1);
+  assert.equal((await snapshot()).accepted.find(value=>value.text==='Public TGK recovered User text').uid,'999');
+  assert.equal((await snapshot()).sent.length,2);
+  assert.ok(!(await snapshot()).historyKeys.includes('999_history'));
+  const beforeReassigned=(await snapshot()).sent.length;
+  await guest.evaluate(()=>fixture.phone('18005550222',889));
+  await action(reassigned.id,'start');
+  const rejectedReference=await inactive(reassigned.id,value=>value.members[0].status==='fail','reassigned native User blocked');
+  assert.equal(rejectedReference.members[0].submitted,false);
+  await assertNoNewSend(beforeReassigned);
+  checks.push('restart-clears-fixture-mirror-trusted-phone-recovers-same-User-and-reassigned-phone-cannot-rebind-saved-canonical-uid');
+  await page.locator('#modal-close').click();await openManager();
+
+  for(const change of ['slot','owner','aba']){
+    const task=await save('TGK preflight '+change,'Public TGK must not send '+change);
+    const count=(await snapshot()).sent.length,gate=await hold('getAppConfig');
+    await action(task.id,'start');await entered(gate);
+    if(change==='slot')await guest.evaluate(()=>fixture.slot(2));
+    else if(change==='owner')await guest.evaluate(()=>fixture.identity(777,3));
+    else await guest.evaluate(()=>fixture.aba());
+    await release(gate);
+    const result=await inactive(task.id,value=>value.members[0].status==='fail','identity '+change+' rejects late preparation');
+    assert.equal(result.members[0].submitted,false);assert.notEqual(result.members[0].status,'uncertain');
+    await assertNoNewSend(count);
+    await guest.evaluate(()=>fixture.identity(123,3));
+    checks.push('held-production-preflight-'+change+'-change-is-definitely-not-submitted');
+  }
+
+  const preparation=await save('TGK pause while preparing','Public TGK resumed fresh attempt');
+  const prepareCount=(await snapshot()).sent.length,prepareGate=await hold('getAppConfig');
+  await action(preparation.id,'start');await entered(prepareGate);
+  const oldAttempt=(await job(preparation.id)).members[0].attemptId;assert.ok(oldAttempt);
+  await action(preparation.id,'pause');
+  assert.equal((await job(preparation.id)).status,'paused');
+  await release(prepareGate);
+  const cancelled=await inactive(preparation.id,value=>value.status==='paused'&&value.members[0].status==='waiting','pause cancels preparation');
+  assert.equal(cancelled.members[0].submitted,false);assert.equal(cancelled.members[0].reasonCode,'cancelled-before-submit');
+  await assertNoNewSend(prepareCount);
+  await action(preparation.id,'start');
+  const resumed=await completedAndCleaned(preparation.id,'explicit continue creates fresh attempt');
+  assert.notEqual(resumed.members[0].attemptId,oldAttempt);
+  assert.equal((await snapshot()).accepted.filter(value=>value.text==='Public TGK resumed fresh attempt').length,1);
+  assert.equal((await snapshot()).sent.length,prepareCount+1);
+  checks.push('pause-during-held-native-preparation-sends-zero-and-explicit-continue-uses-a-new-durable-attempt');
+
+  const nativePause=await save('TGK pause after native entry','Public TGK paused native can finish');
+  const nativePauseGate=await hold('sendText'),beforeNativePause=(await snapshot()).sent.length;
+  await action(nativePause.id,'start');await entered(nativePauseGate);
+  await action(nativePause.id,'pause');
+  assert.equal((await job(nativePause.id)).status,'paused');
+  assert.equal((await job(nativePause.id)).members[0].status,'sending');
+  await rejectAction({command:'remove',id:nativePause.id},/原网页提交仍未结束/);
+  await release(nativePauseGate);
+  const pausedAfterNative=await inactive(nativePause.id,value=>value.status==='paused'&&value.members[0].status==='complete','native pause preserves actual successful result');
+  assert.equal(pausedAfterNative.members[0].submitted,true);
+  assert.equal((await snapshot()).sent.length,beforeNativePause+1);
+  checks.push('pause-after-native-entry-keeps-guard-and-one-actual-fulfilled-result-without-pretending-cancellation');
+
+  const timeoutTask=await save('TGK native timeout remains uncertain','Public TGK unresolved native');
+  const pendingGate=await hold('sendText'),beforeTimeout=(await snapshot()).sent.length;
+  await action(timeoutTask.id,'start');await entered(pendingGate);
+  await action(timeoutTask.id,'pause');
+  await rejectAction({command:'remove',id:timeoutTask.id},/原网页提交仍未结束/);
+  console.log('TGK fixture native call is held; waiting for the unmodified production 60-second timeout.');
+  const uncertain=await until(async()=>{const value=await job(timeoutTask.id);return value?.members[0].status==='uncertain'?value:null;},'real production native timeout',70000);
+  assert.equal(uncertain.status,'blocked');assert.equal(uncertain.members[0].submitted,null);assert.equal(uncertain.members[0].reasonCode,'execution-timeout');
+  await rejectAction({command:'resolveUncertain',id:timeoutTask.id,uid:uncertain.members[0].uid,submitted:true},/原网页提交仍未结束/);
+  await rejectAction({command:'remove',id:timeoutTask.id},/原网页提交仍未结束/);
+  await rejectAction({command:'start',id:timeoutTask.id},/提交结果未明/);
+  const later=await save('TGK later intent blocked by uncertain account','Public TGK later must wait');
+  await action(later.id,'start');await sleep(550);
+  assert.equal((await job(later.id)).status,'waiting');await assertNoNewSend(beforeTimeout+1);
+  assert.equal((await snapshot()).accepted.filter(value=>value.text==='Public TGK unresolved native').length,0);
+  checks.push('native-pause-and-real-timeout-retain-guard-and-uncertain-state-block-reconcile-remove-repeat-and-later-account-jobs');
+  await record('native-still-pending-after-production-timeout');
+  await page.screenshot({path:path.join(output,'uncertain-native.png')});
+  await close();
+
+  const persisted=JSON.parse(fs.readFileSync(path.join(profile,'message-jobs.json'),'utf8'));
+  for(const id of [paused.id,unknown.id,preparation.id])assert.equal(persisted.jobs.some(value=>value.id===id),false,'Confirmed successful one-off tasks must stay cleared on disk');
+  assert.equal(completedJobs.length,3);
+  assert.equal(persisted.jobs.find(value=>value.id===timeoutTask.id).members[0].status,'uncertain');
+  await boot();await attachGuest();await openManager();
+  for(const id of [paused.id,unknown.id,preparation.id])assert.equal(await job(id),undefined,'Cleared successful history must not return after restart');
+  assert.equal((await job(nativePause.id)).status,'paused');
+  assert.equal((await job(nativePause.id)).members[0].status,'complete');
+  assert.equal((await job(timeoutTask.id)).status,'blocked');
+  assert.equal((await job(timeoutTask.id)).members[0].status,'uncertain');
+  await rejectAction({command:'start',id:timeoutTask.id},/提交结果未明/);
+  await sleep(650);assert.equal((await snapshot()).sent.length,0);
+  assert.equal((await job(later.id)).status,'waiting');
+  checks.push('production-Store-restart-keeps-confirmed-success-cleared-but-preserves-paused-and-uncertain-records-with-zero-replay-or-later-account-submission');
+  await record('final-restart-no-submission');
+  for(const entry of snapshots)for(const call of entry.fixture.calls){assert.equal(call.channel,'manager');assert.equal(call.ack,false);assert.equal(call.accountNumber,3);}
+  assert.deepEqual(sourceHashes(),beforeHashes,'The production source must stay frozen throughout this run');
+  assert.deepEqual(errors,[]);
+  passed=true;
+})().catch(async value=>{error=value.stack||String(value);console.error(error);process.exitCode=1;try{failureMetadata=await ownPageMetadata();}catch(metadataError){failureMetadata=[{error:metadataError.message}];}}).finally(async()=>{
+  try{if(guest&&!guest.isClosed())await record('finally');}catch{}
+  try{await close();}catch(value){error+=(error?'\n':'')+'Close: '+(value.stack||value);passed=false;process.exitCode=1;}
+  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,errors,blockedNetwork,launchedPids,protectedPid:8624,profile,sourceHashes:beforeHashes,snapshots,completedJobs,failureMetadata,fixtureOnly:true,realDataTouched:false,originalExecuted:false,thirdPartyScriptExecuted:false,realMessageSent:false,externalApiCalled:false,realTelegramAccepted:false},null,2));
+  console.log(JSON.stringify({passed,checks,output}));
+});
+

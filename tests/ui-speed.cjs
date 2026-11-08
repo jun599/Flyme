@@ -1,0 +1,28 @@
+'use strict';
+// Bounded repeatable local benchmark; timings are observations, not Free timings.
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),{createHash}=require('node:crypto');
+const {Store}=require('../src/core.cjs');
+let pw;try{pw=require('playwright');}catch{pw=require(process.env.FREE_PLAYWRIGHT_PATH||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');}
+const root=path.resolve(__dirname,'..'),base=path.join(root,'output/ui-speed');fs.mkdirSync(base,{recursive:true});const output=fs.mkdtempSync(path.join(base,'run-')),profile=path.join(output,'profile'),label=process.argv.includes('--baseline')?'baseline':'optimized',errors=[],measurements={};
+const sourceHashes=Object.fromEntries(['src/main.cjs','src/renderer/app.js','src/renderer/styles.css'].map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')]));
+let app,page,error='',passed=false;const wait=ms=>new Promise(r=>setTimeout(r,ms));async function until(fn){let last;for(let i=0;i<300;i++){try{const v=await fn();if(v)return v;}catch(e){last=e;}await wait(30);}throw last||Error('UI speed timeout');}
+const state=()=>page.evaluate(()=>free.invoke('getState'));
+async function batch(kind,count,make){
+  await page.evaluate(()=>{window.__speedSeen=0;window.__speedMutation=0;window.__speedListMutations=0;window.__speedStarted=performance.now();window.__speedObserver=new MutationObserver(records=>{window.__speedMutation+=records.length;window.__speedListMutations+=records.filter(r=>r.target===document.querySelector('#account-list')&&r.type==='childList').length;});window.__speedObserver.observe(document.querySelector('#main-content'),{childList:true,subtree:true,attributes:true});window.__speedFirst=document.querySelector('.account-item');});
+  const payload={...await make(),__uiSpeedProbe:true};await app.evaluate(({BrowserWindow},{kind,count,payload})=>{const wc=BrowserWindow.getAllWindows()[0].webContents;for(let i=0;i<count;i++)wc.send(kind,payload);},{kind,count,payload});
+  await until(()=>page.evaluate(count=>window.__speedSeen>=count,count));await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  return page.evaluate(()=>{window.__speedObserver.disconnect();return{elapsedMs:performance.now()-window.__speedStarted,mutations:window.__speedMutation,listChildMutations:window.__speedListMutations,firstTabPreserved:window.__speedFirst===document.querySelector('.account-item')};});
+}
+(async()=>{
+  const store=new Store(path.join(profile,'state.json'));for(let i=1;i<=20;i++)store.saveAccount({platform:'demo',name:'Public speed '+i});store.saveSettings({messageSound:false,messageNotice:'off'});
+  const env={...process.env,FREE_REBUILD_DATA_DIR:profile};for(const k of ['ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION'])delete env[k];app=await pw._electron.launch({executablePath:path.join(root,'runtime/electron.exe'),cwd:root,env});page=await app.firstWindow();page.on('pageerror',e=>errors.push(e.message));await page.getByTestId('nav-workspace').click();await until(()=>page.evaluate(()=>currentView.chatStatus?.adapter==='demo'));
+  const ids=(await state()).accounts.map(a=>a.id);for(const id of ids.slice(0,2)){await page.locator(`[data-select-account="${id}"] .account-tab-name`).click();await until(()=>page.evaluate(id=>currentView.accountId===id&&currentView.chatStatus?.canCompose,id));}
+  if(label==='optimized')await until(async()=>{const s=await state();return s.runtime.openAccountIds.length===20&&Object.values(s.runtime.accountStates).every(value=>value.state==='running');});await page.evaluate(()=>{free.onView(value=>{if(value.__uiSpeedProbe)window.__speedSeen++;});free.onState(value=>{if(value.__uiSpeedProbe)window.__speedSeen++;});});
+  measurements.identicalView=await batch('free:view',100,()=>page.evaluate(()=>({...currentView})));
+  measurements.identicalState=await batch('free:state',30,state);
+  const switches=[];for(let i=0;i<20;i++){const id=ids[i%2],start=performance.now();await page.locator(`[data-select-account="${id}"] .account-tab-name`).click();await until(()=>page.evaluate(id=>state.selectedId===id&&currentView.accountId===id,id));switches.push(performance.now()-start);}
+  measurements.warmSwitchMs={samples:switches,median:[...switches].sort((a,b)=>a-b)[Math.floor(switches.length/2)],p95:[...switches].sort((a,b)=>a-b)[Math.floor(switches.length*.95)]};
+  const id=(await state()).selectedId;const before=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].contentView.children.filter(v=>v.webContents).map(v=>v.webContents.id));await page.locator(`[data-select-account="${id}"] .account-tab-name`).click();const after=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].contentView.children.filter(v=>v.webContents).map(v=>v.webContents.id));assert.deepEqual(after,before);
+  if(label==='optimized'){assert.equal(measurements.identicalView.listChildMutations,0);assert.equal(measurements.identicalView.firstTabPreserved,true);assert.equal(measurements.identicalState.listChildMutations,0);assert.equal(measurements.identicalState.firstTabPreserved,true);}
+  assert.deepEqual(errors,[]);passed=true;
+})().catch(e=>{error=e.stack;console.error(error);process.exitCode=1;}).finally(async()=>{if(app)await app.close().catch(()=>{});fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,label,measurements,error,errors,sourceHashes,realDataTouched:false,originalExecuted:false},null,2));console.log(JSON.stringify({passed,label,measurements,output}));});

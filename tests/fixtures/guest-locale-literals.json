@@ -1,0 +1,2068 @@
+{
+  "source": "evidence/app/dist/core.bin",
+  "sha256": "1edb0667f473dd78260529bf7be56de3927e59cb1ec3eab2fcafb9a93dcc51d0",
+  "utf16Range": [
+    1868,
+    35189
+  ],
+  "entryCount": 294,
+  "uniqueKeys": 282,
+  "runtimeIntegrated": false,
+  "entriesInOriginalOrder": [
+    [
+      "异常退出？点我尝试刷新登录状态，要登录新号请新增窗口！",
+      {
+        "en-US": "Abnormal exit? Click me to try to refresh the login status. To log in a new account, please add a new window!",
+        "vi": "Lỗi không xác định? Nhấn vào tôi để thử lại trạng thái đăng nhập. Để đăng nhập tài khoản mới, vui lòng thêm cửa sổ mới!"
+      }
+    ],
+    [
+      "群发任务已全部完成。",
+      {
+        "en-US": "All mass mailing tasks have been completed.",
+        "vi": "Tất cả các nhiệm vụ gửi lớn đã hoàn thành."
+      }
+    ],
+    [
+      "自定义分组",
+      {
+        "en-US": "Custom Grouping",
+        "vi": "Nhóm tùy chỉnh"
+      }
+    ],
+    [
+      "查看联系人跟进记录",
+      {
+        "en-US": "View contact follow-up records",
+        "vi": "Xem lịch sử theo dõi liên hệ"
+      }
+    ],
+    [
+      "最后使用WhatsApp设备类型",
+      {
+        "en-US": "Last used WhatsApp device type",
+        "vi": "Thiết bị WhatsApp cuối cùng được sử dụng"
+      }
+    ],
+    [
+      "添加备注",
+      {
+        "en-US": "Add a note",
+        "vi": "Thêm ghi chú"
+      }
+    ],
+    [
+      "未知号码",
+      {
+        "en-US": "Unknown number",
+        "vi": "Số điện thoại không xác định"
+      }
+    ],
+    [
+      "对方手机号，国家代码不可省略",
+      {
+        "en-US": "The contact's mobile phone number, the country code cannot be omitted",
+        "vi": "Số điện thoại liên hệ, mã quốc gia không được bỏ qua"
+      }
+    ],
+    [
+      "全部联系人",
+      {
+        "en-US": "All Contacts",
+        "vi": "Tất cả liên hệ"
+      }
+    ],
+    [
+      "全部群组",
+      {
+        "en-US": "All Groups",
+        "vi": "Tất cả nhóm"
+      }
+    ],
+    [
+      "群发任务已全部完成",
+      {
+        "en-US": "Mass tasks have been completed",
+        "vi": "Tất cả các nhiệm vụ gửi lớn đã hoàn thành."
+      }
+    ],
+    [
+      "点击小扳手删除/修改分组",
+      {
+        "en-US": "Click the small wrench to delete/modify custom grouping",
+        "vi": "Nhấn vào cái khoá nhỏ để xóa/sửa nhóm tùy chỉnh"
+      }
+    ],
+    [
+      "添加新分组",
+      {
+        "en-US": "Add New Grouping",
+        "vi": "Thêm nhóm mới"
+      }
+    ],
+    [
+      "请选择",
+      {
+        "en-US": "Please select",
+        "vi": "Vui lòng chọn"
+      }
+    ],
+    [
+      "修改/移出",
+      {
+        "en-US": "Modify/Remove",
+        "vi": "Sửa/Xóa"
+      }
+    ],
+    [
+      "添加",
+      {
+        "en-US": "Add",
+        "vi": "Thêm"
+      }
+    ],
+    [
+      "修改",
+      {
+        "en-US": "Modify",
+        "vi": "Sửa"
+      }
+    ],
+    [
+      "添加到",
+      {
+        "en-US": "Add to",
+        "vi": "Thêm vào"
+      }
+    ],
+    [
+      "分组",
+      {
+        "en-US": "Grouping",
+        "vi": "Nhóm"
+      }
+    ],
+    [
+      "分组设置",
+      {
+        "en-US": "Grouping settings",
+        "vi": "Cài đặt nhóm"
+      }
+    ],
+    [
+      "移出分组",
+      {
+        "en-US": "Remove from grouping",
+        "vi": "Xóa khỏi nhóm"
+      }
+    ],
+    [
+      "从",
+      {
+        "en-US": "From",
+        "vi": "Từ"
+      }
+    ],
+    [
+      "分组移出",
+      {
+        "en-US": "Grouping remove",
+        "vi": "Xóa khỏi nhóm"
+      }
+    ],
+    [
+      "点击移出",
+      {
+        "en-US": "Click to remove",
+        "vi": "Nhấn để xóa"
+      }
+    ],
+    [
+      "提示",
+      {
+        "en-US": "Tips"
+      }
+    ],
+    [
+      "确定从分组",
+      {
+        "en-US": "Are you sure from the grouping "
+      }
+    ],
+    [
+      "移出？",
+      {
+        "en-US": " remove?"
+      }
+    ],
+    [
+      "新增分组",
+      {
+        "en-US": "Add new custom grouping",
+        "vi": "Thêm nhóm mới"
+      }
+    ],
+    [
+      "群发工具",
+      {
+        "en-US": "Mass tool",
+        "vi": "Công cụ gửi lớn"
+      }
+    ],
+    [
+      "导出联系人",
+      {
+        "en-US": "Export Contacts",
+        "vi": "Xuất liên hệ"
+      }
+    ],
+    [
+      "快速对话",
+      {
+        "en-US": "Quick chat",
+        "vi": "Trò chuyện nhanh"
+      }
+    ],
+    [
+      "全部已读",
+      {
+        "en-US": "All read",
+        "vi": "Tất cả đã đọc"
+      }
+    ],
+    [
+      "分组管理",
+      {
+        "en-US": "Custom Grouping Mgmt",
+        "vi": "Quản lý nhóm tùy chỉnh"
+      }
+    ],
+    [
+      "删除",
+      {
+        "en-US": "Delete",
+        "vi": "Xóa"
+      }
+    ],
+    [
+      "提示",
+      {
+        "en-US": "Tips",
+        "vi": "Gợi ý"
+      }
+    ],
+    [
+      "确定删除分组？",
+      {
+        "en-US": "Are you sure you want to delete the grouping?",
+        "vi": "Bạn có chắc chắn muốn xóa nhóm không?"
+      }
+    ],
+    [
+      "重新获取历史消息",
+      {
+        "en-US": "Retrieve historical messages",
+        "vi": "Lấy lại lịch sử tin nhắn"
+      }
+    ],
+    [
+      "请在应用的聊天界面使用，如不能翻译，请联系客服",
+      {
+        "en-US": "Please use it in the chat interface of the application. If you cannot translate, please contact customer service",
+        "vi": "Vui lòng sử dụng trong giao diện trò chuyện của ứng dụng. Nếu bạn không thể dịch, vui lòng liên hệ dịch vụ khách hàng"
+      }
+    ],
+    [
+      "群组",
+      {
+        "en-US": "Group",
+        "vi": "Nhóm"
+      }
+    ],
+    [
+      "，针对该对象单独设置",
+      {
+        "en-US": ", Set individually for this contact",
+        "vi": ", Đặt riêng cho liên hệ này"
+      }
+    ],
+    [
+      "检测到中文，再次回车将会直接发送",
+      {
+        "en-US": "Chinese characters are detected, Pressing Enter again will send the message directly",
+        "vi": "Chữ Trung Quốc được phát hiện, nhấn Enter lại để gửi tin nhắn trực tiếp"
+      }
+    ],
+    [
+      "群发任务已全部完成，已发送消息可能没显示需刷新应用。",
+      {
+        "en-US": "Mass tasks have been completed, the sent messages may not be displayed and you need to refresh the app.",
+        "vi": "Tất cả các nhiệm vụ gửi lớn đã hoàn thành, tin nhắn đã gửi có thể không hiển thị và bạn cần làm mới ứng dụng."
+      }
+    ],
+    [
+      "对方手机号",
+      {
+        "en-US": "The contact's mobile phone number",
+        "vi": "Số điện thoại liên hệ"
+      }
+    ],
+    [
+      "手机号（纯数字）或@username（以@开头）",
+      {
+        "en-US": "Mobile phone number (only numbers) or @username (starting with @)",
+        "vi": "Số điện thoại (chỉ số) hoặc @username (bắt đầu bằng @)"
+      }
+    ],
+    [
+      "添加为联系人",
+      {
+        "en-US": "Add as Contact",
+        "vi": "Thêm làm liên hệ"
+      }
+    ],
+    [
+      "图片发送中...",
+      {
+        "en-US": "Sending pictures...",
+        "vi": "Đang gửi hình ảnh..."
+      }
+    ],
+    [
+      "请等待消息发送后再切换聊天对象。",
+      {
+        "en-US": "Please wait until the message is sent before switching chat partners.",
+        "vi": "Vui lòng chờ cho đến khi tin nhắn được gửi trước khi chuyển đổi đối tác trò chuyện."
+      }
+    ],
+    [
+      "，回车发送",
+      {
+        "en-US": ", Press Enter to send",
+        "vi": ", Nhấn Enter để gửi"
+      }
+    ],
+    [
+      "内容已变更，重新翻译",
+      {
+        "en-US": "The content has been changed and re-translated",
+        "vi": "Nội dung đã thay đổi và được dịch lại"
+      }
+    ],
+    [
+      "手机号（纯数字）",
+      {
+        "en-US": "Mobile phone number (digital only)",
+        "vi": "Số điện thoại (chỉ số)"
+      }
+    ],
+    [
+      "请填写联系人",
+      {
+        "en-US": "Please fill in the contact:",
+        "vi": "Vui lòng điền liên hệ:"
+      }
+    ],
+    [
+      "确定",
+      {
+        "en-US": "Confirm",
+        "vi": "Xác nhận"
+      }
+    ],
+    [
+      "复制",
+      {
+        "en-US": "Copy",
+        "vi": "Sao chép"
+      }
+    ],
+    [
+      "复制图像",
+      {
+        "en-US": "Copy the image",
+        "vi": "Sao chép hình ảnh"
+      }
+    ],
+    [
+      "复制图像地址",
+      {
+        "en-US": "Copy the image url",
+        "vi": "Sao chép địa chỉ hình ảnh"
+      }
+    ],
+    [
+      "请求超时,请检查您的网络！",
+      {
+        "en-US": "Request timed out, please check your network!",
+        "vi": "Yêu cầu hết thời gian, vui lòng kiểm tra mạng của bạn!"
+      }
+    ],
+    [
+      "取消",
+      {
+        "en-US": "Cancel",
+        "vi": "Hủy"
+      }
+    ],
+    [
+      "对话框",
+      {
+        "en-US": "Dialog",
+        "vi": "Hộp thoại"
+      }
+    ],
+    [
+      "注意：封号风险，谨慎使用，开始发送后此群发弹窗将自动隐藏",
+      {
+        "en-US": "Note: Account blocking risk, use with caution. This group message pop-up will automatically hide after you start sending.",
+        "vi": "Lưu ý: Rủi ro bị khóa tài khoản, sử dụng cẩn thận. Pop-up tin nhắn nhóm sẽ tự động ẩn sau khi bạn bắt đầu gửi."
+      }
+    ],
+    [
+      "选择已有联系人，输入过滤【再按Ctrl+A可全选】或点击下拉选择",
+      {
+        "en-US": "Select an existing contact, enter the filter [press Ctrl+A to select all] or click the drop-down menu to select",
+        "vi": "Chọn liên hệ đã có, nhập lọc [nhấn Ctrl+A để chọn tất cả] hoặc nhấn xuống để chọn"
+      }
+    ],
+    [
+      "手动输入联系人",
+      {
+        "en-US": "Manually enter contacts",
+        "vi": "Nhập liên hệ thủ công"
+      }
+    ],
+    [
+      "分发到所有登录账号发送",
+      {
+        "en-US": "Distribute to all logged in accounts",
+        "vi": "Phân phối đến tất cả tài khoản đăng nhập"
+      }
+    ],
+    [
+      "每行一个",
+      {
+        "en-US": "One per line",
+        "vi": "Một hàng một"
+      }
+    ],
+    [
+      "图片（不支持分发到其他账号发送）",
+      {
+        "en-US": "Pictures (cannot be distributed to other accounts)",
+        "vi": "Hình ảnh (không thể phân phối đến tài khoản khác)"
+      }
+    ],
+    [
+      "输入发送内容（多条话术将随机发送）",
+      {
+        "en-US": "Enter the content to be sent (multiple messages will be sent randomly)",
+        "vi": "Nhập nội dung để gửi (nhiều tin nhắn sẽ được gửi ngẫu nhiên)"
+      }
+    ],
+    [
+      "每次发送的随机间隔",
+      {
+        "en-US": "The random interval between each transmission",
+        "vi": "Khoảng thời gian ngẫu nhiên giữa mỗi lần gửi"
+      }
+    ],
+    [
+      "秒",
+      {
+        "en-US": "Second",
+        "vi": "Giây"
+      }
+    ],
+    [
+      "发送日志",
+      {
+        "en-US": "Send logs",
+        "vi": "Gửi nhật ký"
+      }
+    ],
+    [
+      "终止发送",
+      {
+        "en-US": "Stop sending",
+        "vi": "Dừng gửi"
+      }
+    ],
+    [
+      "开始发送",
+      {
+        "en-US": "Start sending",
+        "vi": "Bắt đầu gửi"
+      }
+    ],
+    [
+      "请输入发送内容",
+      {
+        "en-US": "Please enter the content to be sent",
+        "vi": "Vui lòng nhập nội dung để gửi"
+      }
+    ],
+    [
+      "没有发送对象",
+      {
+        "en-US": "No contacts to send",
+        "vi": "Không có liên hệ để gửi"
+      }
+    ],
+    [
+      "暂停发送",
+      {
+        "en-US": "Pause sending",
+        "vi": "Tạm dừng gửi"
+      }
+    ],
+    [
+      "继续发送",
+      {
+        "en-US": "Continue sending",
+        "vi": "Tiếp tục gửi"
+      }
+    ],
+    [
+      "已暂停发送！点击“继续发送”按钮可继续未完成的任务。",
+      {
+        "en-US": "Sending has been paused! Click the \"Resume Sending\" button to continue the unfinished task.",
+        "vi": "Gửi đã bị tạm dừng! Nhấn \"Tiếp tục gửi\" để tiếp tục nhiệm vụ chưa hoàn thành."
+      }
+    ],
+    [
+      "发送用户",
+      {
+        "en-US": "Send to",
+        "vi": "Gửi đến"
+      }
+    ],
+    [
+      "状态：发送",
+      {
+        "en-US": "Status: Sent",
+        "vi": "Trạng thái: Đã gửi"
+      }
+    ],
+    [
+      "成功",
+      {
+        "en-US": "Success",
+        "vi": "Thành công"
+      }
+    ],
+    [
+      "失败",
+      {
+        "en-US": "Fail",
+        "vi": "Thất bại"
+      }
+    ],
+    [
+      "中...",
+      {
+        "en-US": "...",
+        "vi": "..."
+      }
+    ],
+    [
+      "点击选择图片",
+      {
+        "en-US": "Click to select picture",
+        "vi": "Nhấn để chọn hình ảnh"
+      }
+    ],
+    [
+      "以下是翻译结果，再次回车将发送给对方",
+      {
+        "en-US": "The following is the translation result. Press Enter again to send it to the contact",
+        "vi": "Dưới đây là kết quả dịch. Nhấn Enter lại để gửi cho liên hệ"
+      }
+    ],
+    [
+      "请选择导出内容！",
+      {
+        "en-US": "Please choose to export content!",
+        "vi": "Vui lòng chọn nội dung để xuất!"
+      }
+    ],
+    [
+      "撤销发送",
+      {
+        "en-US": "Undo Send",
+        "vi": "Hủy gửi"
+      }
+    ],
+    [
+      "设置情感",
+      {
+        "en-US": "Setting the emotion",
+        "vi": "Cài đặt cảm xúc"
+      }
+    ],
+    [
+      "设置模型",
+      {
+        "en-US": "Setting the model",
+        "vi": "Cài đặt mô hình"
+      }
+    ],
+    [
+      "请输入原文（中文），回车后生成回复，再次回车发送回复，按 Ctrl + Enter 键换行。",
+      {
+        "en-US": "Please enter the original text, press Enter to generate a reply, and press Enter again to send the reply, Ctrl + Enter new line",
+        "vi": "Vui lòng nhập văn bản gốc, nhấn Enter để tạo câu trả lời, nhấn Enter một lần nữa để gửi câu trả lời, và nhấn Ctrl + Enter để tạo dòng mới."
+      }
+    ],
+    [
+      "正在生成智能回复...",
+      {
+        "en-US": "Generating Smart Reply...",
+        "vi": "Đang tạo phản hồi thông minh..."
+      }
+    ],
+    [
+      "生成回复失败，可点击按钮再次生成：",
+      {
+        "en-US": "Failed to generate reply, click the button to generate again: ",
+        "vi": "Tạo phản hồi thất bại, nhấn nút để tạo lại: "
+      }
+    ],
+    [
+      "智能回复成功，已填入输入框内，再次回车可翻译后发送",
+      {
+        "en-US": "Smart reply is successful and has been filled in the input box. Press Enter again to translate and send",
+        "vi": "Phản hồi thông minh thành công và đã được điền vào hộp nhập. Nhấn Enter lại để dịch và gửi"
+      }
+    ],
+    [
+      "不使用",
+      {
+        "en-US": "Not used",
+        "vi": "Không sử dụng"
+      }
+    ],
+    [
+      "正常",
+      {
+        "en-US": "Normal",
+        "vi": "Bình thường"
+      }
+    ],
+    [
+      "😐 正常",
+      {
+        "en-US": "😐 Normal",
+        "vi": "😐 Bình thường"
+      }
+    ],
+    [
+      "😄 幽默",
+      {
+        "en-US": "😄 Humorous",
+        "vi": "😄 Hài hước"
+      }
+    ],
+    [
+      "😃 快乐",
+      {
+        "en-US": "😃 Happy",
+        "vi": "😃 Vui vẻ"
+      }
+    ],
+    [
+      "😁 兴奋",
+      {
+        "en-US": "😁 Excited",
+        "vi": "😁 Kích động"
+      }
+    ],
+    [
+      "😆 激动",
+      {
+        "en-US": "😆 More excited",
+        "vi": "😆 Kích động hơn"
+      }
+    ],
+    [
+      "😎 自豪",
+      {
+        "en-US": "😎 Proud",
+        "vi": "😎 Tự hào"
+      }
+    ],
+    [
+      "🙏 感激",
+      {
+        "en-US": "🙏 Grateful",
+        "vi": "🙏 Cảm ơn"
+      }
+    ],
+    [
+      "😢 悲伤",
+      {
+        "en-US": "😢 Sad",
+        "vi": "😢 Buồn"
+      }
+    ],
+    [
+      "😔 沮丧",
+      {
+        "en-US": "😔 Blue",
+        "vi": "😔 Xanh"
+      }
+    ],
+    [
+      "😡 愤怒",
+      {
+        "en-US": "😡 Angry",
+        "vi": "😡 Phẫn nộ"
+      }
+    ],
+    [
+      "😞 失望",
+      {
+        "en-US": "😞 Disappointed",
+        "vi": "😞 Thất vọng"
+      }
+    ],
+    [
+      "计数器面板",
+      {
+        "en-US": "Counter",
+        "vi": "Bảng đếm"
+      }
+    ],
+    [
+      "显示和隐藏面板快捷键（Ctrl+B）",
+      {
+        "en-US": "Show and hide panel shortcut keys (Ctrl+B)",
+        "vi": "Phím tắt hiển thị và ẩn bảng (Ctrl+B)"
+      }
+    ],
+    [
+      "工单编号",
+      {
+        "en-US": "Order number",
+        "vi": "Số đơn hàng"
+      }
+    ],
+    [
+      "工单状态",
+      {
+        "en-US": "Order status",
+        "vi": "Trạng thái đơn hàng"
+      }
+    ],
+    [
+      "过期时间",
+      {
+        "en-US": "Expiration time",
+        "vi": "Thời gian hết hạn"
+      }
+    ],
+    [
+      "置零时间",
+      {
+        "en-US": "Daily reset time",
+        "vi": "Thời gian khởi động lại hàng ngày"
+      }
+    ],
+    [
+      "今日目标",
+      {
+        "en-US": "Daily goal",
+        "vi": "Mục tiêu hàng ngày"
+      }
+    ],
+    [
+      "工单总目标",
+      {
+        "en-US": "Overall goal",
+        "vi": "Mục tiêu chung"
+      }
+    ],
+    [
+      "今日有效进粉",
+      {
+        "en-US": "Today's effective fans",
+        "vi": "Ngày hôm nay có bao nhiêu người theo dõi"
+      }
+    ],
+    [
+      "今日重复进粉",
+      {
+        "en-US": "Today's repeat fans",
+        "vi": "Ngày hôm nay có bao nhiêu người theo dõi lại"
+      }
+    ],
+    [
+      "总计有效进粉",
+      {
+        "en-US": "Total effective fans",
+        "vi": "Tổng số người theo dõi"
+      }
+    ],
+    [
+      "总计重复进粉",
+      {
+        "en-US": "Total repeat fans",
+        "vi": "Tổng số người theo dõi lại"
+      }
+    ],
+    [
+      "工单备注",
+      {
+        "en-US": "Order note",
+        "vi": "Ghi chú đơn hàng"
+      }
+    ],
+    [
+      "工单操作",
+      {
+        "en-US": "Order operation",
+        "vi": "Thao tác đơn hàng"
+      }
+    ],
+    [
+      "刷新工单",
+      {
+        "en-US": "Refresh order",
+        "vi": "Làm mới đơn hàng"
+      }
+    ],
+    [
+      "分享工单",
+      {
+        "en-US": "Share order",
+        "vi": "Chia sẻ đơn hàng"
+      }
+    ],
+    [
+      "释放端口",
+      {
+        "en-US": "Release port",
+        "vi": "Giải phóng cổng"
+      }
+    ],
+    [
+      "工单备注修改成功",
+      {
+        "en-US": "The order note was modified successfully",
+        "vi": "Ghi chú đơn hàng đã được sửa thành công"
+      }
+    ],
+    [
+      "关闭",
+      {
+        "en-US": "Closed",
+        "vi": "Đóng"
+      }
+    ],
+    [
+      "过期",
+      {
+        "en-US": "Expired",
+        "vi": "Hết hạn"
+      }
+    ],
+    [
+      "每日",
+      {
+        "en-US": "daily",
+        "vi": "Hàng ngày"
+      }
+    ],
+    [
+      "继续",
+      {
+        "en-US": "Continue",
+        "vi": "Tiếp tục"
+      }
+    ],
+    [
+      "停止",
+      {
+        "en-US": "Stop",
+        "vi": "Dừng"
+      }
+    ],
+    [
+      "使用打粉功能",
+      {
+        "en-US": "using the counter fn",
+        "vi": "sử dụng chức năng đếm"
+      }
+    ],
+    [
+      "激活端口",
+      {
+        "en-US": "Activate port",
+        "vi": "Kích hoạt cổng"
+      }
+    ],
+    [
+      "解除端口",
+      {
+        "en-US": "Release Port",
+        "vi": "Giải phóng cổng"
+      }
+    ],
+    [
+      "当前工单账号已被禁用，请手动激活端口！",
+      {
+        "en-US": "The current order account has been disabled, please activate the port manually!",
+        "vi": "Tài khoản đơn hàng hiện tại đã bị vô hiệu hóa, vui lòng kích hoạt cổng thủ công!"
+      }
+    ],
+    [
+      "工单信息",
+      {
+        "en-US": "Order information",
+        "vi": "Thông tin đơn hàng"
+      }
+    ],
+    [
+      "统计信息",
+      {
+        "en-US": "Statistics information",
+        "vi": "Thông tin thống kê"
+      }
+    ],
+    [
+      "工单信息不存在",
+      {
+        "en-US": "The order does not exist",
+        "vi": "Đơn hàng không tồn tại"
+      }
+    ],
+    [
+      "当前工单不可用！",
+      {
+        "en-US": "The order is unavailable!",
+        "vi": "Đơn hàng không khả dụng!"
+      }
+    ],
+    [
+      "请先绑定账号！",
+      {
+        "en-US": "Please bind your account first!",
+        "vi": "Vui lòng liên kết tài khoản trước!"
+      }
+    ],
+    [
+      "联系人基本信息",
+      {
+        "en-US": "Contact information",
+        "vi": "Thông tin liên hệ"
+      }
+    ],
+    [
+      "展开/收起更多表单项",
+      {
+        "en-US": "Expand/collapse",
+        "vi": "Mở/thu gọn"
+      }
+    ],
+    [
+      "展开",
+      {
+        "en-US": "Expand",
+        "vi": "Mở"
+      }
+    ],
+    [
+      "收起",
+      {
+        "en-US": "Collapse",
+        "vi": "Thu gọn"
+      }
+    ],
+    [
+      "复制联系人完整信息",
+      {
+        "en-US": "Copy information",
+        "vi": "Sao chép thông tin liên hệ"
+      }
+    ],
+    [
+      "复制",
+      {
+        "en-US": "Copy",
+        "vi": "Sao chép"
+      }
+    ],
+    [
+      "点击复制",
+      {
+        "en-US": "Click Copy",
+        "vi": "Nhấn để sao chép"
+      }
+    ],
+    [
+      "账号",
+      {
+        "en-US": "Account",
+        "vi": "Tài khoản"
+      }
+    ],
+    [
+      "号码",
+      {
+        "en-US": "Number",
+        "vi": "Số điện thoại"
+      }
+    ],
+    [
+      "昵称",
+      {
+        "en-US": "Nickname",
+        "vi": "Biệt danh"
+      }
+    ],
+    [
+      "联系人昵称，最多100字符",
+      {
+        "en-US": "nickname, most 100 length",
+        "vi": "Biệt danh, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "性别",
+      {
+        "en-US": "Gender",
+        "vi": "Giới tính"
+      }
+    ],
+    [
+      "男",
+      {
+        "en-US": "Male",
+        "vi": "Nam"
+      }
+    ],
+    [
+      "女",
+      {
+        "en-US": "Female",
+        "vi": "Nữ"
+      }
+    ],
+    [
+      "未知",
+      {
+        "en-US": "Unknown",
+        "vi": "Không xác định"
+      }
+    ],
+    [
+      "国家",
+      {
+        "en-US": "Country",
+        "vi": "Quốc gia"
+      }
+    ],
+    [
+      "联系人国家，最多20字符",
+      {
+        "en-US": "Country, most 20 length",
+        "vi": "Quốc gia, tối đa 20 ký tự"
+      }
+    ],
+    [
+      "邮箱",
+      {
+        "en-US": "Mail",
+        "vi": "Hộp thư"
+      }
+    ],
+    [
+      "联系人邮箱，最多100字符",
+      {
+        "en-US": "Mail, most 100 length",
+        "vi": "Email người liên hệ, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "标签",
+      {
+        "en-US": "Tag",
+        "vi": "Thẻ"
+      }
+    ],
+    [
+      "支持搜索和新增，最多100字符",
+      {
+        "en-US": "Search or add, most 100 length",
+        "vi": "Tìm kiếm hoặc thêm, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "备注",
+      {
+        "en-US": "Remark",
+        "vi": "Ghi chú"
+      }
+    ],
+    [
+      "备注，最多200字符",
+      {
+        "en-US": "Remark, most 200 length",
+        "vi": "Ghi chú, tối đa 200 ký tự"
+      }
+    ],
+    [
+      "备注不能超过200个字符",
+      {
+        "en-US": "Remark cannot exceed 200",
+        "vi": "Ghi chú không được vượt quá 200 ký tự"
+      }
+    ],
+    [
+      "Follow-up records",
+      {
+        "en-US": "Follow-up records",
+        "vi": "Lịch sử theo dõi"
+      }
+    ],
+    [
+      "添加跟进记录",
+      {
+        "en-US": "Add follow-up record",
+        "vi": "Thêm lịch sử theo dõi"
+      }
+    ],
+    [
+      "新增",
+      {
+        "en-US": "Add",
+        "vi": "Thêm"
+      }
+    ],
+    [
+      "确定移除该条记录？",
+      {
+        "en-US": "Are you sure you want to remove this record?",
+        "vi": "Bạn có chắc chắn muốn xóa bản ghi này không?"
+      }
+    ],
+    [
+      "添加跟进信息：",
+      {
+        "en-US": "Add follow-up information:",
+        "vi": "Thêm thông tin theo dõi:"
+      }
+    ],
+    [
+      "跟进信息，最多200字符",
+      {
+        "en-US": "Follow-up record, most 200 length",
+        "vi": "Thông tin theo dõi, tối đa 200 ký tự"
+      }
+    ],
+    [
+      "添 加",
+      {
+        "en-US": "Add",
+        "vi": "Thêm"
+      }
+    ],
+    [
+      "复制成功",
+      {
+        "en-US": "Copy Success",
+        "vi": "Sao chép thành công"
+      }
+    ],
+    [
+      "编辑",
+      {
+        "en-US": "Edit",
+        "vi": "Sửa"
+      }
+    ],
+    [
+      "移除",
+      {
+        "en-US": "Remove",
+        "vi": "Xóa"
+      }
+    ],
+    [
+      "无",
+      {
+        "en-US": "null",
+        "vi": "Không"
+      }
+    ],
+    [
+      "一般",
+      {
+        "en-US": "General",
+        "vi": "Thường"
+      }
+    ],
+    [
+      "重要",
+      {
+        "en-US": "Important",
+        "vi": "Quan trọng"
+      }
+    ],
+    [
+      "核心",
+      {
+        "en-US": "Core",
+        "vi": "Trang chủ"
+      }
+    ],
+    [
+      "修改成功！",
+      {
+        "en-US": "Modification successful!",
+        "vi": "Sửa thành công!"
+      }
+    ],
+    [
+      "保存",
+      {
+        "en-US": "Save",
+        "vi": "Lưu"
+      }
+    ],
+    [
+      "编辑跟进记录:",
+      {
+        "en-US": "Edit Follow-up Record:",
+        "vi": "Sửa lịch sử theo dõi:"
+      }
+    ],
+    [
+      "未获取到该联系人信息，请刷新窗口重试",
+      {
+        "en-US": "The contact information was not obtained. Please refresh the window and try again.",
+        "vi": "Không thể lấy thông tin liên hệ, vui lòng làm mới lại!"
+      }
+    ],
+    [
+      "消息不翻译发送",
+      {
+        "en-US": "Message sent without translation",
+        "vi": "Gửi tin nhắn không dịch"
+      }
+    ],
+    [
+      "发送，针对该对象单独设置",
+      {
+        "en-US": "to sent, set individually for this contact",
+        "vi": "gửi, đặt riêng cho liên hệ này"
+      }
+    ],
+    [
+      "回车后调用ChatGPT生成",
+      {
+        "en-US": "After pressing Enter, call ChatGPT to generate",
+        "vi": "Sau khi nhấn Enter, gọi ChatGPT để tạo"
+      }
+    ],
+    [
+      "回复，再次回车发送回复，Ctrl + Enter换行",
+      {
+        "en-US": "to reply, press Enter again to send the reply, Ctrl + Enter new line",
+        "vi": "để trả lời, nhấn Enter lại để gửi trả lời, Ctrl + Enter dòng mới"
+      }
+    ],
+    [
+      "回复，再次回车发送回复",
+      {
+        "en-US": "to reply, press Enter again to send the reply",
+        "vi": "để trả lời, nhấn Enter lại để gửi trả lời"
+      }
+    ],
+    [
+      "请输入原文（中文），回车后调用",
+      {
+        "en-US": "Please enter the original text and press Enter to call",
+        "vi": "Vui lòng nhập văn bản gốc và nhấn Enter để gọi"
+      }
+    ],
+    [
+      "Google翻译",
+      {
+        "en-US": "Google Translate",
+        "vi": "Dịch bằng Google"
+      }
+    ],
+    [
+      "ChatGPT生成",
+      {
+        "en-US": "ChatGPT generation",
+        "vi": "Tạo bằng ChatGPT"
+      }
+    ],
+    [
+      "此聊天对象的语言配置当前套餐不支持已被重置，请注意语言配置变更",
+      {
+        "en-US": "The language configuration of this contact is not supported by the current translation channel and has been reset. Please pay attention to the language configuration changes",
+        "vi": "Ngôn ngữ của liên hệ này không được hỗ trợ bởi kênh dịch hiện tại và đã được đặt lại. Vui lòng chú ý đến các thay đổi về ngôn ngữ"
+      }
+    ],
+    [
+      "手动翻译",
+      {
+        "en-US": "Manually translate",
+        "vi": "Dịch thủ công"
+      }
+    ],
+    [
+      "登陆失效，请重新登陆",
+      {
+        "en-US": "Login expired, please log in again",
+        "vi": "Đăng nhập hết hạn, vui lòng đăng nhập lại"
+      }
+    ],
+    [
+      "翻译失败，点击重试",
+      {
+        "en-US": "Translation failed, click to retry",
+        "vi": "Dịch thất bại, nhấn để thử lại"
+      }
+    ],
+    [
+      "未返回翻译结果",
+      {
+        "en-US": "No translation results returned",
+        "vi": "Không có kết quả dịch"
+      }
+    ],
+    [
+      "点击翻译",
+      {
+        "en-US": "Click to translate",
+        "vi": "Nhấn để dịch"
+      }
+    ],
+    [
+      "智能回复",
+      {
+        "en-US": "Smart reply",
+        "vi": "Trả lời thông minh"
+      }
+    ],
+    [
+      "智能回复帮你快速暖场(消耗100字符)",
+      {
+        "en-US": "Use smart replies to warm up the conversation fast (100 characters required).",
+        "vi": "Sử dụng trả lời thông minh để làm nóng cuộc trò chuyện nhanh (cần 100 ký tự)."
+      }
+    ],
+    [
+      "注意：中英文混搭，可能导致翻译结果出错",
+      {
+        "en-US": "Note: Mixing Chinese and English may result in translation errors",
+        "vi": "Lưu ý: Việc sử dụng cả tiếng Trung và tiếng Anh có thể dẫn đến lỗi dịch"
+      }
+    ],
+    [
+      "正在分析...",
+      {
+        "en-US": "Analyzing...",
+        "vi": "Đang phân tích..."
+      }
+    ],
+    [
+      "未返回翻译结果，请删除表情",
+      {
+        "en-US": "No translation results returned, please delete the emoticon",
+        "vi": "Không có kết quả dịch, vui lòng xóa biểu tượng cảm xúc"
+      }
+    ],
+    [
+      "翻译字符不够!",
+      {
+        "en-US": "Not enough characters for translation!",
+        "vi": "Không đủ ký tự để dịch!"
+      }
+    ],
+    [
+      "请求过快",
+      {
+        "en-US": "Request too fast",
+        "vi": "Yêu cầu quá nhanh"
+      }
+    ],
+    [
+      "异常错误：",
+      {
+        "en-US": "Exception error:",
+        "vi": "Lỗi ngoại lệ:"
+      }
+    ],
+    [
+      "翻译结果中存在中文已阻止发送：",
+      {
+        "en-US": "The translation result contains Chinese and has been blocked from being sent:",
+        "vi": "Kết quả dịch chứa tiếng Trung và đã bị chặn không được gửi:"
+      }
+    ],
+    [
+      "网络波动，请更换服务器或重启应用",
+      {
+        "en-US": "The network is fluctuating. Please change the server or restart the application",
+        "vi": "Mạng đang dao động. Vui lòng thay đổi máy chủ hoặc khởi động lại ứng dụng"
+      }
+    ],
+    [
+      "网络请求超时，刷新服务器选择延迟最小的翻译服务器",
+      {
+        "en-US": "The network request timed out, refresh the server and select the translation server with the smallest delay",
+        "vi": "Yêu cầu mạng hết hạn, làm mới máy chủ và chọn máy chủ dịch có độ trễ nhỏ nhất"
+      }
+    ],
+    [
+      "语音获取中",
+      {
+        "en-US": "Fetching voice",
+        "vi": "Đang lấy âm thanh"
+      }
+    ],
+    [
+      "语音解析翻译中",
+      {
+        "en-US": "Processing and translating voice",
+        "vi": "Đang xử lý và dịch âm thanh"
+      }
+    ],
+    [
+      "服务器异常!点击重试",
+      {
+        "en-US": "Server abnormality! Click to retry",
+        "vi": "Lỗi máy chủ! Nhấn để thử lại"
+      }
+    ],
+    [
+      "语音获取失败!点击重试",
+      {
+        "en-US": "Voice capture failed! Click to try again.",
+        "vi": "Lấy âm thanh thất bại! Nhấn để thử lại."
+      }
+    ],
+    [
+      "异常提示",
+      {
+        "en-US": "Abnormal prompt",
+        "vi": "Thông báo lỗi"
+      }
+    ],
+    [
+      "服务器异常,点击重试!",
+      {
+        "en-US": "Server abnormality, click to retry!",
+        "vi": "Lỗi máy chủ, nhấn để thử lại!"
+      }
+    ],
+    [
+      "撤销",
+      {
+        "en-US": "Undo",
+        "vi": "Hoàn tác"
+      }
+    ],
+    [
+      "剪切",
+      {
+        "en-US": "Cut",
+        "vi": "Cắt"
+      }
+    ],
+    [
+      "粘贴",
+      {
+        "en-US": "Paste",
+        "vi": "Dán"
+      }
+    ],
+    [
+      "复制",
+      {
+        "en-US": "Copy",
+        "vi": "Sao chép"
+      }
+    ],
+    [
+      "粘贴和匹配样式",
+      {
+        "en-US": "PasteAndMatchStyle",
+        "vi": "Dán và khớp kiểu"
+      }
+    ],
+    [
+      "复制图像",
+      {
+        "en-US": "CopyImage",
+        "vi": "Sao chép hình ảnh"
+      }
+    ],
+    [
+      "复制图像地址",
+      {
+        "en-US": "CopyImageAddress",
+        "vi": "Sao chép địa chỉ hình ảnh"
+      }
+    ],
+    [
+      "对话框",
+      {
+        "en-US ": "Dialog",
+        "vi": "Hộp thoại"
+      }
+    ],
+    [
+      "导出",
+      {
+        "en-US": "Export",
+        "vi": "Xuất"
+      }
+    ],
+    [
+      "联系人列表",
+      {
+        "en-US": "Contact List",
+        "vi": "Danh sách liên hệ"
+      }
+    ],
+    [
+      "全选",
+      {
+        "en-US": "Select All",
+        "vi": "Chọn tất cả"
+      }
+    ],
+    [
+      "群组列表",
+      {
+        "en-US": "Group List",
+        "vi": "Danh sách nhóm"
+      }
+    ],
+    [
+      "请选择导出内容",
+      {
+        "en-US": "Please select export content",
+        "vi": "Vui lòng chọn nội dung xuất"
+      }
+    ],
+    [
+      "请选择群组",
+      {
+        "en-US": "Please select a group",
+        "vi": "Vui lòng chọn nhóm"
+      }
+    ],
+    [
+      "群主",
+      {
+        "en-US": "Group Owner",
+        "vi": "Chủ nhóm"
+      }
+    ],
+    [
+      "群管理",
+      {
+        "en-US": "Group Manager",
+        "vi": "Quản trị nhóm"
+      }
+    ],
+    [
+      "群组@发送",
+      {
+        "en-US": "Group @ Send",
+        "vi": "Nhóm @ Gửi"
+      }
+    ],
+    [
+      "群组成员",
+      {
+        "en-US": "Group Members",
+        "vi": "Thành viên nhóm"
+      }
+    ],
+    [
+      "全部(除群管理，群主)",
+      {
+        "en-US": "All (except group manager, group owner)",
+        "vi": "Tất cả (trừ quản trị nhóm, chủ nhóm)"
+      }
+    ],
+    [
+      "发送内容",
+      {
+        "en-US": "Send Content",
+        "vi": "Nội dung gửi"
+      }
+    ],
+    [
+      "请输入发送内容",
+      {
+        "en-US": "Please enter the send content:",
+        "vi": "Vui lòng nhập nội dung gửi:"
+      }
+    ],
+    [
+      "请选择群组",
+      {
+        "en-US": "Please select a group",
+        "vi": "Vui lòng chọn nhóm"
+      }
+    ],
+    [
+      "请输入聊天内容",
+      {
+        "en-US": "Please enter chat content",
+        "vi": "Vui lòng nhập nội dung trò chuyện:"
+      }
+    ],
+    [
+      "请选择@对象",
+      {
+        "en-US": "Please select @ object",
+        "vi": "Vui lòng chọn @ đối tượng"
+      }
+    ],
+    [
+      "联系人信息",
+      {
+        "en-US": "Contact Information",
+        "vi": "Thông tin liên hệ"
+      }
+    ],
+    [
+      "我的人设",
+      {
+        "en-US": "My Personality",
+        "vi": "Tôi của tôi"
+      }
+    ],
+    [
+      "跟进记录",
+      {
+        "en-US": "Follow-up records",
+        "vi": "Lịch sử theo dõi"
+      }
+    ],
+    [
+      "智能猜想",
+      {
+        "en-US": "Intelligent guess",
+        "vi": "Suy luận thông minh"
+      }
+    ],
+    [
+      "查看分析",
+      {
+        "en-US": "View analysis",
+        "vi": "Xem phân tích"
+      }
+    ],
+    [
+      "AI辅助快捷生成形象",
+      {
+        "en-US": "AI-assisted quick image generation",
+        "vi": "Tạo hình ảnh nhanh bằng AI"
+      }
+    ],
+    [
+      "住址",
+      {
+        "en-US": "Address",
+        "vi": "Địa chỉ"
+      }
+    ],
+    [
+      "职业",
+      {
+        "en-US": "Occupation",
+        "vi": "Nghề nghiệp"
+      }
+    ],
+    [
+      "联系人职业，最多20字符",
+      {
+        "en-US": "Contact occupation, up to 20 characters",
+        "vi": "Nghề nghiệp liên hệ, tối đa 20 ký tự"
+      }
+    ],
+    [
+      "联系人住址，最多20字符",
+      {
+        "en-US": "Contact address, up to 20 characters",
+        "vi": "Địa chỉ liên hệ, tối đa 20 ký tự"
+      }
+    ],
+    [
+      "联系人备注，最多200字符",
+      {
+        "en-US": "Contact remarks, up to 200 characters",
+        "vi": "Ghi chú liên hệ, tối đa 200 ký tự"
+      }
+    ],
+    [
+      "人设保存成功",
+      {
+        "en-US": "Personality saved successfully",
+        "vi": "Lưu thành công tính cách"
+      }
+    ],
+    [
+      "人设保存失败",
+      {
+        "en-US": "Personality save failed",
+        "vi": "Lưu thất bại tính cách"
+      }
+    ],
+    [
+      "保存成功",
+      {
+        "en-US": "Save successfully",
+        "vi": "Lưu thành công"
+      }
+    ],
+    [
+      "跟进信息，最多200字符",
+      {
+        "en-US": "Follow-up information, up to 200 characters",
+        "vi": "Thông tin theo dõi, tối đa 200 ký tự"
+      }
+    ],
+    [
+      "跟进记录提交中...",
+      {
+        "en-US": "Submitting follow-up record...",
+        "vi": "Đang gửi lịch sử theo dõi..."
+      }
+    ],
+    [
+      "请输入跟进记录！",
+      {
+        "en-US": "Please enter follow-up record!",
+        "vi": "Vui lòng nhập lịch sử theo dõi!"
+      }
+    ],
+    [
+      "跟进记录保存成功",
+      {
+        "en-US": "Follow-up record saved successfully",
+        "vi": "Lưu thành công lịch sử theo dõi"
+      }
+    ],
+    [
+      "重新智能猜想",
+      {
+        "en-US": "Re-intelligent guess",
+        "vi": "Suy luận thông minh lại"
+      }
+    ],
+    [
+      "保存猜想",
+      {
+        "en-US": "Save guess",
+        "vi": "Lưu suy luận"
+      }
+    ],
+    [
+      "智能猜想中...",
+      {
+        "en-US": "Intelligent guess...",
+        "vi": "Đang suy luận thông minh..."
+      }
+    ],
+    [
+      "暂无需要保存的猜想内容！",
+      {
+        "en-US": "No guess content needs to be saved!",
+        "vi": "Không có nội dung suy luận cần được lưu!"
+      }
+    ],
+    [
+      "AI辅助快捷生成形象",
+      {
+        "en-US": "AI-assisted quick image generation",
+        "vi": "Tạo hình ảnh nhanh bằng AI"
+      }
+    ],
+    [
+      "生成形象",
+      {
+        "en-US": "Generate image",
+        "vi": "Tạo hình ảnh"
+      }
+    ],
+    [
+      "姓名",
+      {
+        "en-US": "Name",
+        "vi": "Tên"
+      }
+    ],
+    [
+      "预设姓名，不填写时将由AI随机生成，最多100字符",
+      {
+        "en-US": "Preset name, not filled in when AI randomly generates, up to 100 characters",
+        "vi": "Tên tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "年龄",
+      {
+        "en-US": "Age",
+        "vi": "Tuổi"
+      }
+    ],
+    [
+      "预设年龄，不填写时将由AI随机生成",
+      {
+        "en-US": "Preset age, not filled in when AI randomly generates",
+        "vi": "Tuổi tiêu đề, không được điền khi AI tạo ngẫu nhiên"
+      }
+    ],
+    [
+      "预设国家，不填写时将由AI随机生成，最多100字符",
+      {
+        "en-US": "Preset country, not filled in when AI randomly generates, up to 100 characters",
+        "vi": "Quốc gia tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "城市",
+      {
+        "en-US": "City",
+        "vi": "Thành phố"
+      }
+    ],
+    [
+      "预设城市，不填写时将由AI随机生成，最多100字符",
+      {
+        "en-US": "Preset city, not filled in when AI randomly generates, up to 100 characters",
+        "vi": "Thành phố tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "预设地址，不填写时将由AI随机生成，最多100字符",
+      {
+        "en-US": "Preset address, not filled in when AI randomly generates, up to 100 characters",
+        "vi": "Địa chỉ tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "爱好",
+      {
+        "en-US": "Hobbies",
+        "vi": "Sở thích"
+      }
+    ],
+    [
+      "预设爱好，不填写时将由AI随机生成，最多100字符",
+      {
+        "en-US": "Preset hobbies, not filled in when AI randomly generates, up to 100 characters",
+        "vi": "Sở thích tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 100 ký tự"
+      }
+    ],
+    [
+      "事迹简介",
+      {
+        "en-US": "Biography",
+        "vi": "Giới thiệu"
+      }
+    ],
+    [
+      "预设事迹，不填写时将由AI随机生成，最多1000字符",
+      {
+        "en-US": "Preset deeds, not filled in when AI randomly generates, up to 1000 characters",
+        "vi": "Giới thiệu tiêu đề, không được điền khi AI tạo ngẫu nhiên, tối đa 1000 ký tự"
+      }
+    ],
+    [
+      "生成形象中...",
+      {
+        "en-US": "Generating image...",
+        "vi": "Đang tạo hình ảnh..."
+      }
+    ],
+    [
+      "生成形象",
+      {
+        "en-US": "Generate image",
+        "vi": "Tạo hình ảnh"
+      }
+    ],
+    [
+      "删除成功",
+      {
+        "en-US": "Delete successfully",
+        "vi": "Xóa thành công"
+      }
+    ],
+    [
+      "查看联系人跟进记录",
+      {
+        "en-US": "View contact follow-up records",
+        "vi": "Xem lịch sử theo dõi liên hệ"
+      }
+    ],
+    [
+      "翻译结果中存在中文已阻止本次发送",
+      {
+        "en-US": "Translation result contains Chinese and has been blocked",
+        "vi": "Kết quả dịch chứa tiếng Trung và đã bị chặn không được gửi"
+      }
+    ],
+    [
+      "翻译结果中存在中文已阻止本次发送,如检查后还需发送，请触发再次发送！",
+      {
+        "en-US": "Translation result contains Chinese and has been blocked, if you check and still need to send, please trigger again to send!",
+        "vi": "Kết quả dịch chứa tiếng Trung và đã bị chặn không được gửi, nếu bạn kiểm tra và vẫn cần gửi, vui lòng kích hoạt lại để gửi!"
+      }
+    ],
+    [
+      "翻译结果中存在中文请检查！",
+      {
+        "en-US": "Translation result contains Chinese, please check!",
+        "vi": "Kết quả dịch chứa tiếng Trung, vui lòng kiểm tra!"
+      }
+    ],
+    [
+      "刷新",
+      {
+        "en-US": "Refresh",
+        "vi": "Làm mới"
+      }
+    ],
+    [
+      "视频",
+      {
+        "en-US": "Video",
+        "vi": "Video"
+      }
+    ],
+    [
+      "音频",
+      {
+        "en-US": "Audio",
+        "vi": "Audio"
+      }
+    ],
+    [
+      "获取中",
+      {
+        "en-US": "Getting",
+        "vi": "Đang lấy"
+      }
+    ],
+    [
+      "资源获取失败！",
+      {
+        "en-US": "Resource acquisition failed!",
+        "vi": "Lấy tài nguyên thất bại!"
+      }
+    ],
+    [
+      "文件过大！暂不支持解析",
+      {
+        "en-US": "File is too large! Not supported",
+        "vi": "Tệp quá lớn! Không được hỗ trợ"
+      }
+    ],
+    [
+      "解析翻译中",
+      {
+        "en-US": "Parsing translation",
+        "vi": "Đang phân tích dịch"
+      }
+    ],
+    [
+      "获取失败!点击重试",
+      {
+        "en-US": "Get failed! Click retry",
+        "vi": "Lấy thất bại! Nhấn để thử lại"
+      }
+    ],
+    [
+      "重新生成",
+      {
+        "en-US": "Regenerate",
+        "vi": "Tạo lại"
+      }
+    ],
+    [
+      "获取图片失败！",
+      {
+        "en-US": "Get image failed!",
+        "vi": "Lấy hình ảnh thất bại!"
+      }
+    ],
+    [
+      "图片分析中...",
+      {
+        "en-US": "Image analysis...",
+        "vi": "Đang phân tích hình ảnh..."
+      }
+    ],
+    [
+      "该群组未设置连接",
+      {
+        "en-US": "The group is not set up",
+        "vi": "Nhóm không được thiết lập"
+      }
+    ],
+    [
+      "该频道未设置地址",
+      {
+        "en-US": "The channel is not set up",
+        "vi": "Kênh không được thiết lập"
+      }
+    ],
+    [
+      "联系人未设置",
+      {
+        "en-US": "Contact not set",
+        "vi": "Liên hệ không được thiết lập"
+      }
+    ],
+    [
+      "联系人已隐藏",
+      {
+        "en-US": "Contact hidden",
+        "vi": "Liên hệ đã ẩn"
+      }
+    ],
+    [
+      "当前窗口不支持翻译（请先登录聊天应用）",
+      {
+        "en-US": "Current window does not support translation (please log in to the chat application first)",
+        "vi": "Cửa sổ hiện tại không hỗ trợ dịch (vui lòng đăng nhập vào ứng dụng trò chuyện trước)"
+      }
+    ],
+    [
+      "点击重试",
+      {
+        "en-US": "Click to retry",
+        "vi": "Nhấn để thử lại"
+      }
+    ],
+    [
+      "选择已有联系人，输入过滤或点击下拉选择",
+      {
+        "en-US": "Select an existing contact, enter a filter or click to select",
+        "vi": "Chọn liên hệ đã có, nhập bộ lọc hoặc nhấn để chọn"
+      }
+    ],
+    [
+      "请求超时,请检查您的网络!",
+      {
+        "en-US": "Request timed out, please check your network!",
+        "vi": "Yêu cầu hết hạn, vui lòng kiểm tra mạng của bạn!"
+      }
+    ]
+  ]
+}

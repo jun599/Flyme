@@ -1,0 +1,25 @@
+/* Original fold control: 10 x 56px, centered, #47beb9, direction reverses.
+   Keep the screenshot's existing 56px rail; the original expanded CSS is 220px.
+   The original compact declaration is 105px, not proof of screenshot geometry. */
+.sidebar{position:relative;width:56px;transition:width .18s ease}
+.sidebar.sidebar-expanded{width:220px}
+.sidebar-rail-toggle{position:absolute;right:0;top:50%;transform:translateY(-50%);width:10px;height:56px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:0 7px 7px 0;background:var(--primary,#47beb9);color:#fff;z-index:8;user-select:none;touch-action:manipulation}
+.sidebar-rail-toggle svg{display:block;width:10px;height:12px;flex:none;pointer-events:none}
+.sidebar-rail-toggle:hover:not(:disabled){color:#fff;background:var(--primary-dark,#258c86)}
+.sidebar-rail-toggle:focus-visible{outline:2px solid var(--primary-dark,#258c86);outline-offset:-2px;color:#fff}
+.sidebar-expanded .sidebar-rail-toggle{border-radius:7px 0 0 7px}
+.sidebar-expanded .sidebar-rail-toggle svg{transform:rotate(180deg)}
+.sidebar-app-label{display:none}
+.sidebar-expanded .sidebar-heading{display:block;padding:6px 16px 12px;color:var(--muted);font-size:13px}
+.sidebar-expanded .sidebar-section-title{display:flex;align-items:center;justify-content:space-between;padding:18px 18px 0 16px;color:var(--muted);font-size:13px}
+.sidebar-expanded .sidebar-section-title button{padding:0 4px;font-size:18px}
+.sidebar-expanded .nav-item{justify-content:flex-start;gap:12px;padding-left:15px;padding-right:20px;text-align:left}
+.sidebar-expanded .nav-icon{display:grid;place-items:center;width:30px;flex:none}
+.sidebar-expanded .nav-label{display:inline;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+.sidebar-expanded .sidebar-apps{margin-top:8px}
+.sidebar-expanded .sidebar-app{justify-content:flex-start;gap:12px;padding-left:16px;padding-right:22px}
+.sidebar-expanded .sidebar-app-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;text-align:left}
+.sidebar-expanded .sidebar-app small{right:12px;top:4px}
+.sidebar-expanded .sidebar-bottom .ai-rail{width:calc(100% - 20px);margin:5px 10px;padding-left:5px}
+.sidebar-expanded .local-status{display:flex;align-items:center;gap:6px;padding:8px 16px 0;font-size:12px;color:var(--muted);white-space:nowrap}
+@media(prefers-reduced-motion:reduce){.sidebar{transition:none}}

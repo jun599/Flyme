@@ -1,0 +1,72 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Public WA native forward boundary</title><link rel="icon" href="data:,"><style>
+body{margin:0;font:15px Arial;color:#183c36;background:#f4f8f6}#workspace{display:flex}#pane-side{width:190px;padding:12px}#main{flex:1;padding:12px}header{padding:12px;background:#dceee5}footer{display:flex;gap:8px;margin:12px 0}[contenteditable]{min-height:30px;border:1px solid #829b90;padding:6px;flex:1}fieldset{margin:12px;padding:12px}button,input,select,textarea{font:inherit;margin:5px;padding:7px}textarea{display:block;width:70%;height:60px}output{display:block;white-space:pre-wrap;padding:8px}#manual-panel[data-open=false]{border-style:dashed;opacity:.8}
+</style></head><body data-wa-forward-fixture="public-contract-v1">
+<div id="workspace"><aside id="pane-side"><div aria-selected="true">Public source chat</div></aside><section id="main"><header>Public source chat</header><div id="messages" role="application"></div><footer><div contenteditable="true" role="textbox" aria-label="Public ordinary composer"></div><button type="button" aria-label="Send">Local body send</button></footer></section></div>
+<fieldset><legend>Public media source and original native forward boundary</legend><label>Media kind <select id="media-kind"><option value="image">PNG</option><option value="video">WebM</option></select></label><label><input id="include-caption" type="checkbox" checked>Copy existing caption</label><button id="prepare-source" type="button">Prepare public source</button><label>Independent forward search <input id="forward-search" aria-label="Public forward search"></label><button id="forward-one" type="button">Forward to one public group locally</button><button id="forward-many" type="button">Forward to two public groups locally</button><output id="forward-status"></output></fieldset>
+<fieldset id="manual-panel" data-open="false"><legend>Public manual attachment handoff</legend><button id="open-manual" type="button">Open public manual attachment</button><textarea id="manual-caption" aria-label="Public manual caption"></textarea><button id="manual-send" type="button"><span data-icon="send"></span>Submit public manual attachment locally</button><button id="manual-crop" type="button">Local crop control</button><output id="manual-status"></output></fieldset>
+<script>
+'use strict';
+// Authored native boundary, not WhatsApp UI or delivery. Static contracts:
+// anonymous-5I5cBp/sources/024.js C30617: forwardMediaMsg creates a new Prep
+// with Promise.resolve(mediaData), options.forwardedFromWeb=true and optional
+// copied caption, then calls sendToChat({chat,options}). C12229 preserves marker.
+// sources/022.js C10452: AttachMediaFlow consumes models' mediaPrep/caption/
+// originalAttachment and clears chat.attachMediaContents after sync handoff.
+const peer='90001@lid',owner={value:'70000001@c.us'},assets=new Map(),calls=[],modelCalls=[],runs=[],manualRuns=[],expected=new WeakMap(),promises=new WeakMap();let source=null,manualModel=null,serial=0,modelModuleAvailable=true,cropCalls=0;
+const sha=async blob=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),n=>n.toString(16).padStart(2,'0')).join('');
+const wid=value=>{const [user,server]=value.split('@');return{user,server,_serialized:value,isLid:()=>server==='lid'};};
+class Events{constructor(){this.events=new Map();}on(name,fn){const f=this.events.get(name)||[];f.push(fn);this.events.set(name,f);}off(name,fn){this.events.set(name,(this.events.get(name)||[]).filter(x=>x!==fn));}emit(name){for(const fn of this.events.get(name)||[])fn();}}
+const Socket=new Events();Socket.state='CONNECTED';Socket.hasSynced=true;
+function chatFor(id){const key=wid(id);return{id:key,__x_id:key,formattedTitle:'Public '+id,archive:false,mute:{expiration:0},__x_unreadCount:0,__x_pendingInitialLoading:false,canSend:true,attachMediaContents:null,setAttachMediaContents(value){this.attachMediaContents=value;},msgs:{_models:[],msgLoadState:{__x_contextLoaded:true,__x_noEarlierMsgs:true,__x_isLoadingEarlierMsgs:false,__x_isLoadingRecentMsgs:false,__x_isLoadingAroundMsgs:false,__x_isRepairingMsgHistory:false}}};}
+const chat=chatFor(peer),groups=[chatFor('120363499900001@g.us'),chatFor('120363499900002@g.us')],chats=[chat,...groups],Msg=new Events();Msg._models=[];Msg.get=()=>undefined;
+for(const node of [document.querySelector('#main>header'),document.querySelector('#pane-side [aria-selected]')])Object.defineProperty(node,'__reactProps$public',{value:{chat},configurable:true});
+localStorage.setItem('last-wid-md',JSON.stringify('70000001:4@c.us'));
+class Prep{
+  constructor(type,ready){this.baseType=type;this.mediaData={type};this.preparation=Promise.resolve(ready).then(value=>{Object.assign(this.mediaData,value);return this.mediaData;});}
+  sendToChat(...args){
+    const input=args[0],e=expected.get(this),record={purpose:e?.purpose,run:e?.run,target:input.chat.id._serialized,caption:input.options.caption,hasCaption:Object.hasOwn(input.options,'caption'),forwardedFromWeb:input.options.forwardedFromWeb===true,argCount:args.length,inputIdentity:input===e?.input,optionsIdentity:input.options===e?.input.options,chatIdentity:input.chat===e?.input.chat,receiverIdentity:this===e?.prep,mediaIdentity:this.mediaData===e?.data,blobIdentity:this.mediaData.mediaBlob===e?.file,fileName:e?.file.name,fileType:e?.file.type,fileSize:e?.file.size,expectedSHA256:e?.hash,settled:false};
+    calls.push(record);
+    const promise=this.preparation.then(async()=>{record.actualSHA256=await sha(this.mediaData.mediaBlob);record.blobIdentity=this.mediaData.mediaBlob===e.file;record.settled=true;return{fixtureSubmitted:true,id:'public-'+calls.length};});
+    promises.set(this,promise);return promise;
+  }
+}
+class AttachCollection{constructor(models){this.models=models;}getModelsArray(){return this.models;}forEach(fn){this.models.forEach(fn);}}
+// Published AttachMediaModel exports AttachMedia; its synchronous sendToChat
+// delegates the same options to mediaPrep.sendToChat (017.js C483703/C486719).
+class AttachMedia{constructor({caption,prep,asset}){this.caption=caption;this.mediaPrep=prep;this.originalAttachment={file:asset.file};this.asset=asset;}sendToChat(input){modelCalls.push({caption:input.options.caption,target:input.chat.id._serialized});return this.mediaPrep.sendToChat(input);}}
+window.require=name=>{if(name==='WAWebAttachMediaModel'&&modelModuleAvailable)return{AttachMedia};if(name==='WAWebMediaPrep')return Prep;if(name==='WAWebUserPrefsMeUser')return{getMaybeMePnUser:()=>wid(owner.value)};if(name==='WAWebSocketModel')return{Socket};if(name==='WAWebCollections')return{Msg,Chat:{get:id=>chats.find(c=>c.id._serialized===(typeof id==='string'?id:id?._serialized))}};if(name==='WAWebChatCollection')return{ChatCollection:{_models:chats}};if(name==='WAWebFrontendChatGetters')return{getShouldAppearInList:()=>true};throw Error('Public fixture module unavailable: '+name);};
+const ready=(async()=>{
+  const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII='),c=>c.charCodeAt(0)),image=new File([bytes],'public.png',{type:'image/png'});assets.set('image',{file:image,hash:await sha(image)});
+  const canvas=document.createElement('canvas');canvas.width=canvas.height=32;const ctx=canvas.getContext('2d'),stream=canvas.captureStream(0),track=stream.getVideoTracks()[0],chunks=[],recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8'}),finished=new Promise((resolve,reject)=>{recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};recorder.onstop=resolve;recorder.onerror=reject;});
+  recorder.start();for(let i=0;i<3;i++){ctx.fillStyle=i%2?'#47beb9':'#ffffff';ctx.fillRect(0,0,32,32);track.requestFrame();await new Promise(resolve=>setTimeout(resolve,180));}recorder.stop();await finished;stream.getTracks().forEach(t=>t.stop());const video=new File(chunks,'public.webm',{type:'video/webm'});if(!video.size)throw Error('Public WebM generation produced no bytes');assets.set('video',{file:video,hash:await sha(video)});
+  return true;
+})();
+document.querySelector('#prepare-source').addEventListener('click',async event=>{if(!event.isTrusted)throw Error('Source preparation requires real fixture click');await ready;const kind=document.querySelector('#media-kind').value,asset=assets.get(kind);source={kind,file:asset.file,hash:asset.hash,caption:document.querySelector('#include-caption').checked?'公开原始'+(kind==='image'?'图片':'视频')+'附言':undefined};document.querySelector('#forward-status').textContent='Public source ready: '+kind;});
+async function forward(event,count){
+  if(!event.isTrusted)throw Error('Forward requires real fixture click');if(!source)throw Error('Prepare public source first');
+  const current=source,run={id:++serial,count,kind:current.kind,hasCaption:current.caption!==undefined,trusted:event.isTrusted,done:false,errors:[],promiseIdentities:[]};runs.push(run);
+  const ops=groups.slice(0,count).map(target=>{const data={type:current.kind,mediaBlob:current.file,filehash:current.hash},prep=new Prep(current.kind,Promise.resolve(data)),options={forwardedFromWeb:true,type:current.kind,multicast:true};if(current.caption!==undefined)options.caption=current.caption;const input={chat:target,options};Object.assign(prep.mediaData,data);expected.set(prep,{purpose:'forward',run:run.id,input,prep,data:prep.mediaData,file:current.file,hash:current.hash});const operation=prep.sendToChat(input);run.promiseIdentities.push(operation===promises.get(prep));return Promise.resolve(operation).catch(error=>{run.errors.push(error.message);});});
+  await Promise.all(ops);run.sourceHashAfter=await sha(current.file);run.done=true;document.querySelector('#forward-status').textContent=run.errors.length?'Public forward boundary failed: '+run.errors.join('; '):'Public forward boundary complete';
+}
+document.querySelector('#forward-one').addEventListener('click',event=>{void forward(event,1);});document.querySelector('#forward-many').addEventListener('click',event=>{void forward(event,2);});
+document.querySelector('#open-manual').addEventListener('click',async event=>{if(!event.isTrusted)throw Error('Manual preparation requires real fixture click');await ready;const kind=document.querySelector('#media-kind').value,asset=assets.get(kind),data={type:kind,mediaBlob:asset.file,filehash:asset.hash},prep=new Prep(kind,Promise.resolve(data));Object.assign(prep.mediaData,data);manualModel=new AttachMedia({caption:document.querySelector('#manual-caption').value,prep,asset});chat.setAttachMediaContents(new AttachCollection([manualModel]));previewProps.mediaCollection=chat.attachMediaContents;document.querySelector('#manual-panel').dataset.open='true';document.querySelector('#manual-status').textContent='Public manual preview ready';});
+document.querySelector('#manual-caption').addEventListener('input',()=>{if(manualModel)manualModel.caption=document.querySelector('#manual-caption').value;});
+function submitManual(event){
+  if(!event.isTrusted)throw Error('Manual send requires real fixture click');const model=manualModel;if(!model)throw Error('Open the public manual preview first');
+  const input={chat,options:{caption:model.caption}},run={id:++serial,originalCaption:model.caption,kind:model.mediaPrep.baseType,trusted:event.isTrusted,done:false,error:'',activeCleared:false};manualRuns.push(run);expected.set(model.mediaPrep,{purpose:'manual',run:run.id,input,prep:model.mediaPrep,data:model.mediaPrep.mediaData,file:model.asset.file,hash:model.asset.hash});
+  const operation=model.sendToChat(input);
+  // Emulate the published parent lifecycle, rather than keeping a fake active
+  // collection alive until the translation completes.
+  chat.setAttachMediaContents(null);document.querySelector('#manual-panel').dataset.open='false';run.activeCleared=true;
+  Promise.resolve(operation).then(()=>{run.finalCaption=input.options.caption;document.querySelector('#manual-status').textContent='Public manual handoff complete';},error=>{run.error=error.message;document.querySelector('#manual-status').textContent=error.message;}).finally(async()=>{run.hashAfter=await sha(model.asset.file);run.originalFileRetained=model.originalAttachment.file===model.asset.file;run.done=true;});
+}
+document.querySelector('#manual-send').addEventListener('click',submitManual);
+document.querySelector('#manual-crop').addEventListener('click',()=>cropCalls++);
+// Exact published AttachMediaFlow props, 022.js C18836/C18957, with the public
+// mirrored ATTACH enum from 017.js C489124. No guessed ForChat export mutation.
+const previewProps={theme:'ATTACH',chat,onSendMedia:submitManual,mediaCollection:null};
+Object.defineProperty(document.querySelector('#manual-panel'),'__reactFiber$public',{value:{memoizedProps:previewProps,return:null},configurable:true});
+Object.defineProperty(document.querySelector('#manual-caption'),'__reactFiber$public',{value:{memoizedProps:{onEnter:submitManual,enterIsNewLine:false},return:{memoizedProps:previewProps,return:null}},configurable:true});
+document.querySelector('#manual-caption').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.ctrlKey&&!event.altKey&&!event.shiftKey){event.preventDefault();submitManual(event);}});
+window.waForwardFixture={ready:()=>ready,setModelModuleAvailable:value=>{modelModuleAvailable=value===true;},clearManualCollection:()=>chat.setAttachMediaContents(null),snapshot:()=>({source:source&&{kind:source.kind,name:source.file.name,type:source.file.type,size:source.file.size,hash:source.hash,caption:source.caption},calls:calls.map(x=>({...x})),modelCalls:modelCalls.map(x=>({...x})),cropCalls,runs:runs.map(x=>({...x,promiseIdentities:[...x.promiseIdentities],errors:[...x.errors]})),manualRuns:manualRuns.map(x=>({...x})),activeCollection:chat.attachMediaContents!==null,manualCaption:document.querySelector('#manual-caption').value,pending:window[Symbol.for('free.rebuild.caption.v1')]?.pending.size??0,hookReady:(window[Symbol.for('free.rebuild.caption.v1')]?.hooks.length??0)>0,manualReady:window[Symbol.for('free.rebuild.caption.v1')]?.manualReady===true,nodeGlobalProcess:typeof process})};
+</script></body></html>

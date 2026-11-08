@@ -1,0 +1,91 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Isolated chat fixture</title>
+<style>body{font:16px sans-serif}section{padding:20px}.message-in,.bubble,.message-list-item,.custom-message,.message{margin:10px 0;padding:8px;background:#eee}footer,.chat-input,.middle-column-footer,form{display:flex;gap:10px;margin-top:20px}[contenteditable],textarea,input{white-space:pre-wrap;min-height:35px;min-width:300px;border:1px solid #888;padding:5px}button{padding:10px}</style></head><body><script>
+const platform = new URLSearchParams(location.search).get('platform');
+let id = 100;
+// Public native metadata fixture. The actual context helper reads these exact
+// platform fields; no contact names or DOM signs establish a peer's type.
+window.apiManagerProxy={mirrors:{peers:{},messages:{}}};window.appImManager={chat:{peerId:0}};
+window.telegramContextFixture={global:{auth:{state:'authorizationStateReady'},chats:{byId:{},lastMessageIds:{all:{}}},users:{byId:{}},messages:{byChatId:{}}},list:{}};
+function nativeTelegramContext(kind,value){
+  window.appImManager.chat.peerId=value||0;
+  window.telegramContextFixture.list={chatId:value||'',type:'thread'};
+  if(!value)return;
+  const number=Number(value.replace(/^-/,'')||'0');
+  window.apiManagerProxy.mirrors.peers[value]={id:number,_:kind==='private'?'user':kind==='channel'?'channel':'chat',pFlags:kind==='channel'?{broadcast:true}:{}};
+  window.telegramContextFixture.global.chats.byId[value]={id:value,type:kind==='private'?'chatTypePrivate':kind==='channel'?'chatTypeChannel':kind==='group'?'chatTypeBasicGroup':'chatTypeUnknown'};
+  window.apiManagerProxy.mirrors.messages[value+'_history']??={};
+  window.telegramContextFixture.global.messages.byChatId[value]??={byId:{}};
+}
+nativeTelegramContext('private','1001');
+const markup = {
+  whatsapp: '<section id="main" data-id="1001@c.us"><header><span title="Contact A">Contact A</span></header><div id="messages" role="application"></div><footer><div role="textbox" contenteditable="true"></div><button><span data-icon="send">Send</span></button></footer></section>',
+  'telegram-k': '<section data-peer-id="1001"><header class="chat-info"><span class="peer-title">Contact A</span></header><div id="messages" class="bubbles"></div><div class="chat-input"><div role="textbox" class="input-message-input" contenteditable="true"></div><button class="btn-send send">Send</button></div></section>',
+  'telegram-z': '<section data-chat-id="1001"><header class="MiddleHeader"><div class="ChatInfo">Contact A</div></header><div class="messages-layout"><div id="messages" class="MessageList"></div></div><div class="middle-column-footer"><div id="editable-message-text" contenteditable="true"></div><button class="send Button"><span class="icon-send">Send</span></button></div></section>',
+  custom: '<section data-free-conversation="chat-A" data-free-conversation-type="private"><header>Contact A</header><div id="messages"></div><form><textarea id="custom-composer"></textarea><button id="custom-send">Send</button></form></section>',
+  demo: '<section data-free-conversation="chat-A" data-free-conversation-type="private"><header>Contact A</header><div id="messages"></div><form id="composer"><input id="message"><button>Send</button></form></section>'
+};
+document.body.insertAdjacentHTML('afterbegin', markup[platform] || markup.custom);
+const editor = () => document.querySelector('[contenteditable],#custom-composer,#message');
+// Public native keyboard boundary; no platform code or account is loaded.
+if(platform==='whatsapp')window.require=name=>{
+  if(name==='Lexical')return {getNearestEditorFromDOMNode:node=>node===editor()?{getRootElement:editor,isComposing:()=>false}:null};
+  if(name==='WAWebChatPreferenceCollection')return {getDefault:()=>({enterIsSend:true})};
+  throw Error('Unavailable authored native fixture module: '+name);
+};
+const value = () => 'value' in editor() ? editor().value : editor().innerText;
+const sent = [], attempts = [], inputs = [], keys = [];
+let holdSend = false, sendOnKeyUp = false, dynamicSend = false;
+function commit() { const text=value(); if (!text.trim()) return; attempts.push(text); if (holdSend) return; sent.push(text); if ('value' in editor()) editor().value='';else editor().textContent='';editor().dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'})); }
+const bindSend = button => button.addEventListener('click', e=>{ e.preventDefault();commit(); });
+bindSend(document.querySelector('button'));
+function updateSendControl() {
+  if(!dynamicSend || platform!=='whatsapp')return;
+  const prior=document.querySelector('footer button');if(!prior)return;
+  const next=prior.cloneNode(true),icon=next.querySelector('[data-icon]');
+  if(icon){icon.dataset.icon=value().trim()?'send':'microphone';icon.textContent=value().trim()?'Send':'Microphone';}
+  bindSend(next);prior.replaceWith(next);
+}
+document.querySelector('form')?.addEventListener('submit', e=>e.preventDefault());
+document.addEventListener('input', e=>{inputs.push({type:e.inputType,text:value()});updateSendControl();});
+document.addEventListener('keydown', e=>{keys.push({key:e.key,shift:e.shiftKey,composing:e.isComposing});if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();commit();}});
+document.addEventListener('keyup', e=>{if(sendOnKeyUp&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing)commit();});
+window.fixture = {
+  sent, attempts, inputs, keys,
+  append(text, options={}) {
+    const own=options.own, number=options.id || ++id, row=document.createElement('div');
+    if(platform==='whatsapp'){row.className=own?'message-out':'message-in';row.dataset.id=String(number).includes('@')?String(number):`${!!own}_${document.querySelector('section').dataset.id}_${number}`;row.innerHTML='<span class="selectable-text"></span>';}
+    else if(platform==='telegram-k'){row.className='bubble'+(own?' is-out':'');row.dataset.mid=String(number);row.dataset.peerId=document.querySelector('section').dataset.peerId;row.innerHTML='<div class="message"></div>';}
+    else if(platform==='telegram-z'){row.className='message-list-item'+(own?' own':'');row.dataset.messageId=String(number);row.innerHTML='<div class="text-content"></div>';}
+    else{row.className=platform==='demo'?'message'+(own?' mine':''):'custom-message';row.dataset.id=String(number);}
+    if(platform==='telegram-k'||platform==='telegram-z'){
+      const peer=document.querySelector('section').dataset.peerId||document.querySelector('section').dataset.chatId,date=options.timestamp??Math.floor(Date.now()/1000)-(options.old||options.prepend?172800:0),mid=String(number);
+      if(peer){apiManagerProxy.mirrors.messages[peer+'_history'][mid]={mid:Number(mid),peerId:Number(peer),date,pFlags:own?{out:true}:{}};
+      telegramContextFixture.global.messages.byChatId[peer].byId[mid]={id:Number(mid),chatId:peer,date,isOutgoing:!!own};
+      if(Number.isSafeInteger(Number(mid)))telegramContextFixture.global.chats.lastMessageIds.all[peer]=Math.max(telegramContextFixture.global.chats.lastMessageIds.all[peer]||0,Number(mid));}
+    }
+    (row.firstElementChild||row).textContent=text;
+    if(options.prepend)document.querySelector('#messages').prepend(row);else document.querySelector('#messages').append(row);
+    return String(number);
+  },
+  conversation(kind='private', suffix='B', identified=true) {
+    const root=document.querySelector('section');
+    document.querySelector('#messages').replaceChildren();
+    for(const name of ['data-id','data-peer-id','data-chat-id','data-free-conversation','data-free-conversation-type'])root.removeAttribute(name);
+    if(identified){
+      if(platform==='whatsapp')root.dataset.id=`100${suffix==='A'?1:2}@${kind==='group'?'g.us':kind==='channel'?'newsletter':'c.us'}`;
+      else if(platform==='telegram-k')root.dataset.peerId=`${kind==='group'||kind==='channel'?'-':''}100${suffix==='A'?1:2}`;
+      else if(platform==='telegram-z')root.dataset.chatId=`${kind==='group'||kind==='channel'?'-':''}100${suffix==='A'?1:2}`;
+      else{root.dataset.freeConversation='chat-'+suffix;root.dataset.freeConversationType=kind;}
+    }
+    nativeTelegramContext(kind,identified?(root.dataset.peerId||root.dataset.chatId):'');
+    document.querySelector('header').textContent='Contact '+suffix;
+  },
+  removeButton(){document.querySelector('footer button, .chat-input .btn-send, .middle-column-footer .send.Button, form button')?.remove();},
+  replaceEditor(){const old=editor(),fresh=old.cloneNode(true);old.replaceWith(fresh);},
+  holdSend(value){holdSend=value;},
+  sendOnKeyUp(value){sendOnKeyUp=value;},
+  dynamicSend(value){dynamicSend=value;updateSendControl();},
+  value
+};
+fixture.append('History must stay local',{old:true});fixture.append('Own history',{own:true,old:true});
+</script></body></html>

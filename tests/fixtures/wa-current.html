@@ -1,0 +1,52 @@
+<!doctype html><html><head><meta charset="utf-8"><title>WA current structure fixture</title>
+<style>body{font:16px sans-serif}#pane-side,header,footer{padding:12px}[role=row]{padding:8px}[contenteditable]{min-height:36px;border:1px solid #888}button{padding:10px}</style></head><body>
+<div id="pane-side"><div aria-selected="true" role="row">Fixture selected chat</div></div>
+<section id="main"><header>Fixture chat</header><div id="messages" role="application"></div><footer><div contenteditable="true" data-lexical-editor="true" role="textbox" data-testid="fixture-editor"></div><button aria-label="语音消息" data-tab="11" type="button"><svg viewBox="0 0 24 24" width="20" height="20"></svg></button></footer></section>
+<script>
+const header=document.querySelector('#main > header'),selected=document.querySelector('#pane-side [aria-selected=true]'),editor=document.querySelector('[contenteditable]');
+let sequence=1,headerChat,selectedChat,getterReads=0,microphoneClicks=0,lexicalBeforeInput=false,syntheticReplacementCount=0,rejectNativeInput=false;
+const sent=[],inputs=[],nativeBeforeInputs=[];
+// Public native keyboard boundary for production send-state reads.
+window.require=name=>{
+  if(name==='Lexical')return {getNearestEditorFromDOMNode:node=>node===editor?{getRootElement:()=>editor,isComposing:()=>false}:null};
+  if(name==='WAWebChatPreferenceCollection')return {getDefault:()=>({enterIsSend:true})};
+  throw Error('Unavailable authored native fixture module: '+name);
+};
+const ownModel=(user='90001',server='lid')=>({__x_id:{user,server,_serialized:`${user}@${server}`},__x_privateText:'FIXTURE_SECRET_NOT_IDENTITY',__x_pendingInitialLoading:false,msgs:{_models:[],msgLoadState:{__x_contextLoaded:true,__x_noEarlierMsgs:true,__x_isLoadingEarlierMsgs:false,__x_isLoadingRecentMsgs:false,__x_isLoadingAroundMsgs:false,__x_isRepairingMsgHistory:false}}});
+function fiberChain(depth,chat){let cursor={memoizedProps:{chat},return:null};for(let i=depth-1;i>=0;i--)cursor={memoizedProps:i===3?{chat:{$ProxyState$state:chat}}:{},return:cursor};return cursor;}
+function identity(user='90001',server='lid',mode='matched'){
+  headerChat=ownModel(user,server);selectedChat=mode==='conflict'?ownModel('90002',server):headerChat;
+  if(mode==='pn-lid'){const phone=ownModel('15550000000','c.us').__x_id;headerChat.__x_contact={phoneNumber:phone};selectedChat=ownModel('15550000000','c.us');selectedChat.__x_contact={phoneNumber:phone};}
+  if(mode==='invalid')headerChat.__x_id._serialized='invalid';
+  if(mode==='missing-header')headerChat=null;
+  Object.defineProperty(header,'__reactFiber$fixture',{configurable:true,value:fiberChain(1,headerChat)});
+  Object.defineProperty(selected,'__reactFiber$fixture',{configurable:true,value:fiberChain(4,selectedChat)});
+}
+function value(){return editor.innerText;}
+function renderSend(){setTimeout(()=>{const old=document.querySelector('footer button'),next=document.createElement('button');next.setAttribute('aria-label',value().trim()?'发送':'语音消息');next.setAttribute('data-tab','11');next.setAttribute('type','button');next.setAttribute('aria-disabled','false');next.innerHTML='<svg viewBox="0 0 24 24" width="20" height="20"></svg>';next.addEventListener('click',event=>{event.preventDefault();if(next.getAttribute('aria-label')==='发送')commit();else microphoneClicks++;});old.replaceWith(next);},0);}
+function commit(){if(!value().trim())return;sent.push(value());editor.textContent='';editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}
+const midnight=new Date().setHours(0,0,0,0)/1000;
+function messageModel(id,own,remoteUser,remoteServer,timestamp=midnight+60,star=false){const remote=ownModel(remoteUser,remoteServer).__x_id;return {__x_id:{fromMe:own,remote,id,_serialized:`${own}_${remote._serialized}_${id}`},__x_t:timestamp,__x_star:star,type:'chat'};}
+function setRowModel(row,model,property='msg'){Object.defineProperty(row,'__reactFiber$fixture',{configurable:true,value:fiberChain(7,null)});let cursor=row.__reactFiber$fixture;while(cursor.return)cursor=cursor.return;cursor.memoizedProps={[property]:model};}
+document.querySelector('footer button').addEventListener('click',event=>{event.preventDefault();microphoneClicks++;});
+document.addEventListener('input',()=>{inputs.push(value());renderSend();});
+editor.addEventListener('beforeinput',event=>{if(event.isTrusted&&event.inputType==='insertText'){nativeBeforeInputs.push({trusted:event.isTrusted,inputType:event.inputType,data:event.data,fullSelection:window.getSelection()?.toString()===value()});if(rejectNativeInput){event.preventDefault();return;}}if(lexicalBeforeInput&&!event.isTrusted&&event.inputType==='insertReplacementText'){syntheticReplacementCount++;document.execCommand('insertText',false,event.data||'');event.preventDefault();}});
+document.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();commit();}});
+const fixture={sent,inputs,nativeBeforeInputs,value,identity,
+  archived(enabled){const list=selected.parentElement;list.id=enabled?'archived-chats':'pane-side';list.setAttribute('role','grid');},
+  lexicalBeforeInput(enabled){lexicalBeforeInput=enabled;},
+  syntheticReplacementCount:()=>syntheticReplacementCount,
+  rejectNativeInput(enabled){rejectNativeInput=enabled;},
+  append(text,{own=false,direction=true,model=true,remoteUser='90001',remoteServer='lid',id,prepend=false,modelOnly=false,existingModel=false,timestamp=prepend?midnight-1:midnight+60,star=false,publicFields=false,serialized=false}={}){const wrap=document.createElement('div');wrap.setAttribute('role','row');const row=document.createElement('div');row.dataset.id=id||'p'+String(sequence++).padStart(21,'0');row.dataset.testid='msg-container';if(direction){const tail=document.createElement('span');tail.dataset.testid=own?'tail-out':'tail-in';row.append(tail);}if(model){const message=existingModel?headerChat.msgs._models.find(value=>value.__x_id.id===row.dataset.id):messageModel(row.dataset.id,own,remoteUser,remoteServer,timestamp,star),key=message.__x_id;if(!existingModel&&[headerChat.__x_id._serialized,headerChat.__x_contact?.phoneNumber?._serialized].includes(key.remote._serialized)&&!headerChat.msgs._models.some(value=>value.__x_id?.id===row.dataset.id))headerChat.msgs._models[prepend?'unshift':'push'](message);if(serialized)row.dataset.id=key._serialized;if(publicFields){message.id=message.__x_id;message.t=message.__x_t;message.star=message.__x_star;delete message.__x_id;delete message.__x_t;delete message.__x_star;}setRowModel(row,message,publicFields?'msgKey':'msg');}const body=document.createElement('span');body.dataset.testid='selectable-text';body.textContent=text;row.append(body);const meta=document.createElement('span');meta.dataset.testid='msg-meta';meta.textContent='FIXTURE_META_MUST_STAY_LOCAL';row.append(meta);wrap.append(row);if(!modelOnly)document.querySelector('#messages')[prepend?'prepend':'append'](wrap);return row.dataset.id;},
+  selected(enabled){selected.setAttribute('aria-selected',String(enabled));},
+  badCollection(){headerChat.msgs._models.push({type:'public-system-placeholder'});delete headerChat.msgs.msgLoadState.__x_contextLoaded;document.querySelector('#main').classList.toggle('fixture-bad-collection');},
+  clear(){document.querySelector('#messages').replaceChildren();headerChat.msgs._models.length=0;},
+  loading(flags={}){for(const [key,value]of Object.entries(flags))headerChat.msgs.msgLoadState[key]=value;document.querySelector('#main').classList.toggle('fixture-loading');},
+  missingCollection(){delete headerChat.msgs;document.querySelector('#main').classList.toggle('fixture-missing');},
+  reuse(id,text){const row=document.querySelector('#messages [data-id]'),message=messageModel(id,false,'90001','lid');headerChat.msgs._models.push(message);row.dataset.id=id;row.querySelector('[data-testid=selectable-text]').textContent=text;row.querySelector('[data-testid=tail-out]')?.remove();setRowModel(row,message);return id;},
+  remount(id,text){const row=document.querySelector(`#messages [data-id="${id}"]`);row?.parentElement.remove();return fixture.append(text,{id,existingModel:true,direction:false});},
+  removeModel(id){headerChat.msgs._models=headerChat.msgs._models.filter(value=>value.__x_id.id!==id);document.querySelector('#main').classList.toggle('fixture-remove-model');},
+  getterIdentity(){const chat={};Object.defineProperty(chat,'__x_id',{get(){getterReads++;return ownModel().__x_id;}});Object.defineProperty(header,'__reactFiber$fixture',{configurable:true,value:fiberChain(1,chat)});},
+  getterReads:()=>getterReads
+};Object.defineProperty(fixture,'microphoneClicks',{get:()=>microphoneClicks});window.fixture=fixture;identity();fixture.append('Current structure history',{timestamp:midnight-1});fixture.append('Own history',{own:true,timestamp:midnight-1});
+</script></body></html>

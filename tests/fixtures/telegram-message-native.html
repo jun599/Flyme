@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Self-authored Telegram K message contract fixture</title>
+<style>body{font:16px sans-serif;background:#fff;color:#222}.bubbles{min-height:120px}.chat-input{padding:12px}</style>
+<h1 id="fixture-ready">本机 TGK 原生文字合同 fixture</h1>
+<p>自编固定合同：不包含 Telegram 或 Free 原版脚本；提交仅记录在本页数组。</p>
+<aside class="chatlist"><div class="chatlist-chat active" data-peer-id="456">Public contact</div></aside>
+<div class="chat-info"><span class="peer-title">Public contact</span></div>
+<div class="bubbles"></div>
+<div class="chat-input" data-peer-id="456"><div class="input-message-input" role="textbox" contenteditable="true"></div></div>
+<script>
+'use strict';
+(() => {
+  const listeners=new Map(),calls=[],sent=[],accepted=[],gates=[];
+  const peers={
+    '123':{_:'user',id:123,pFlags:{self:true},first_name:'Public self'},
+    '456':{_:'user',id:456,pFlags:{},first_name:'Public contact'},
+    '-789':{_:'channel',id:789,pFlags:{megagroup:true},title:'Public group'}
+  };
+  const messages={'456_history':{}},tab={accountNumber:3};
+  let workerOwner=123,sequence=0;
+  const phones=new Map([['1555000456',456],['18005550199',999],['18005550222',888]]);
+  const root={
+    myId:123,
+    addEventListener(name,fn){const list=listeners.get(name)||[];list.push(fn);listeners.set(name,list);},
+    removeEventListener(name,fn){listeners.set(name,(listeners.get(name)||[]).filter(value=>value!==fn));}
+  };
+  const emit=name=>{for(const fn of [...(listeners.get(name)||[])])fn();};
+  function requireContract(ok,message){if(!ok)throw Error('Self-authored fixture contract mismatch: '+message);}
+  const proxy={
+    mirrors:{peers,messages},
+    getTabState(){return tab;},
+    async invoke(channel,payload,ack){
+      requireContract(channel==='manager'&&ack===false,'manager channel/ack');
+      requireContract(Number.isSafeInteger(payload.accountNumber)&&payload.accountNumber===tab.accountNumber,'actual tab slot');
+      const call={index:++sequence,channel,name:payload.name,method:payload.method,args:structuredClone(payload.args),accountNumber:payload.accountNumber,ack};
+      calls.push(call);
+      if(payload.name==='appMessagesManager'&&payload.method==='sendText'){
+        const value=payload.args[0];
+        sent.push({index:call.index,uid:String(value?.peerId),text:value?.text,accountNumber:payload.accountNumber,options:structuredClone(value)});
+        requireContract(JSON.stringify(Object.keys(value).sort())===JSON.stringify(['clearDraft','entities','forceOrdinary','peerId','text','updateStickersetOrder','webPage','webPageOptions'].sort()),'sendText allowed fields');
+        requireContract([456,999,888].includes(value.peerId)&&typeof value.text==='string'&&value.text.length>0,'sendText target/text');
+        requireContract(value.updateStickersetOrder===false&&value.clearDraft===false&&value.forceOrdinary===true,'sendText behavior');
+        requireContract(Array.isArray(value.entities)&&value.entities.length===0&&value.webPage===null&&JSON.stringify(value.webPageOptions)==='{}','sendText entities/web page');
+      }
+      const gate=gates.find(value=>!value.entered&&value.method===payload.method);
+      if(gate){gate.entered=true;gate.callIndex=call.index;await gate.promise;if(gate.reject)throw Error('Synthetic native rejection after entry');}
+      const uid=String(payload.args[0]);
+      switch(payload.name+'.'+payload.method){
+        case 'rootScope.getMyId':return workerOwner;
+        case 'appUsersManager.resolvePhone':{
+          const id=phones.get(uid);if(!id)return {_:'userEmpty',id:0};
+          peers[id]??={_:'user',id,pFlags:{},first_name:'Public newly resolved User'};
+          return structuredClone(peers[id]);
+        }
+        case 'appUsersManager.getRequirementToContact':return {_:'requirementToContactEmpty'};
+        case 'appPeersManager.getPeer':return structuredClone(peers[uid]);
+        case 'appPeersManager.getInputPeerById':
+          if(uid===String(workerOwner))return {_:'inputPeerSelf'};
+          return Number(uid)>0?{_:'inputPeerUser',user_id:Number(uid),access_hash:'1'}:{_:'inputPeerChannel',channel_id:-Number(uid),access_hash:'1'};
+        case 'appPeersManager.getStarsAmount':return undefined;
+        case 'appMessagesManager.canSendToPeer':return !!peers[uid]&&payload.args[2]==='send_messages';
+        case 'apiManager.getAppConfig':return {emojies_send_dice:['🎲']};
+        case 'appMessagesManager.sendText':
+          accepted.push({index:call.index,uid:String(payload.args[0].peerId),text:payload.args[0].text,accountNumber:payload.accountNumber});
+          return undefined; // Native contract is Promise<void>, not a message/receipt.
+        default:throw Error('Unexpected self-authored native callee: '+payload.name+'.'+payload.method);
+      }
+    }
+  };
+  window.rootScope=root;
+  window.apiManagerProxy=proxy;
+  window.fixture={
+    hold(method){
+      requireContract(['getAppConfig','sendText'].includes(method),'known hold method');
+      let resolve;const promise=new Promise(done=>resolve=done),id='gate-'+(++sequence);
+      gates.push({id,method,promise,resolve,entered:false,released:false,reject:false});return id;
+    },
+    release(id,reject=false){const gate=gates.find(value=>value.id===id);requireContract(gate&&!gate.released,'one gate release');gate.released=true;gate.reject=reject;gate.resolve();},
+    identity(owner=123,slot=3){
+      for(const value of Object.values(peers))if(value.pFlags)delete value.pFlags.self;
+      peers[owner]??={_:'user',id:owner,pFlags:{},first_name:'Public other owner'};
+      peers[owner].pFlags.self=true;root.myId=owner;workerOwner=owner;tab.accountNumber=slot;emit('user_auth');
+    },
+    slot(slot){tab.accountNumber=slot;},
+    phone(number,id){requireContract(/^\d+$/.test(number)&&Number.isSafeInteger(id)&&id>0,'synthetic phone mapping');phones.set(number,id);},
+    clearPeers(){for(const uid of Object.keys(peers))if(uid!==String(root.myId))delete peers[uid];},
+    aba(){this.identity(777,3);this.identity(123,3);},
+    snapshot(){return {calls:structuredClone(calls),sent:structuredClone(sent),accepted:structuredClone(accepted),slot:tab.accountNumber,owner:root.myId,peerIds:Object.keys(peers),historyKeys:Object.keys(messages),gates:gates.map(({id,method,entered,released,callIndex})=>({id,method,entered,released,callIndex}))};}
+  };
+})();
+</script>
+</html>
+
