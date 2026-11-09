@@ -37,6 +37,7 @@ async function approvePreview(h,text='Approved caption'){
   }
   throw Error('Preview approval did not settle');
 }
+function nativePreviewCall(h,hd=false){const model=h.models[0],input={chat:h.chat,options:{caption:model.caption},childPrep:model.mediaPrep,source:model.originalAttachment},extra={publicExtra:true};return{model,input,extra,invoke:()=>hd?h.hdModule.sendHdImagePair(input,extra):model.sendToChat(input,extra)};}
 function startPreviewAdapter(h){
   const ipcListeners=new Map(),requests=[],sent=[],intervals=new Map();let intervalId=0;
   h.window.top=h.window;h.window.postMessage=value=>{h.messages.push(value);queueMicrotask(()=>h.dispatch('message',false,h.window,{source:h.window,data:value}));};
@@ -91,6 +92,36 @@ test('预览前置：继承原生方法换代后先恢复旧hook再重装，不�
   const h=previewFixture(t,{inheritedModel:true});Object.getPrototypeOf(h.AttachMedia.prototype).sendToChat=function(input){return this.mediaPrep.sendToChat(input);};assert.equal(h.configure().state,'ready');h.dispatch('click',true,h.button);await approvePreview(h);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved caption');
 });
 
+test('预览前置：同聊天同附件的正常React重渲染不因onSendMedia新引用丢弃在途翻译',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
+    const h=previewFixture(t,{platform});h.dispatch('click',true,h.button);const request=h.command('next');assert.equal(request.state,'pending');
+    const original=h.props.onSendMedia,next={...h.props,onSendMedia(...args){return Reflect.apply(original,h.props,args);}};
+    Object.getOwnPropertyDescriptor(h.button,'__reactFiber$preview').value.memoizedProps=next;
+    assert.notEqual(next.onSendMedia,h.props.onSendMedia);
+    assert.equal(h.command('resolve',{requestId:request.requestId,ok:true,text:'Approved after native rerender'}).state,'approved');await new Promise(setImmediate);await h.flush();
+    assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved after native rerender');assert.equal(h.messages.some(message=>message.type==='free-rebuild-caption-failed-v1'),false);
+  });
+});
+
+test('预览前置：内层ATTACH编辑器props无chat时继续定位外层同批原生Flow',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
+    const h=previewFixture(t,{platform}),fiber=Object.getOwnPropertyDescriptor(h.button,'__reactFiber$preview').value;
+    fiber.memoizedProps={theme:'ATTACH',mediaCollection:h.collection,onSendMedia:h.props.onSendMedia};fiber.return={memoizedProps:h.props,return:null};
+    h.dispatch('click',true,h.button);assert.equal(await approvePreview(h),1);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved caption');assert.equal(h.messages.some(message=>message.type==='free-rebuild-caption-failed-v1'),false);
+  });
+});
+
+test('预览前置：在途重复发送沿用attempt，下一次无附言手势单独标记且晚失败保留旧ID',async t=>{
+  const h=previewFixture(t);h.dispatch('click',true,h.button);const first=h.messages.find(message=>message.type==='free-rebuild-caption-attempt-v1');
+  h.dispatch('click',true,h.button);assert.equal(h.messages.filter(message=>message.type==='free-rebuild-caption-attempt-v1').length,1);await approvePreview(h);
+  const oldModel=h.models[0],oldCaption=oldModel.caption;h.idle.length=0;
+  h.models[0]=new h.AttachMedia('',100);h.root.isConnected=true;h.button.isConnected=true;h.chat.attachMediaContents=h.collection;h.dispatch('click',true,h.button);
+  const attempts=h.messages.filter(message=>message.type==='free-rebuild-caption-attempt-v1');assert.equal(attempts.length,2);assert.notEqual(attempts[1].attemptId,first.attemptId);
+  h.runtime.error=new Error('Public earlier native failure');await assert.rejects(oldModel.sendToChat({chat:h.chat,options:{caption:oldCaption}}),error=>error===h.runtime.error);await new Promise(setImmediate);
+  const failure=h.messages.find(message=>message.type==='free-rebuild-caption-failed-v1');assert.equal(failure.attemptId,first.attemptId);assert.notEqual(failure.attemptId,attempts[1].attemptId);assert.equal(failure.conversationId,h.chat.id._serialized);
+  h.runtime.error=null;await h.flush();assert.equal(h.calls.length,2);assert.equal(h.calls[1].caption,'');
+});
+
 test('预览前置：等价配置不取消，revision、对象、owner、连接、模型或批变化均保留原预览并取消旧请求',async t=>{
   const changes={revision:h=>h.configure({nextRevision:true}),peer:h=>h.configure({conversationKey:'whatsapp:19990000000@lid'}),owner:h=>{h.owner.value='17770000000@c.us';},socket:h=>{h.socket.state='UNPAIRED';h.socketEvents.get('change:state')();h.socket.state='CONNECTED';h.socketEvents.get('change:state')();},caption:h=>{h.models[0].caption='用户新附言';},prep:h=>{h.models[0].mediaPrep=new h.Prep({publicNewFile:true});},attachment:h=>{h.models[0].originalAttachment={publicNewFile:true};},data:h=>{h.models[0].mediaPrep.mediaData={changed:true};},collection:h=>{h.chat.attachMediaContents={getModelsArray:()=>h.models};},replace:h=>{h.models[0]=new h.AttachMedia('替换内容',99);},remove:h=>h.models.pop(),append:h=>h.models.push(new h.AttachMedia('新内容',99)),method:h=>{h.AttachMedia.prototype.sendToChat=()=>Promise.resolve({messageSendResult:'OK'});}};
   for(const [name,change]of Object.entries(changes))await t.test(name,async t=>{
@@ -103,7 +134,7 @@ test('预览前置：等价配置不取消，revision、对象、owner、连接�
 test('预览前置：禁止中文独立于翻译，英文/空附言不请求；关闭两项完全保留原生路径',async t=>{
   for(const hd of [false,true]){
     const h=previewFixture(t,{hd,outgoing:false});h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');assert.match(h.status(),/汉字/);
-    for(const caption of ['Public caption','',undefined]){const safe=previewFixture(t,{hd,outgoing:false,captions:[caption]});assert.equal(safe.dispatch('click',true,safe.button).prevented,undefined);await safe.flush();assert.equal(safe.calls.length,1);assert.equal(safe.messages.length,0);}
+    for(const caption of ['Public caption','',undefined]){const safe=previewFixture(t,{hd,outgoing:false,captions:[caption]});assert.equal(safe.dispatch('click',true,safe.button).prevented,undefined);await safe.flush();assert.equal(safe.calls.length,1);assert.equal(safe.messages.length,1);assert.equal(safe.messages[0].type,'free-rebuild-caption-attempt-v1');assert.equal(safe.messages[0].conversationId,safe.chat.id._serialized);assert.match(safe.messages[0].attemptId,/^[\w-]{8,100}$/);}
     const disabled=previewFixture(t,{hd,outgoing:false,prohibitChinese:false});disabled.dispatch('click',true,disabled.button);await disabled.flush();assert.equal(disabled.calls.length,1);assert.equal(disabled.calls[0].caption,'公开附言');
   }
 });
@@ -114,13 +145,46 @@ test('预览前置：批准译文仍含中文不交原生，超长/非字符串�
   });
 });
 
-test('预览前置：无批准的明确model/HD附言不能旁路，共享Prep和转发保留原Promise/参数',async t=>{
-  for(const hd of [false,true])await t.test(hd,async t=>{
-    const h=previewFixture(t,{hd}),model=h.models[0],input={chat:h.chat,options:{caption:model.caption},childPrep:model.mediaPrep,source:model.originalAttachment},extra={publicExtra:true};
-    await assert.rejects(hd?h.hdModule.sendHdImagePair(input,extra):model.sendToChat(input,extra),/未获得/);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');assert.ok(h.messages.some(message=>message.code==='caption-native-not-submitted'));
-    const forward={...input,options:{caption:'原生转发中文',forwardedFromWeb:true}},operation=hd?h.hdModule.sendHdImagePair(forward,extra):model.sendToChat(forward,extra);assert.equal(operation,h.promises.at(-1));await operation;assert.equal(h.calls.at(-1).caption,'原生转发中文');
+test('双WA原生入口：没有预览票据仍翻译同一次model/HD操作，在途去重并保留媒体/参数',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])await t.test(platform+'/'+hd,async t=>{
+    const h=previewFixture(t,{platform,hd}),model=h.models[0],input={chat:h.chat,options:{caption:model.caption},childPrep:model.mediaPrep,source:model.originalAttachment},extra={publicExtra:true};
+    const invoke=()=>hd?h.hdModule.sendHdImagePair(input,extra):model.sendToChat(input,extra),operation=invoke();assert.equal(invoke(),operation);const request=h.command('next');assert.equal(request.state,'pending');assert.equal(h.command('next').state,'idle');assert.equal(h.calls.length,0);h.command('resolve',{requestId:request.requestId,ok:true,text:'Approved native caption'});await operation;assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Approved native caption');assert.equal(h.calls[0].file,model.originalAttachment);assert.equal(h.messages.some(message=>message.type==='free-rebuild-caption-failed-v1'),false);
+    const forward={...input,options:{caption:'原生转发中文',forwardedFromWeb:true}},forwardOperation=hd?h.hdModule.sendHdImagePair(forward,extra):model.sendToChat(forward,extra);assert.equal(forwardOperation,h.promises.at(-1));await forwardOperation;assert.equal(h.calls.at(-1).caption,'原生转发中文');
     assert.equal(Object.hasOwn(h.Prep.prototype.sendToChat,Symbol.for('free.rebuild.caption.original.v1')),false);const original=h.Prep.prototype.sendToChat,prep=new h.Prep({publicUnrelated:true}),raw={chat:{id:'19990000000@g.us'},options:{caption:'共享调用中文'}};const direct=prep.sendToChat(raw,extra);assert.equal(direct,h.promises.at(-1));await direct;assert.equal(h.Prep.prototype.sendToChat,original);assert.equal(h.calls.at(-1).input,raw);
   });
+});
+
+test('双WA原生入口：翻译关时中文仍拒绝，空附言/安全英文保持原Promise且不读owner',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])await t.test(platform+'/'+hd,async t=>{
+    const h=previewFixture(t,{platform,hd,outgoing:false}),call=nativePreviewCall(h,hd);await assert.rejects(call.invoke(),/汉字/);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');assert.equal(h.messages.find(message=>message.type==='free-rebuild-caption-failed-v1').reason,'chinese-prohibited');
+    h.owner.value='';for(const caption of ['',undefined,'Public caption']){h.models[0].caption=caption;const safe=nativePreviewCall(h,hd),operation=safe.invoke();assert.equal(operation,h.promises.at(-1));await operation;assert.equal(h.calls.at(-1).caption,caption);}assert.equal(h.command('next').state,'idle');
+  });
+});
+
+test('双WA原生入口：真实身份/附言/config变化明确分类且不调用原方法，恢复后同model可重试',async t=>{
+  const changes={
+    'account-changed':h=>{const value=h.owner.value;h.owner.value='17770000000@c.us';return()=>h.owner.value=value;},
+    'target-changed':h=>{const value=h.chat.id._serialized;h.chat.id._serialized='19990000000@lid';return()=>h.chat.id._serialized=value;},
+    'session-changed':h=>{h.socket.state='UNPAIRED';h.socketEvents.get('change:state')();return()=>{h.socket.state='CONNECTED';h.socketEvents.get('change:state')();};},
+    'media-changed':h=>{const value=h.models[0].originalAttachment;h.models[0].originalAttachment={changedPublicAttachment:true};return()=>h.models[0].originalAttachment=value;},
+    'caption-changed':h=>{const value=h.models[0].caption;h.models[0].caption='更改后的公开附言';return()=>h.models[0].caption=value;},
+    'native-entry-changed':h=>{const value=h.AttachMedia.prototype.sendToChat;h.AttachMedia.prototype.sendToChat=function(input){return this.mediaPrep.sendToChat(input);};return()=>h.AttachMedia.prototype.sendToChat=value;},
+    'config-changed':h=>{h.configure({nextRevision:true});return()=>h.configure();}
+  };
+  for(const [reason,change]of Object.entries(changes))await t.test(reason,async t=>{
+    const h=previewFixture(t),call=nativePreviewCall(h),operation=call.invoke();const request=h.command('next');assert.equal(request.state,'pending');const restore=change(h);h.command('resolve',{requestId:request.requestId,ok:true,text:'Obsolete public translation'});await assert.rejects(operation);assert.equal(h.calls.length,0);assert.equal(h.messages.find(message=>message.type==='free-rebuild-caption-failed-v1').reason,reason);restore();const retry=call.invoke(),next=h.command('next');assert.equal(next.state,'pending');h.command('resolve',{requestId:next.requestId,ok:true,text:'Restored public caption'});await retry;assert.equal(h.calls.length,1);
+  });
+});
+
+test('双WA原生入口：原站已关预览后服务失败不发原文/正文、不重试，同批多图共享attempt和翻译',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])await t.test(platform+'/'+hd,async t=>{
+    const h=previewFixture(t,{platform,hd,captions:['公开同批','公开同批']});h.props.onSendMedia();const operation=h.flush();assert.equal(h.root.isConnected,false);const request=h.command('next');assert.equal(request.state,'pending');assert.equal(h.command('next').state,'idle');h.command('resolve',{requestId:request.requestId,ok:false,error:'Public provider unavailable'});await assert.rejects(operation);await new Promise(setImmediate);assert.equal(h.calls.length,0);assert.equal(h.command('next').state,'idle');const attempts=h.messages.filter(message=>message.type==='free-rebuild-caption-attempt-v1'),failures=h.messages.filter(message=>message.type==='free-rebuild-caption-failed-v1');assert.equal(attempts.length,1);assert.equal(failures.length,2);assert.ok(failures.every(message=>message.attemptId===attempts[0].attemptId&&message.reason==='translation-failed'));assert.ok(h.messages.every(message=>!JSON.stringify(message).includes('公开同批')&&!JSON.stringify(message).includes('Public provider unavailable')));
+  });
+});
+
+test('双WA原生入口：取消在途翻译后不提交，原生已结算同model没有永久消费标记',async t=>{
+  const h=previewFixture(t),call=nativePreviewCall(h);const cancelled=call.invoke();assert.equal(h.command('next').state,'pending');h.command('invalidate');await assert.rejects(cancelled);assert.equal(h.calls.length,0);assert.equal(h.messages.find(message=>message.type==='free-rebuild-caption-failed-v1').reason,'config-changed');
+  for(const text of ['First native caption','Second native caption']){const operation=call.invoke(),request=h.command('next');assert.equal(request.state,'pending');h.command('resolve',{requestId:request.requestId,ok:true,text});await operation;}assert.equal(h.calls.length,2);assert.equal(h.calls[1].caption,'Second native caption');assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].wa.pendingHandoffs,0);
 });
 
 test('预览前置：已重放的captured批跨UI/配置/disable继续，保留原Promise并在结算后释放hooks',async t=>{
@@ -157,11 +221,12 @@ test('预览前置：生产startup保留具体翻译错误但页面消息/IPC仅
   assert.ok(h.messages.every(value=>!JSON.stringify(value).includes('公开附言')&&!JSON.stringify(value).includes('Public provider 429 detail')));h.dispatch('pagehide',false,h.window);assert.equal(adapter.intervals.size,0);
 });
 
-test('预览前置：生产startup原生晚失败使用当前UI上下文通知，pagehide释放未观察native的全部挂点',async t=>{
+test('预览前置：生产startup原生晚失败保留原attempt和peer，不能冒归因到切换后的聊天',async t=>{
   for(const observed of [true,false])await t.test(observed,async t=>{
     const h=previewFixture(t),adapter=startPreviewAdapter(h);h.dispatch('click',true,h.button);await new Promise(setImmediate);adapter.requests[0].resolve({text:'Approved caption'});await new Promise(setImmediate);assert.equal(h.root.isConnected,false);
     const current={...adapter.config,configRevision:2,conversationKey:'whatsapp:19990000000@lid',translation:{outgoing:false,prohibitChinese:true}};adapter.ipcListeners.get('free:chat:config')({},current);
-    if(observed){h.runtime.error=new Error('Public native failed');await assert.rejects(h.flush(),error=>error===h.runtime.error);await new Promise(setImmediate);const error=adapter.sent.find(value=>value.channel==='free:chat:blocked-send'&&value.payload.code==='caption-native-uncertain');assert.equal(error.payload.conversationKey,current.conversationKey);assert.equal(error.payload.conversationId,'19990000000@lid');}
+    const attempt=adapter.sent.find(value=>value.channel==='free:chat:caption-attempt');assert.ok(attempt);assert.equal(attempt.payload.conversationId,h.chat.id._serialized);
+    if(observed){h.runtime.error=new Error('Public native failed');await assert.rejects(h.flush(),error=>error===h.runtime.error);await new Promise(setImmediate);const error=adapter.sent.find(value=>value.channel==='free:chat:blocked-send'&&value.payload.code==='caption-native-uncertain');assert.equal(error.payload.conversationKey,adapter.config.conversationKey);assert.equal(error.payload.conversationId,h.chat.id._serialized);assert.equal(error.payload.attemptId,attempt.payload.attemptId);assert.notEqual(error.payload.conversationKey,current.conversationKey);}
     const state=h.window[Symbol.for('free.rebuild.caption.v1')];h.dispatch('pagehide',false,h.window);assert.equal(state.hooks.length,0);assert.equal(state.wa.pendingHandoffs,0);assert.equal(state.wa.batches.size,0);assert.equal(adapter.intervals.size,0);assert.equal(h.socketEvents.size,0);
   });
 });

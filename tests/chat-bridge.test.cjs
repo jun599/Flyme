@@ -78,10 +78,51 @@ test('生产配置传递已验证的当前会话类型，语音仅附独立布�
 });
 
 test('媒体预览失败通知保留准备／未提交／结果未明区别，不接收网页私密错误正文',t=>{
-  const h=harness(t);h.emit('ready',{pageToken:'fixture-page-token'});h.host.length=0;
+  const h=harness(t);h.emit('ready',{pageToken:'fixture-page-token'});h.emit('caption-attempt',{pageToken:'fixture-page-token',conversationId:'peer-a',conversationKey:'conversation-a',attemptId:'public-caption-attempt'});h.host.length=0;
   const cases=[['caption-prepare-failed',/原附件和附言已保留/],['caption-native-not-submitted',/未提交/],['caption-native-uncertain',/不要直接重复发送/]];
-  for(const [code,reason]of cases){h.emit('blocked-send',{pageToken:'fixture-page-token',conversationId:'peer-a',conversationKey:'conversation-a',code,text:'private caption fixture',error:'private native error fixture'});const notice=h.host.at(-1);assert.equal(notice.code,code);assert.match(notice.error,reason);assert.doesNotMatch(JSON.stringify(notice),/private caption fixture|private native error fixture/);}
+  for(const [code,reason]of cases){h.emit('blocked-send',{pageToken:'fixture-page-token',conversationId:'peer-a',conversationKey:'conversation-a',attemptId:'public-caption-attempt',code,text:'private caption fixture',error:'private native error fixture'});const notice=h.host.at(-1);assert.equal(notice.code,code);assert.equal(notice.attemptId,'public-caption-attempt');assert.equal(notice.conversationKey,'conversation-a');assert.match(notice.error,reason);assert.doesNotMatch(JSON.stringify(notice),/private caption fixture|private native error fixture/);}
   assert.equal(h.host.length,cases.length);
+});
+
+test('新媒体尝试只传有限身份，不执行发送；错误绑定本次尝试，旧批次晚结果不能覆盖',t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-caption-page'});
+  const start={pageToken:h.record.pageToken,conversationId:'peer-a',conversationKey:'conversation-a',attemptId:'public-caption-first'};
+  const failure={...start,code:'caption-native-uncertain'};
+  h.emit('blocked-send',failure);assert.deepEqual(h.host,[],'无当前尝试不接受孤立媒体错误');
+  h.emit('caption-attempt',start);assert.equal(h.host.length,1);assert.deepEqual(h.host[0],{stage:'caption-attempt',accountId:h.account.id,conversationId:'peer-a',conversationKey:'conversation-a',attemptId:start.attemptId});
+  h.emit('caption-attempt',start);assert.equal(h.host.length,1,'重复start不能重新清除同一次错误');
+  h.emit('blocked-send',failure);assert.equal(h.host.at(-1).code,'caption-native-uncertain');
+  const next={...start,attemptId:'public-caption-second'};h.emit('caption-attempt',next);const count=h.host.length;
+  for(const payload of [failure,{...failure,attemptId:undefined},{...failure,attemptId:next.attemptId,pageToken:'obsolete-page'},{...failure,attemptId:next.attemptId,conversationKey:'other-chat'}])h.emit('blocked-send',payload);
+  assert.equal(h.host.length,count);h.emit('blocked-send',{...failure,attemptId:next.attemptId});assert.equal(h.host.length,count+1);assert.equal(h.host.at(-1).attemptId,next.attemptId);
+  assert.equal(h.bridge.pending.size,0);assert.equal(h.calls.length,0);assert.equal(h.commands().length,0);
+});
+
+test('媒体失败原因只接受固定分类，分别说明预览保留、重选附件和结果未明',t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-caption-page'});
+  const scope={pageToken:h.record.pageToken,conversationId:'peer-a',conversationKey:'conversation-a',attemptId:'public-caption-attempt'};h.emit('caption-attempt',scope);h.host.length=0;
+  const reasons={'account-changed':'账号','target-changed':'目标','session-changed':'连接','media-changed':'附件','native-entry-changed':'原生发送入口','config-changed':'设置','caption-changed':'附言','translation-failed':'翻译','chinese-prohibited':'汉字','invalid-caption':'格式'};
+  for(const [reason,text] of Object.entries(reasons)){
+    h.emit('blocked-send',{...scope,code:'caption-native-not-submitted',reason,error:'private-native-error',text:'private-caption'});
+    const notice=h.host.at(-1);assert.equal(notice.reason,reason);assert.match(notice.error,new RegExp(text));assert.match(notice.error,/未提交.*重新选择附件/);assert.doesNotMatch(notice.error,/已保留|private/);
+  }
+  h.emit('blocked-send',{...scope,code:'caption-prepare-failed',reason:'translation-failed'});assert.match(h.host.at(-1).error,/翻译未完成.*原附件和附言已保留/);
+  h.emit('blocked-send',{...scope,code:'caption-native-uncertain',reason:'session-changed'});assert.match(h.host.at(-1).error,/结果未明.*连接.*核对聊天记录.*不要直接重复发送/);assert.doesNotMatch(h.host.at(-1).error,/未提交|已保留/);
+  const count=h.host.length;for(const reason of ['',null,2,{},'constructor','private-server-error','x'.repeat(500)])h.emit('blocked-send',{...scope,code:'caption-native-not-submitted',reason});assert.equal(h.host.length,count);
+  h.emit('blocked-send',{...scope,code:'caption-native-not-submitted'});assert.equal(h.host.length,count+1);assert.match(h.host.at(-1).error,/校验失败.*未提交/);assert.equal(Object.hasOwn(h.host.at(-1),'reason'),false);
+  assert.equal(h.calls.length,0);assert.equal(h.commands().length,0);
+});
+
+test('媒体尝试拒绝旧页面、对象、其他frame、非选中账号和多余字段，导航或上下文变化清单槽',t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-caption-page'});const payload={pageToken:h.record.pageToken,conversationId:'peer-a',conversationKey:'conversation-a',attemptId:'public-caption-attempt'};
+  for(const invalid of [null,[],{...payload,text:'public-unwanted-body'},{...payload,attemptId:''},{...payload,attemptId:'x'.repeat(101)},{...payload,attemptId:2},{...payload,pageToken:'obsolete-page'},{...payload,conversationId:'another-peer'},{...payload,conversationKey:'another-chat'}])h.emit('caption-attempt',invalid);
+  h.emit('caption-attempt',payload,{sender:h.webContents,senderFrame:{url:'https://fixture.invalid/frame'}});
+  h.emit('caption-attempt',payload,{sender:{mainFrame:{}},senderFrame:{}});
+  h.select('other-account');h.emit('caption-attempt',payload);h.select(h.account.id);assert.deepEqual(h.host,[]);assert.equal(h.record.captionAttempt,null);
+  h.emit('caption-attempt',payload);assert.equal(h.record.captionAttempt.id,payload.attemptId);
+  h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});assert.equal(h.record.captionAttempt,null);
+  h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'private'});h.emit('caption-attempt',payload);h.bridge.beginNavigation(h.record);assert.equal(h.record.captionAttempt,null);
+  h.emit('ready',{pageToken:'public-caption-next-page'});assert.equal(h.record.captionAttempt,null);const before=h.host.length;h.emit('blocked-send',{...payload,code:'caption-native-not-submitted'});assert.equal(h.host.length,before);
 });
 
 for(const platform of ['telegram-k','telegram-z'])test(platform+' 本人展示翻译使用对方语言到我方语言，保留总开关、历史、对象及页面约束',async t=>{

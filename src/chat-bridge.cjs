@@ -23,6 +23,19 @@ const BLOCKED_SEND_MESSAGES=Object.freeze({
   'caption-native-uncertain':'原生附件发送失败或结果未明；请先核对聊天记录，不要直接重复发送。',
   'preparation-failed':'发送准备未完成，草稿已保留；请检查聊天对象、账号和翻译设置后重试。'
 });
+const CAPTION_ATTEMPT_ERRORS=new Set(['caption-prepare-failed','caption-native-not-submitted','caption-native-uncertain']);
+const CAPTION_FAILURE_REASONS=Object.freeze({
+  'account-changed':'登录账号已变化',
+  'target-changed':'聊天目标已变化',
+  'session-changed':'登录连接已变化',
+  'media-changed':'附件内容已变化',
+  'native-entry-changed':'网页原生发送入口已变化',
+  'config-changed':'翻译或禁止中文设置已变化',
+  'caption-changed':'图片或视频附言已变化',
+  'translation-failed':'附言翻译未完成',
+  'chinese-prohibited':'附言仍含汉字，已阻止发送',
+  'invalid-caption':'附言格式无效或超过长度限制'
+});
 const CHINESE_SYMBOLS=Object.freeze({'！':'!','（':'(','）':')','【':'[','】':']','：':':','；':';','“':'"','”':'"','，':',','。':'.','？':'?'});
 const normalizeChineseSymbols=text=>text.replace(/[！（）【】：；“”，。？]/g,char=>CHINESE_SYMBOLS[char]);
 // Free's isSkipText is a text-shape rule, not a language detector. Only the
@@ -47,7 +60,7 @@ class ChatBridge {
       const record=this.record(event);if (!record) return;
       this.translationQueue.cancel(record,'网页已变化，旧翻译已取消');
       this.invalidate(record.id,'网页已更新，旧的发送确认已取消');
-      record.context=null;record.chatStatus=null;
+      record.context=null;record.chatStatus=null;record.captionAttempt=null;
       this.resetUnread(record);
       record.pageToken=typeof payload?.pageToken==='string'&&/^[\w-]{8,100}$/.test(payload.pageToken)?payload.pageToken:'';
       const boundary=payload?.historyBoundary,day=new Date(boundary);
@@ -66,7 +79,7 @@ class ChatBridge {
       this.invalidate(record.id,'当前聊天对象已变化，旧发送确认已取消');
       record.contextRevision=(record.contextRevision??0)+1;
       for (const [id,command] of this.commands) if(command.accountId===record.id&&!command.requestId) {this.commands.delete(id);clearTimeout(command.timer);command.reject(new Error('聊天对象已变化，草稿操作已失效'));}
-      record.context=context;record.chatStatus=null;this.configure(record,{contextOnly:true});this.report(record);
+      record.context=context;record.chatStatus=null;record.captionAttempt=null;this.configure(record,{contextOnly:true});this.report(record);
     });
     ipcMain.on('free:chat:new-message',(event,payload)=>{
       const record=this.record(event);if (!record||!record.context?.conversationKey||payload?.conversationKey!==record.context.conversationKey||payload.conversationId!==record.context.conversationId) return;
@@ -160,11 +173,23 @@ class ChatBridge {
       if(!request.stagedNative&&payload.text!==undefined)throw new Error('辅助原文变化后请重新翻译');
       return this.confirm({requestId:request.id,action:'send',...(request.stagedNative?{text:this.input(payload.text,'已编辑译文')}:{})});
     });
+    ipcMain.on('free:chat:caption-attempt',(event,payload)=>{
+      const record=this.record(event);
+      if(!record||this.getSelectedId()!==record.id||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','conversationId','conversationKey','attemptId'].includes(key))||payload.pageToken!==record.pageToken||typeof payload.attemptId!=='string'||!/^[-\w]{8,100}$/.test(payload.attemptId)||!record.context?.conversationKey||payload.conversationId!==record.context.conversationId||payload.conversationKey!==record.context.conversationKey)return;
+      if(record.captionAttempt?.id===payload.attemptId)return;
+      record.captionAttempt={id:payload.attemptId,pageToken:record.pageToken,conversationId:payload.conversationId,conversationKey:payload.conversationKey};
+      this.send({stage:'caption-attempt',accountId:record.id,conversationId:payload.conversationId,conversationKey:payload.conversationKey,attemptId:payload.attemptId});
+    });
     ipcMain.on('free:chat:blocked-send',(event,payload)=>{
       const record=this.record(event);
       if(!record||!record.pageToken||payload?.pageToken!==record.pageToken||typeof payload.code!=='string'||payload.code==='preparation-failed'||!Object.hasOwn(BLOCKED_SEND_MESSAGES,payload.code))return;
       if(payload.conversationId!==(record.context?.conversationId??'')||payload.conversationKey!==(record.context?.conversationKey??''))return;
-      this.blocked(record,payload.code);
+      if(CAPTION_ATTEMPT_ERRORS.has(payload.code)){
+        const attempt=record.captionAttempt;
+        if(!attempt||typeof payload.attemptId!=='string'||payload.attemptId!==attempt.id||attempt.pageToken!==record.pageToken||attempt.conversationId!==payload.conversationId||attempt.conversationKey!==payload.conversationKey)return;
+        if(payload.reason!==undefined&&(typeof payload.reason!=='string'||!Object.hasOwn(CAPTION_FAILURE_REASONS,payload.reason)))return;
+        this.blocked(record,payload.code,{attemptId:attempt.id,conversationId:attempt.conversationId,conversationKey:attempt.conversationKey,...(payload.reason===undefined?{}:{reason:payload.reason})});
+      }else this.blocked(record,payload.code,payload.code==='caption-protection-unavailable'?{conversationId:payload.conversationId,conversationKey:payload.conversationKey}:undefined);
     });
     ipcMain.on('free:chat:draft-invalidated',(event,payload)=>{
       const record=this.record(event);if (!record) return;
@@ -228,9 +253,11 @@ class ChatBridge {
       return {ok:true};
     } finally {command.insertBusy=false;this.nativeEditing.delete(record);}
   }
-  blocked(record,code) {
+  blocked(record,code,scope) {
     if(this.getSelectedId()!==record.id||this.views.get(record.id)!==record||record.view.webContents.isDestroyed()||!Object.hasOwn(BLOCKED_SEND_MESSAGES,code))return;
-    this.send({stage:'blocked',accountId:record.id,code,error:BLOCKED_SEND_MESSAGES[code]});
+    const reason=scope?.reason&&CAPTION_FAILURE_REASONS[scope.reason];
+    const error=reason?(code==='caption-prepare-failed'?`附件附言处理未完成：${reason}；未发送，原附件和附言已保留。`:code==='caption-native-not-submitted'?`附件未提交：${reason}；请核对后重新选择附件再发送。`:`原生附件发送失败或结果未明：${reason}；请核对聊天记录，不要直接重复发送。`):BLOCKED_SEND_MESSAGES[code];
+    this.send({stage:'blocked',accountId:record.id,code,error,...scope});
   }
   serviceReady(record,conversationId=record?.context?.conversationId) {
     const config=this.getService(record?.id,conversationId);
@@ -317,7 +344,7 @@ class ChatBridge {
     this.invalidate(record.id,'网页开始跳转，旧操作已失效');
     this.resetUnread(record);
     record.chatRevision=(record.chatRevision??0)+1;record.contextRevision=(record.contextRevision??0)+1;
-    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;
+    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;record.captionAttempt=null;
     for(const [id,command] of this.commands)if(command.accountId===record.id){clearTimeout(command.timer);this.commands.delete(id);command.reject(new Error('网页开始跳转，旧操作已失效'));}
   }
   resetUnread(record) {

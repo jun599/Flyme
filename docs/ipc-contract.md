@@ -290,6 +290,12 @@ TG Z 单独依据公开 Web A 的 AttachmentModal/Tiptap 原生合同：在预�
 
 TGK原生hook在译后、调用前同步复核同一options/caption、目标、原生对象及登录epoch/槽位；user_auth/account_switched/logging_out使旧意图失效。等价配置按pageToken/configRevision接收。WA上述前置事务不修改原站媒体编辑器内部状态，翻译失败时原生发送尚未启动；交回原站后的失败或未明不冒称撤回或已送达。没有新增独立附言编辑界面，API完成或DOM草稿清空均不等于媒体送达。[旧版低层hook历史](wa-native-forward-20261105.md)、[本轮修复](wa-media-caption-20261108.md)。
 
+
+
+2026-11-09 媒体补充：WA 预览候选须具有可解析的真实 chat，不能以 `onSendMedia` 回调引用保持不变为事务条件。未捕获预览票据但已进入明确 AttachMedia／HD 的同一次原生调用，按原模型、owner、目标、连接、参数与附言绑定有限翻译请求，成功只改 `options.caption` 再继续同一方法，不接共享 Prep、不补发、不另发正文。前置失败保留预览；原生入口阶段失败可能需重选附件，不能伪称预览保留。详见 [0.1.27 修复](wa-caption-send-20261109.md)。
+
+`free:chat:caption-attempt({pageToken,conversationId,conversationKey,attemptId})` 只表示当前页面／选中账号／准确目标的新媒体尝试，含无附言路径；宿主每 record 单槽、不持久化。仅清同处旧 `caption-*` 错误，不宣告原生受理或送达。三个 WA 附言事务错误通过 `blocked-send` 带原 attemptId／原目标，迟到旧错误不覆盖新尝试。可选 reason 仅接受 `account-changed`、`target-changed`、`session-changed`、`media-changed`、`native-entry-changed`、`config-changed`、`caption-changed`、`translation-failed`、`chinese-prohibited`、`invalid-caption`，不传动态错误或正文；其他普通消息 blocked 契约不变。
+
 ## 逐消息语音翻译
 
 `VoiceBridge`独立注册两种WA及TGK/Z，只接受对应精确来源的主frame；TGK要求`/k`，TGZ宿主接受官方`/a`或旧`/z`入口，当前固定提取器只启用已匹配的`/a`部署。readonly、关闭/删除view均拒绝；手动操作还要求当前选中账号，自动操作可属于仍挂载的后台账号。宿主dom-ready发`free:voice:challenge({challenge})`，preload用`free:voice:ready({pageToken,challenge})`建立独立页能力；导航/销毁废弃旧nonce。`free:voice:status`只报`{pageToken,challenge,state:'ready'|'unavailable'|'paused',reason,count}`，count上限100，不含音频或文字；`new-voice-unconfirmed`表示不能可靠判断新来信，仍可手动处理。TGZ另有`native-module-loading/unsupported-native-build`原因。ready不代表已调用API或真实音频验收成功。

@@ -780,9 +780,15 @@ async function handleChatEvent(event) {
     else if(event.stage==='cancel-failed')toast(event.error||'无法确认取消结果，请核对网页聊天记录',true);
     return;
   }
+  if(event?.stage==='caption-attempt'){
+    if(event.accountId!==state.selectedId||event.conversationKey!==currentView.conversationKey||event.conversationId!==currentView.conversationId||!workspaceVisible())return;
+    if(blockedChatAction?.accountId===event.accountId&&blockedChatAction.conversationKey===event.conversationKey&&blockedChatAction.code?.startsWith('caption-')){blockedChatAction=null;renderChatActionNotice();}
+    return;
+  }
   if(event?.stage==='blocked'){
     if(event.accountId!==state.selectedId||!workspaceVisible())return;
-    blockedChatAction={accountId:event.accountId,error:event.error||'本次未发送，草稿已保留，请检查当前会话的适配状态。'};
+    if(event.code?.startsWith('caption-')&&(event.conversationKey!==currentView.conversationKey||event.conversationId!==currentView.conversationId))return;
+    blockedChatAction={accountId:event.accountId,code:event.code,conversationKey:event.conversationKey,error:event.error||'本次未发送，草稿已保留，请检查当前会话的适配状态。'};
     renderChatActionNotice();toast(blockedChatAction.error,true);return;
   }
   if(event?.stage==='translating'&&event.accountId===state.selectedId){blockedChatAction=null;renderChatActionNotice();}
