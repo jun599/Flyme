@@ -1,6 +1,6 @@
 {
   "name": "free-rebuild",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "private": true,
   "description": "Flyme 本地多账号跨语言聊天工作台",
   "main": "src/main.cjs",

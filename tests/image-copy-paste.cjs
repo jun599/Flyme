@@ -1,13 +1,16 @@
 'use strict';
 // Default is preparation only. The explicit run flag authorizes one public
-// webpage ClipboardItem write followed by one real Ctrl+V into a fixture.
-// This does not exercise the real WhatsApp message-menu Copy handler.
+// image copy followed by one real Ctrl+V into a fixture. --host-menu uses the
+// production image context menu; --inspect-host-menu opens it without copying.
+// Neither path exercises the real WhatsApp message-menu Copy handler.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const crypto=require('node:crypto'),zlib=require('node:zlib'),{execFileSync}=require('node:child_process');
-const root=path.resolve(__dirname,'..'),args=process.argv.slice(2),run=args.includes('--run-one-public-image');
-assert.ok(args.every(value=>value==='--run-one-public-image')&&args.length<=1,'Only --run-one-public-image is supported');
+const root=path.resolve(__dirname,'..'),args=process.argv.slice(2),run=args.includes('--run-one-public-image'),inspectHostMenu=args.includes('--inspect-host-menu'),hostMenu=inspectHostMenu||args.includes('--host-menu');
+assert.ok(args.every(value=>['--run-one-public-image','--host-menu','--inspect-host-menu'].includes(value))&&new Set(args).size===args.length,'Supported flags: --run-one-public-image, --host-menu, --inspect-host-menu');
+assert.ok(!inspectHostMenu||!run,'Inspection must not be combined with the clipboard-write run flag');
+const startUI=run||inspectHostMenu;
 const base=path.join(root,'output/image-copy-20261102');fs.mkdirSync(base,{recursive:true});
-const output=fs.mkdtempSync(path.join(base,run?'run-':'prepared-')),profile=path.join(output,'profile'),runtime=path.join(output,'runtime');
+const output=fs.mkdtempSync(path.join(base,inspectHostMenu?'host-inspect-':run?(hostMenu?'host-run-':'run-'):'prepared-')),profile=path.join(output,'profile'),runtime=path.join(output,'runtime');
 const width=64,height=48,rgba=Buffer.alloc(width*height*4),colors=[[18,102,117],[240,153,34],[171,43,76],[24,35,64]];
 for(let y=0;y<height;y++)for(let x=0;x<width;x++){const color=colors[(Math.floor(x/8)+Math.floor(y/8)*3)%colors.length],at=(y*width+x)*4;rgba.set([...color,255],at);}
 const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
@@ -20,9 +23,9 @@ const imageFile=path.join(output,'public-checkerboard-64x48.png');fs.writeFileSy
 const nonce=crypto.randomUUID(),origin='https://web.whatsapp.com',pageURL=origin+'/public-copy-paste-fixture',imageURL=origin+'/public-checkerboard.png';
 const tracked=['src/main.cjs','src/permissions.cjs','src/chat-preload.cjs','src/caption-preload.cjs','src/core.cjs','tests/image-copy-paste.cjs'];
 const sources=()=>Object.fromEntries(tracked.map(file=>[file,sha(fs.readFileSync(path.join(root,file)))])),sourceBefore=sources();
-const plan={version:require('../package.json').version,mode:run?'one-public-image':'prepare-only',output,imageFile,width,height,rgbaSha256:sha(rgba),pngSha256:sha(png),colors,nonce,exactLocalOrigin:origin,pageURL,imageURL,uiStarted:false,clipboardWritten:false,clipboardContentRead:false,realDataTouched:false,realAccountUsed:false,externalMessages:false,realWhatsAppMenuCovered:false,runCommand:'node tests/image-copy-paste.cjs --run-one-public-image',sourceBefore};
+const plan={version:require('../package.json').version,mode:inspectHostMenu?'inspect-host-menu':run?(hostMenu?'one-public-host-menu-image':'one-public-image'):'prepare-only',hostMenu,output,imageFile,width,height,rgbaSha256:sha(rgba),pngSha256:sha(png),colors,nonce,exactLocalOrigin:origin,pageURL,imageURL,uiStarted:false,clipboardWritten:false,clipboardContentRead:false,realDataTouched:false,realAccountUsed:false,externalMessages:false,realWhatsAppMenuCovered:false,runCommand:'node tests/image-copy-paste.cjs '+(hostMenu?'--host-menu ':'')+'--run-one-public-image',inspectCommand:'node tests/image-copy-paste.cjs --inspect-host-menu',sourceBefore};
 fs.writeFileSync(path.join(output,'prepare.json'),JSON.stringify(plan,null,2)+'\n');
-if(!run){console.log(JSON.stringify(plan,null,2));process.exit(0);}
+if(!startUI){console.log(JSON.stringify(plan,null,2));process.exit(0);}
 assert.equal(process.platform,'win32','The ownership gate uses Windows clipboard metadata');
 
 // These three Win32 APIs expose metadata only. No OpenClipboard/GetClipboardData,
@@ -48,7 +51,7 @@ const sameMetadata=(left,right)=>left.sequence===right.sequence&&left.ownerPid==
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(operation,label,timeout=15000){const end=Date.now()+timeout;let last;while(Date.now()<end){try{const value=await operation();if(value)return value;}catch(error){last=error;}await delay(75);}throw new Error('Public image test timeout: '+label,{cause:last});}
 const html=`<!doctype html><meta charset="utf-8"><title>Public 64x48 copy/paste fixture</title>
-<style>body{margin:0;font:16px sans-serif;color:#14333b;background:#f6f8f9}#pane-side{padding:12px;background:#e5edef}#main{padding:20px}header{margin-bottom:16px}img{width:320px;height:240px;object-fit:contain;image-rendering:pixelated;background:#d4dce0;border:2px solid #2c7e88}button{display:block;padding:12px;margin:14px 0}#native-composer{min-height:280px;border:2px solid #2c7e88;padding:12px;background:white}#status{white-space:pre-wrap}</style>
+<style>body{margin:0;font:16px sans-serif;color:#14333b;background:#f6f8f9}#pane-side{padding:12px;background:#e5edef}#main{padding:20px}header{margin-bottom:16px}img{width:${hostMenu?640:320}px;height:${hostMenu?480:240}px;object-fit:contain;image-rendering:pixelated;background:#d4dce0;border:2px solid #2c7e88}button{display:${hostMenu?'none':'block'};padding:12px;margin:14px 0}#native-composer{min-height:280px;border:2px solid #2c7e88;padding:12px;background:white}#status{white-space:pre-wrap}</style>
 <aside id="pane-side">Isolated public fixture. No real account or sending.</aside><main id="main"><header>Public multi-color 64 × 48 PNG</header><img id="source-image" src="/public-checkerboard.png" alt="Known public checkerboard"><button id="copy-public" disabled>Copy this public PNG once</button><footer><div id="native-composer" role="textbox" contenteditable="true" aria-label="Public native contenteditable paste area">Paste area</div></footer><p id="status">Preparation only</p></main>
 <script>
 window.publicImageTest={ready:false,copyEnabled:false,copyCalls:[],pasteEnabled:false,pasteCalls:0,paste:null,pendingFile:null};
@@ -91,8 +94,16 @@ async function main(){
  store.saveAccount({platform:'whatsapp',name:'Public image copy/paste fixture',url:pageURL,translation:{incoming:false,outgoing:false,prohibitChinese:false}});
  const accountId=store.state.selectedId;
  const wrapper=`'use strict';
-const {app,session}=require('electron');const seen=new WeakSet(),fixture=globalThis.__publicImageFixture={nonce:${JSON.stringify(nonce)},permissions:[],requests:[],blocked:[],productionMain:${JSON.stringify(path.join(root,'src/main.cjs'))}};
+const {app,session,Menu}=require('electron');const seen=new WeakSet(),fixture=globalThis.__publicImageFixture={nonce:${JSON.stringify(nonce)},permissions:[],requests:[],blocked:[],contexts:[],menus:[],copyCalls:[],hostCopyEnabled:false,productionMain:${JSON.stringify(path.join(root,'src/main.cjs'))}};
 const origin=${JSON.stringify(origin)},pageURL=${JSON.stringify(pageURL)},imageURL=${JSON.stringify(imageURL)},html=${JSON.stringify(html)},png=Buffer.from(${JSON.stringify(png.toString('base64'))},'base64');
+if(${hostMenu}){
+ const build=Menu.buildFromTemplate.bind(Menu),templates=globalThis.__publicImageMenus=[];
+ Menu.buildFromTemplate=template=>{const menu=build(template),index=templates.push(template)-1,entry={index,items:template.map(item=>({id:item.id,label:item.label,role:item.role,type:item.type,enabled:item.enabled!==false})),popup:false};fixture.menus.push(entry);menu.popup=options=>{entry.popup=true;entry.windowId=options.window?.id;};return menu;};
+ app.on('web-contents-created',(_event,contents)=>{
+  contents.on('context-menu',(_event,params)=>fixture.contexts.push({id:contents.id,url:contents.getURL(),x:params.x,y:params.y,mediaType:params.mediaType,hasImageContents:params.hasImageContents,selectionText:params.selectionText,isEditable:params.isEditable}));
+  const copy=contents.copyImageAt.bind(contents);contents.copyImageAt=(x,y)=>{if(!fixture.hostCopyEnabled||fixture.copyCalls.length)throw Error('Only one explicitly authorized public host-menu image copy is allowed');fixture.hostCopyEnabled=false;const call={id:contents.id,url:contents.getURL(),x,y,focused:contents.isFocused(),startedAt:Date.now()};fixture.copyCalls.push(call);try{copy(x,y);call.resolved=true;}catch(error){call.resolved=false;call.error={name:error.name,message:error.message};throw error;}finally{call.finishedAt=Date.now();}};
+ });
+}
 function guard(ses){if(seen.has(ses))return;seen.add(ses);
  ses.protocol.handle('https',request=>{const allowed=request.url===pageURL||request.url===imageURL;fixture.requests.push({url:request.url,allowed});if(!allowed)return new Response('Not the public fixture',{status:404});return request.url===imageURL?new Response(png,{headers:{'Content-Type':'image/png'}}):new Response(html,{headers:{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"default-src 'none'; img-src 'self' blob:; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"}});});
  const check=ses.setPermissionCheckHandler.bind(ses),permission=ses.setPermissionRequestHandler.bind(ses);
@@ -116,10 +127,31 @@ app.on('session-created',guard);app.whenReady().then(()=>guard(session.defaultSe
  assert.equal(await app.evaluate(({BrowserWindow,webContents},url)=>{const window=BrowserWindow.getAllWindows()[0],guest=webContents.getAllWebContents().find(value=>value.getURL()===url);return window.isVisible()&&!window.isMinimized()&&window.isFocused()&&guest.isFocused();},pageURL),true,'Own native window and guest must be focused before writing');
  const decodedSource=await guest.locator('#source-image').evaluate(image=>{const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const context=canvas.getContext('2d');context.drawImage(image,0,0);return{width:canvas.width,height:canvas.height,rgba:Array.from(context.getImageData(0,0,canvas.width,canvas.height).data)};});
  assert.equal(decodedSource.width,width);assert.equal(decodedSource.height,height);assert.deepEqual(Buffer.from(decodedSource.rgba),rgba);await ownedProcesses();
+ if(hostMenu){
+  phase='host-image-context-menu';const bounds=await guest.locator('#source-image').boundingBox();assert.ok(bounds.width>=400&&bounds.height>=400,'The source must be displayed as an enlarged image');
+  await guest.evaluate(()=>window.getSelection().removeAllRanges());await guest.locator('#source-image').click({button:'right'});
+  const observed=await until(()=>app.evaluate(()=>{const fixture=globalThis.__publicImageFixture,context=fixture.contexts.at(-1),menu=fixture.menus.findLast(menu=>menu.popup&&menu.items.some(item=>item.id==='guest-copy-image'));return context&&menu?{context,menu,copies:fixture.copyCalls}:null;}),'production host image context menu');
+  assert.equal(observed.context.url,pageURL);assert.equal(observed.context.mediaType,'image');assert.equal(observed.context.hasImageContents,true);assert.equal(observed.context.selectionText,'');assert.equal(observed.menu.items.find(item=>item.id==='guest-copy-image')?.enabled,true);assert.equal(observed.menu.items.find(item=>item.id==='guest-copy-selection')?.enabled,false);assert.equal(observed.copies.length,0);report.hostMenuObservation=observed;
+  if(inspectHostMenu){
+   const fixture=await app.evaluate(()=>globalThis.__publicImageFixture);report.permissions=fixture.permissions;report.blockedOrigins=fixture.blocked;
+   assert.equal(fixture.copyCalls.length,0);assert.equal(await guest.evaluate(()=>window.publicImageTest.copyCalls.length),0);assert.equal(await guest.evaluate(()=>window.publicImageTest.pasteCalls),0);
+   await guest.screenshot({path:path.join(output,'public-host-menu-inspection.png')});report.screenshot=path.join(output,'public-host-menu-inspection.png');
+   phase='shutdown';await shutdown();assert.deepEqual(sources(),sourceBefore);passed=true;phase='complete';return;
+  }
+ }
  phase='one-public-write';clipboardBefore=metadata();assert.ok(!ownedPids.includes(clipboardBefore.ownerPid),'Fresh test unexpectedly owns the prior clipboard; stop without writing');
- await guest.evaluate(()=>{window.publicImageTest.copyEnabled=true;document.querySelector('#copy-public').disabled=false;});
- await guest.locator('#copy-public').click();report.writeAttempted=true;await guest.waitForFunction(()=>window.publicImageTest.copyCalls[0]?.finishedAt);
- const calls=await guest.evaluate(()=>window.publicImageTest.copyCalls);report.clipboardWriteCalls=calls.length;assert.equal(calls.length,1);writeRecord=calls[0];assert.equal(writeRecord.trusted,true);assert.equal(writeRecord.resolved,true,writeRecord.error?.message);report.clipboardWritten=true;
+ let calls;
+ if(hostMenu){
+  report.writeAttempted=true;
+  await app.evaluate(()=>{const fixture=globalThis.__publicImageFixture,menu=fixture.menus.findLast(menu=>menu.popup&&menu.items.some(item=>item.id==='guest-copy-image'));fixture.hostCopyEnabled=true;globalThis.__publicImageMenus[menu.index].find(item=>item.id==='guest-copy-image').click();});
+  calls=await until(()=>app.evaluate(()=>{const calls=globalThis.__publicImageFixture.copyCalls;return calls[0]?.finishedAt?calls:null;}),'one production host-menu copyImageAt call');
+  assert.equal(calls[0].id,report.hostMenuObservation.context.id);assert.equal(calls[0].url,pageURL);assert.equal(calls[0].x,report.hostMenuObservation.context.x);assert.equal(calls[0].y,report.hostMenuObservation.context.y);assert.equal(calls[0].focused,true);assert.equal(await guest.evaluate(()=>window.publicImageTest.copyCalls.length),0,'Host-menu copying must not use the authored ClipboardItem button');
+ }else{
+  await guest.evaluate(()=>{window.publicImageTest.copyEnabled=true;document.querySelector('#copy-public').disabled=false;});
+  await guest.locator('#copy-public').click();report.writeAttempted=true;await guest.waitForFunction(()=>window.publicImageTest.copyCalls[0]?.finishedAt);
+  calls=await guest.evaluate(()=>window.publicImageTest.copyCalls);assert.equal(calls[0]?.trusted,true);
+ }
+ report.clipboardWriteCalls=calls.length;assert.equal(calls.length,1);writeRecord=calls[0];assert.equal(writeRecord.resolved,true,writeRecord.error?.message);report.clipboardWritten=true;
  clipboardAfter=await until(async()=>{await ownedProcesses();const value=metadata();if(ownershipObservations.length<64)ownershipObservations.push({...value,at:new Date().toISOString(),ownedPids:[...ownedPids]});if(value.sequence===clipboardBefore.sequence||!ownedPids.includes(value.ownerPid)||value.ownerWindow==='0')return false;return value;},'new clipboard sequence owned by the current test processes; no repeated write',10000);assertOwned(clipboardAfter);
  phase='one-system-paste';await guest.locator('#native-composer').click();pasteBefore=metadata();assertOwned(pasteBefore);assert.ok(sameMetadata(clipboardAfter,pasteBefore),'Clipboard changed before paste; do not inspect it');
  await guest.evaluate(()=>{window.publicImageTest.pasteEnabled=true;});await guest.keyboard.press('Control+V');await guest.waitForFunction(()=>window.publicImageTest.pasteCalls===1);report.clipboardPasteCalls=1;
@@ -128,14 +160,14 @@ app.on('session-created',guard);app.whenReady().then(()=>guard(session.defaultSe
  const pastedBytes=Buffer.from(pasteRecord.rgba);delete pasteRecord.rgba;report.pastedRgbaSha256=sha(pastedBytes);
  assert.equal(pasteRecord.trusted,true);assert.equal(pasteRecord.focused,true);assert.equal(pasteRecord.width,width);assert.equal(pasteRecord.height,height);assert.deepEqual(pastedBytes,rgba,'Every pasted RGBA byte must equal the known multi-color source');
  pasteFinal=metadata();assertOwned(pasteFinal);assert.ok(sameMetadata(clipboardAfter,pasteFinal),'Clipboard changed while checking the preview');
- const fixture=await app.evaluate(()=>globalThis.__publicImageFixture);assert.ok(fixture.requests.some(value=>value.allowed&&value.url===pageURL));assert.ok(fixture.requests.some(value=>value.allowed&&value.url===imageURL));assert.ok(fixture.permissions.some(value=>value.kind==='request'&&value.name==='clipboard-sanitized-write'&&value.result===true));report.permissions=fixture.permissions;report.blockedOrigins=fixture.blocked;
+ const fixture=await app.evaluate(()=>globalThis.__publicImageFixture);assert.ok(fixture.requests.some(value=>value.allowed&&value.url===pageURL));assert.ok(fixture.requests.some(value=>value.allowed&&value.url===imageURL));if(!hostMenu)assert.ok(fixture.permissions.some(value=>value.kind==='request'&&value.name==='clipboard-sanitized-write'&&value.result===true));report.permissions=fixture.permissions;report.blockedOrigins=fixture.blocked;
  await guest.screenshot({path:path.join(output,'public-copy-paste-preview.png')});report.screenshot=path.join(output,'public-copy-paste-preview.png');
  phase='shutdown';await shutdown();assert.deepEqual(sources(),sourceBefore);passed=true;phase='complete';
 }
 main().catch(value=>{error=value.stack||String(value);process.exitCode=1;console.error(error);}).finally(async()=>{
- if(app&&guest&&!guest.isClosed())try{const facts=await guest.evaluate(()=>({copyCalls:window.publicImageTest.copyCalls,pasteCalls:window.publicImageTest.pasteCalls}));report.clipboardWriteCalls=facts.copyCalls.length;report.clipboardPasteCalls=facts.pasteCalls;if(!writeRecord)writeRecord=facts.copyCalls[0];}catch{}
+ if(app&&guest&&!guest.isClosed())try{const facts=await guest.evaluate(()=>({copyCalls:window.publicImageTest.copyCalls,pasteCalls:window.publicImageTest.pasteCalls}));if(hostMenu)facts.copyCalls=await app.evaluate(()=>globalThis.__publicImageFixture.copyCalls);report.clipboardWriteCalls=facts.copyCalls.length;report.clipboardPasteCalls=facts.pasteCalls;if(!writeRecord)writeRecord=facts.copyCalls[0];}catch{}
  if(app)try{await shutdown();}catch(value){passed=false;process.exitCode=1;error+='\nOwned cleanup: '+value.message;}
  const sourceAfter=sources();if(JSON.stringify(sourceAfter)!==JSON.stringify(sourceBefore)){passed=false;process.exitCode=1;error+='\nSource changed during the fixture';}
- Object.assign(report,{passed,phase,error,exitCode,sourceAfter,clipboardBefore,clipboardAfter,pasteBefore,pasteAfter,pasteFinal,writeRecord,pasteRecord,limitations:['One local public PNG ClipboardItem write and one real system Ctrl+V only.','The exact official origin is replaced by a local protocol fixture. No real WhatsApp scripts, account, native message-menu Copy or sending are covered.','Pre/post Win32 metadata gates stop on changed or unowned clipboard state; no original clipboard content is read, saved or restored.']});
+ Object.assign(report,{passed,phase,error,exitCode,sourceAfter,clipboardBefore,clipboardAfter,pasteBefore,pasteAfter,pasteFinal,writeRecord,pasteRecord,limitations:[inspectHostMenu?'Trusted enlarged-image right-click and production menu inspection only; no clipboard access or copying.':hostMenu?'One production host-menu copyImageAt call on a known local PNG and one real system Ctrl+V only. The native popup is captured; its production click callback is invoked by the driver.':'One local public PNG ClipboardItem write and one real system Ctrl+V only.','The exact official origin is replaced by a local protocol fixture. No real WhatsApp scripts, account, native message-menu Copy or sending are covered.','For copy runs, pre/post Win32 metadata gates stop on changed or unowned clipboard state; no original clipboard content is read, saved or restored.']});
  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({passed,phase,output,result:path.join(output,'results.json'),realWhatsAppMenuCovered:false},null,2));
 });

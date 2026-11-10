@@ -285,6 +285,7 @@ async function createView(id,creationScope) {
   });
   contents.on('context-menu',(_event,params)=>{
     const selected=params.selectionText?.trim();
+    const menuEpoch=navigationEpoch,menuActivation=activationTicket;
     const forLiveView=operation=>()=>{
       if(quitting||views.get(id)!==record||contents.isDestroyed()||!store.state.accounts.some(account=>account.id===id))return;
       const failed=error=>reportView(record,{error:error.message});
@@ -295,6 +296,9 @@ async function createView(id,creationScope) {
       {label:'翻译选中文本',enabled:!!selected,click:forLiveView(()=>reportView(record,{selection:selected}))},
       {label:'刷新',click:forLiveView(()=>contents.reload())},
       {label:'在浏览器打开',enabled:/^https?:\/\//i.test(contents.getURL()),click:forLiveView(()=>shell.openExternal(contents.getURL()))}];
+    if(params.mediaType==='image')template.unshift({id:'guest-copy-image',label:'复制图片',enabled:params.hasImageContents===true,click:forLiveView(()=>{
+      if(navigationEpoch===menuEpoch&&activationTicket===menuActivation&&currentView===record)contents.copyImageAt(params.x,params.y);
+    })});
     Menu.buildFromTemplate(template).popup({window:win});
   });
   for (const event of ['did-start-loading','did-stop-loading','did-navigate','did-navigate-in-page','page-title-updated']) contents.on(event,()=>reportView(record));

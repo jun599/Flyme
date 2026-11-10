@@ -179,7 +179,7 @@ test('系统菜单复制绑定发起它的聊天view，不依赖菜单回调提�
   const start=source.indexOf("contents.on('context-menu',"),end=source.indexOf("\n  for (const event of",start);assert.ok(start>=0&&end>start);
   const record={},copies=[],failures=[],menus=[];let handler,quitting=false,destroyed=false,live=record,exists=true;
   const contents={on(_event,callback){handler=callback;},isDestroyed:()=>destroyed,copy:()=>copies.push('originating-child'),getURL:()=> 'https://web.whatsapp.com/'};
-  const scope={contents,record,id:'public-pure',views:{get:()=>live},store:{state:{accounts:{some:()=>exists}}},get quitting(){return quitting;},win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{openExternal(){throw Error('Copy must not navigate');}}};
+  const scope={contents,record,id:'public-pure',navigationEpoch:0,activationTicket:0,views:{get:()=>live},store:{state:{accounts:{some:()=>exists}}},get quitting(){return quitting;},win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{openExternal(){throw Error('Copy must not navigate');}}};
   vm.runInNewContext(source.slice(start,end),scope);
   handler({}, {selectionText:'公开译文',isEditable:false});
   const copy=menus[0].find(item=>item.id==='guest-copy-selection');assert.ok(copy?.enabled);assert.equal(copy.role,undefined);
@@ -188,4 +188,38 @@ test('系统菜单复制绑定发起它的聊天view，不依赖菜单回调提�
     quitting=invalid==='quit';live=invalid==='replaced'?{}:record;destroyed=invalid==='destroyed';exists=invalid!=='removed';copy.click();
   }
   assert.deepEqual(copies,['originating-child'],'Closed/replaced accounts must not receive a late copy');
+});
+
+function imageMenuFixture(){
+  const source=fs.readFileSync(path.join(__dirname,'../src/main.cjs'),'utf8');
+  const start=source.indexOf("contents.on('context-menu',"),end=source.indexOf("\n  for (const event of",start);
+  const record={},copies=[],menus=[],failures=[];let handler;
+  const contents={on(_event,callback){handler=callback;},isDestroyed:()=>false,copy:()=>copies.push('text'),copyImageAt:(x,y)=>copies.push([x,y]),getURL:()=> 'https://web.whatsapp.com/'};
+  const scope={contents,record,id:'public-image',navigationEpoch:2,activationTicket:4,currentView:record,views:new Map([['public-image',record]]),store:{state:{accounts:[{id:'public-image'}]}},quitting:false,win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{}};
+  vm.runInNewContext(source.slice(start,end),scope);
+  return {scope,copies,failures,open:params=>{handler({},params);return menus.at(-1);}};
+}
+
+test('大图右键用原始客体坐标复制图片，无文字选区也可用',()=>{
+  const h=imageMenuFixture(),menu=h.open({mediaType:'image',hasImageContents:true,x:431,y:216,selectionText:'',isEditable:false});
+  const image=menu.find(item=>item.id==='guest-copy-image');assert.equal(image.label,'复制图片');assert.equal(image.enabled,true);
+  assert.equal(menu.find(item=>item.id==='guest-copy-selection').enabled,false);image.click();assert.deepEqual(h.copies,[[431,216]]);
+});
+
+test('大图菜单保留文字复制，未加载图片禁用，非图片不添加图片操作',()=>{
+  const h=imageMenuFixture(),menu=h.open({mediaType:'image',hasImageContents:true,x:30,y:40,selectionText:'public caption'});
+  menu.find(item=>item.id==='guest-copy-selection').click();assert.deepEqual(h.copies,['text']);
+  assert.equal(h.open({mediaType:'image',hasImageContents:false}).find(item=>item.id==='guest-copy-image').enabled,false);
+  for(const mediaType of ['none','video','canvas'])assert.equal(h.open({mediaType}).some(item=>item.id==='guest-copy-image'),false);
+});
+
+test('账号切换、导航及移除后旧图片菜单失效',()=>{
+  for(const invalidate of [h=>h.scope.navigationEpoch++,h=>h.scope.activationTicket++,h=>h.scope.currentView={},h=>h.scope.views.clear(),h=>h.scope.store.state.accounts=[],h=>h.scope.quitting=true,h=>h.scope.contents.isDestroyed=()=>true]){
+    const h=imageMenuFixture(),image=h.open({mediaType:'image',hasImageContents:true,x:1,y:2}).find(item=>item.id==='guest-copy-image');invalidate(h);image.click();assert.deepEqual(h.copies,[]);
+  }
+});
+
+test('原生图片复制异常明确显示，不调用文字复制或替换为白图',()=>{
+  const h=imageMenuFixture(),image=h.open({mediaType:'image',hasImageContents:true,x:1,y:2}).find(item=>item.id==='guest-copy-image');
+  h.scope.contents.copyImageAt=()=>{throw Error('public image copy failure');};image.click();assert.deepEqual(h.copies,[]);assert.equal(h.failures[0].error,'public image copy failure');
 });
