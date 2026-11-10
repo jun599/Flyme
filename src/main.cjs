@@ -8,6 +8,8 @@ const {ChatBridge}=require('./chat-bridge.cjs');
 const {resolveAccountStatus}=require('./account-status.cjs');
 const {BackgroundViews}=require('./background-views.cjs');
 const {MessageJobs,distributeTargets}=require('./message-jobs.cjs');
+const {MessageJobProgress}=require('./message-job-progress.cjs');
+const {MessageJobMetrics}=require('./message-job-metrics.cjs');
 const {TaskMediaStore,SUPPORTED_EXTENSIONS}=require('./task-media-store.cjs');
 const {TaskMediaBridge}=require('./task-media-bridge.cjs');
 const {supportsTaskMedia,runTaskMediaPlatform,executeTaskMedia}=require('./task-media-submit.cjs');
@@ -79,8 +81,10 @@ let proxyShutdownComplete=false,proxyShutdownTask=null;
 let proxyInspector=null;
 let backgroundViews=null;
 let messageJobs=null;
+let messageJobProgress=null;
+const messageJobMetrics=new MessageJobMetrics();
 let taskMediaBridge=null,taskMediaError='本地任务媒体尚未就绪';
-let mediaTransferTurn=Promise.resolve();
+const mediaTransferTurns=new Map();
 let mediaLocalSync=null;
 let activityBridge=null;
 let voiceBridge=null;
@@ -302,9 +306,10 @@ async function createView(id,creationScope) {
   contents.on('did-start-navigation',(details,_url,isInPlace,isMainFrame)=>{
     if(!(details.isMainFrame??isMainFrame))return;
     record.error='';viewCreationErrors.delete(id);navigationEpoch++;record.navigationRevision=navigationEpoch;grants.clear();clipboardWriteGesture=null;
+    clearTaskMediaCache(record);
     if(!(details.isSameDocument??isInPlace)){record.waEnhancementsToken='';record.waEnhancements=null;record.pageState=null;chatBridge?.beginNavigation(record);reportView(record);}
   });
-  contents.on('render-process-gone',(_event,details)=>{record.error=`网页进程已退出（${details.reason}），请刷新重试`;recordDiagnostic('error','guest-exited',id,details.reason);reportView(record);});
+  contents.on('render-process-gone',(_event,details)=>{record.taskMediaCacheReferences=null;record.error=`网页进程已退出（${details.reason}），请刷新重试`;recordDiagnostic('error','guest-exited',id,details.reason);reportView(record);});
   if (!ses.freeDownloadHandler) {ses.freeDownloadHandler=true;ses.on('will-download',(_event,item)=>{
     const finishModal=beginNativeModal();
     try {
@@ -384,6 +389,7 @@ function destroyView(id,{resetBackground=true,preserveErrorScope=false}={}) {
   chatBridge?.drop(id);
   viewPromises.delete(id);
   if (!record) return;
+  record.taskMediaCacheReferences=null;
   if (currentView===record) detachView();
   if (!record.view.webContents.isDestroyed()) record.view.webContents.close();
   proxyRouter.release(record.session).catch(error=>{if(!quitting)recordDiagnostic('warn','proxy-cleanup-failed',id,diagnosticErrorCode(error),{operationId:operation?.operationId,viewId});});
@@ -395,6 +401,7 @@ function beginShutdown() {
   for(const id of [...messageNotices.keys()])dismissMessageNotice(id);
   proxyInspector?.close();
   mediaLocalSync?.close();
+  messageJobProgress?.close();messageJobMetrics.close();
   backgroundViews?.close();chatBridge?.close();
   if(!messageJobsShutdownTask){
     try{messageJobsShutdownTask=Promise.resolve(messageJobs?.close()).catch(error=>recordDiagnostic('error','message-jobs-close-failed','',diagnosticErrorCode(error)));}
@@ -410,12 +417,38 @@ function beginShutdown() {
 function recordDiagnostic(level,event,id='',code='',scope) {if(!diagnostics.record(level,event,id,code,scope))process.stderr.write(`[Diagnostics] write failed (${diagnostics.lastErrorCode})\n`);}
 function requireTaskMedia(){if(!taskMediaBridge)throw new Error(taskMediaError);return taskMediaBridge;}
 function prepareTaskMediaInput(input,options){return Object.hasOwn(input,'mediaDraftId')?requireTaskMedia().prepare(input,options):input;}
-function scheduleTaskMedia(signal,run) {
-  const previous=mediaTransferTurn;let release;
-  mediaTransferTurn=new Promise(resolve=>{release=resolve;});
-  // Hold the slot for the actual native Promise, including an unknown result.
-  // Only one file can occupy guest upload/decoded memory across all accounts.
-  return previous.catch(()=>{}).then(()=>signal?.aborted?{submitted:false,state:'not-submitted',code:'cancelled-before-submit'}:run()).finally(release);
+function scheduleTaskMedia(accountId,signal,run,onTiming=()=>{}) {
+  const previous=mediaTransferTurns.get(accountId)||Promise.resolve(),queuedAt=performance.now();let release;
+  const tail=new Promise(resolve=>{release=resolve;});mediaTransferTurns.set(accountId,tail);
+  messageJobMetrics.setActive(true);
+  // Keep an account's actual native Promise in flight, including unknown results.
+  // Other accounts own independent lanes and do not wait for this upload.
+  return previous.catch(()=>{}).then(()=>{
+    onTiming({phase:'media-queue',durationMs:performance.now()-queuedAt});
+    return signal?.aborted?{submitted:false,state:'not-submitted',code:'cancelled-before-submit'}:run();
+  }).finally(()=>{release();if(mediaTransferTurns.get(accountId)===tail)mediaTransferTurns.delete(accountId);messageJobMetrics.setActive(!quitting&&(messageJobs.active.size>0||mediaTransferTurns.size>0));});
+}
+function taskMediaCacheCommand(record,payload) {
+  const revision=record.navigationRevision??0;
+  record.taskMediaCacheTask=Promise.resolve(record.taskMediaCacheTask).catch(()=>{}).then(()=>{
+    if(quitting||views.get(record.id)!==record||record.view.webContents.isDestroyed()||(record.navigationRevision??0)!==revision)return;
+    return record.view.webContents.executeJavaScript('('+runTaskMediaPlatform.toString()+')('+JSON.stringify({...payload,platform:accountById(record.id).platform})+')');
+  }).catch(error=>{if(!quitting&&views.get(record.id)===record&&!record.view.webContents.isDestroyed())recordDiagnostic('warn','app-operation-failed',record.id,diagnosticErrorCode(error));});
+}
+function clearTaskMediaCache(record) {
+  record.taskMediaCacheReferences=null;
+  if(['whatsapp','telegram-k'].includes(accountById(record.id).platform))taskMediaCacheCommand(record,{action:'clear-cache'});
+}
+function retainTaskMediaCaches(manager) {
+  const references=new Map();
+  for(const job of manager.state.jobs)if(job.mediaList.length){const list=references.get(job.accountId)||[];list.push({jobId:job.id,ownerId:job.ownerId,mediaList:job.mediaList});references.set(job.accountId,list);}
+  for(const record of views.values()){
+    if(record.view.webContents.isDestroyed())continue;
+    const list=references.get(record.id)||[];
+    if(!list.length&&record.taskMediaCacheReferences==null)continue;
+    const signature=JSON.stringify(list);if(record.taskMediaCacheReferences===signature)continue;
+    record.taskMediaCacheReferences=signature;taskMediaCacheCommand(record,{action:'retain-cache',references:list});
+  }
 }
 async function messagePlatform(accountId,action,input={}) {
   if(readOnlyInspection||quitting)throw new Error('检查或退出期间不执行消息任务');
@@ -453,7 +486,7 @@ async function messagePlatform(accountId,action,input={}) {
         if(cancelled||signal?.aborted||!current())return notSubmitted('cancelled-before-submit');
         if(chineseProhibited())return notSubmitted('chinese-prohibited');
         if(input.mediaList?.length)return executeTaskMedia({
-          input,chunks:request=>requireTaskMedia().submissionChunks(request),recordMediaProgress:input.recordMediaProgress,
+          input,chunks:request=>requireTaskMedia().submissionChunks(request),recordMediaProgress:input.recordMediaProgress,onTiming:value=>messageJobMetrics.record(value),
           invoke:payload=>{
             // finish has completed all native preparation/upload awaits here;
             // commit-item invokes the sender without an await after this check.
@@ -488,6 +521,7 @@ async function messagePlatform(accountId,action,input={}) {
   return result;
 }
 async function messageJobBinding(id,{signal}={}) {
+  const startedAt=performance.now();try{
   let account=accountById(id);
   if(account.isOff||nativeSubmits.pending(id))return {accountId:id,platform:account.platform,ready:false};
   let record=views.get(id);
@@ -504,6 +538,7 @@ async function messageJobBinding(id,{signal}={}) {
     await require('node:timers/promises').setTimeout(200,undefined,{signal});
   }
   return {accountId:id,platform:account.platform,ready:false};
+  }finally{messageJobMetrics.record({phase:'binding',durationMs:performance.now()-startedAt});}
 }
 async function resolveJobTargets(account,targets,binding,previousReferences={}) {
   const normalized=normalizeMessageTargets({platform:account.platform,targets});
@@ -933,7 +968,12 @@ const actions={
     return sendState();
   },
   getAIHistory:()=>structuredClone(store.state.aiHistory),
-  getMessageJobs:()=>{mediaLocalSync?.start();return messageJobs.snapshot();},
+  getMessageJobs:input=>{
+    if(Object.keys(input).some(key=>key!=='subscriptionId'))throw new Error('任务读取参数无效');
+    mediaLocalSync?.start();return Object.hasOwn(input,'subscriptionId')?messageJobProgress.subscribe(input.subscriptionId):messageJobProgress.read();
+  },
+  unsubscribeMessageJobs:input=>{if(Object.keys(input).length!==1||!Object.hasOwn(input,'subscriptionId'))throw new Error('任务进度退订参数无效');return messageJobProgress.unsubscribe(input.subscriptionId);},
+  getMessageJobMetrics:input=>{if(Object.keys(input).length)throw new Error('任务计时读取参数无效');return messageJobMetrics.snapshot();},
   openTaskMediaDraft:input=>requireTaskMedia().open(input),
   addTaskMedia:input=>requireTaskMedia().add(input),
   removeTaskMedia:input=>requireTaskMedia().remove(input),
@@ -1001,7 +1041,7 @@ const actions={
       if(account.platform!==job.platform||binding.ownerId!==job.ownerId)throw new Error('请在原任务登录身份下核对结果');
       return messageJobs.resolveUncertain(id,uid,submitted?'submitted':'not-submitted');
     }
-    const result=await messageJobs[command](...(command==='retryPersistence'?[]:command==='retryFailed'?[id,uid]:[id]));if(command==='remove'||command==='retryPersistence')taskMediaBridge?.collect();return result;
+    const result=await messageJobs[command](...(command==='retryPersistence'?[]:command==='retryFailed'?[id,uid]:[id]));if(command==='remove'||command==='retryPersistence')taskMediaBridge?.collect();return command==='retryPersistence'?messageJobProgress.read():result;
   },
   saveAIHistory:({messages})=>{const next=structuredClone(store.state);next.aiHistory=validateMessages(messages);store.commit(next);return {ok:true};},
   exportConfig:()=>exportConfiguration(),
@@ -1071,13 +1111,16 @@ app.whenReady().then(async()=>{
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   win.webContents.on('will-navigate',(event,url)=>{if (!isDesktopURL(url)) event.preventDefault();});
   let messageJobCount=0;
+  messageJobProgress=new MessageJobProgress({getSnapshot:()=>({...messageJobs.state,runtime:messageJobs.runtime()}),send:delta=>{if(win&&!win.isDestroyed())win.webContents.send('free:message-jobs',delta);}});
+  win.webContents.on('did-start-navigation',details=>{if(details.isMainFrame)messageJobProgress.close();});
+  win.webContents.on('render-process-gone',()=>messageJobProgress.close());
   messageJobs=new MessageJobs({file:path.join(dataDir,'message-jobs.json'),readOnly:readOnlyInspection,getBinding:messageJobBinding,supportsMedia:supportsTaskMedia,execute:async input=>{
     if(['whatsapp','telegram-k'].includes(input.platform)&&input.markPreparing()!==true)return{submitted:false,code:'cancelled-before-submit'};
     if(input.signal.aborted)return{submitted:false,code:'cancelled-before-submit'};
     if(input.platform==='telegram-k'&&!/^menu_-?[1-9]\d{0,15}$/.test(input.uid))return{submitted:false,code:'target-normalization-required'};
     const execute=()=>messagePlatform(input.accountId,'submit',{jobId:input.jobId,accountId:input.accountId,platform:input.platform,ownerId:input.ownerId,kind:input.kind,uid:input.uid,text:input.text,mediaList:input.mediaList,attemptId:input.attemptId,signal:input.signal,referencePhone:input.referencePhone,recordMediaProgress:input.recordMediaProgress,...(['whatsapp','telegram-k'].includes(input.platform)?{beforeCommit:input.beginSubmit}:{})});
-    return input.mediaList.length?scheduleTaskMedia(input.signal,execute):execute();
-  },onChange:snapshot=>{const removed=messageJobCount>snapshot.jobs.length;messageJobCount=snapshot.jobs.length;if(win&&!win.isDestroyed())win.webContents.send('free:message-jobs',snapshot);mediaLocalSync?.start(snapshot);if(removed)taskMediaBridge?.collect();}});
+    const startedAt=performance.now();try{return await (input.mediaList.length?scheduleTaskMedia(input.accountId,input.signal,execute,value=>messageJobMetrics.record(value)):execute());}finally{messageJobMetrics.record({phase:'target-total',durationMs:performance.now()-startedAt});}
+  },onStateChange:manager=>{const removed=messageJobCount>manager.state.jobs.length;messageJobCount=manager.state.jobs.length;messageJobProgress.publish();messageJobMetrics.setActive(!quitting&&(manager.active.size>0||mediaTransferTurns.size>0));mediaLocalSync?.start(manager.state);retainTaskMediaCaches(manager);if(removed)taskMediaBridge?.collect();}});
   if(!readOnlyInspection)await messageJobs.prepare();
   mediaLocalSync=new MediaLocalSync({views,getAccount:id=>store.state.accounts.find(account=>account.id===id),getSnapshot:()=>messageJobs.snapshot(),getJob:id=>messageJobs.state.jobs.find(job=>job.id===id),update:input=>messageJobs.updateMediaLocalState(input),binding:id=>messagePlatform(id,'binding'),
     query:(record,input)=>record.view.webContents.executeJavaScript('('+runTaskMediaPlatform.toString()+')('+JSON.stringify(input)+')'),isClosed:()=>quitting||readOnlyInspection||messageJobs.halted,onError:()=>recordDiagnostic('warn','media-local-sync-unavailable','','UNAVAILABLE')});

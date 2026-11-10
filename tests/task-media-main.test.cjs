@@ -3,13 +3,14 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const {TaskMediaStore}=require('../src/task-media-store.cjs');
 const {TaskMediaBridge}=require('../src/task-media-bridge.cjs');
 const {MessageJobs,distributeTargets}=require('../src/message-jobs.cjs');
+const {MessageJobProgress}=require('../src/message-job-progress.cjs');
 const {normalizeMessageTargets}=require('../src/message-platform.cjs');
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 const preparation=source.slice(source.indexOf('function requireTaskMedia('),source.indexOf('async function messagePlatform('));
 const resolver=source.slice(source.indexOf('async function resolveJobTargets('),source.indexOf('function diagnosticErrorCode('));
 const actions=source.slice(source.indexOf('  saveMessageJob:async '),source.indexOf('  saveAIHistory:'));
 assert.ok(preparation.includes('prepareTaskMediaInput')&&resolver.includes('resolveJobTargets')&&actions.includes('messageJobAction'));
-const dependencies=['taskMediaBridge','taskMediaError','messageJobs','messagePlatform','accountById','orderedBackgroundAccounts','views','normalizeMessageTargets','distributeTargets','nativeSubmits','quitting','require'];
+const dependencies=['taskMediaBridge','taskMediaError','messageJobs','messageJobProgress','messagePlatform','accountById','orderedBackgroundAccounts','views','normalizeMessageTargets','distributeTargets','nativeSubmits','quitting','require'];
 // Execute the actual main handlers in the same JS realm as MessageJobs so its
 // plain-object validation sees the production prototype, without booting Electron.
 const compileActions=vm.compileFunction(preparation+'\n'+resolver+'\nreturn {'+actions+'};',dependencies,{filename:'src/main.cjs:task-media-actions'});
@@ -26,6 +27,7 @@ function harness(t){
   const bindings=new Map(accounts.map((account,index)=>[account.id,{ready:true,ownerId:String(123+index),sessionId:account.id+':0:3'}]));
   const requests=[],writes=[],cleanupErrors=[];let intercept,fail=false;
   const jobs=new MessageJobs({file,execute:async()=>assert.fail('Media tests must never execute a native sender')});
+  const progress=new MessageJobProgress({getSnapshot:()=>({...jobs.state,runtime:jobs.runtime()}),send:()=>assert.fail('A closed media-action fixture must not receive UI progress')});jobs.onStateChange=()=>progress.publish();
   const persist=jobs.storage.save.bind(jobs.storage);jobs.storage.save=async value=>{if(fail)throw new Error('public job persistence failure');await persist(value);writes.push(structuredClone(value));};
   const accountById=id=>{const account=accounts.find(value=>value.id===id);if(!account)throw new Error('Unknown public fixture account');return account;};
   const bridge=new TaskMediaBridge({store:media,getAccount:accountById,getJobs:()=>jobs.snapshot(),selectFile:()=>nativeSource,onCleanupError:()=>cleanupErrors.push(true)});
@@ -36,11 +38,11 @@ function harness(t){
     else assert.fail('Main save/copy/remove must never invoke a native sender: '+action);
     return intercept?await intercept({id,action,input,value}):value;
   };
-  const scope={taskMediaBridge:bridge,taskMediaError:'Public media unavailable',messageJobs:jobs,messagePlatform,accountById,orderedBackgroundAccounts:platform=>accounts.filter(account=>account.platform===platform),views,normalizeMessageTargets,distributeTargets,nativeSubmits:{pending:()=>false},quitting:false,require};
+  const scope={taskMediaBridge:bridge,taskMediaError:'Public media unavailable',messageJobs:jobs,messageJobProgress:progress,messagePlatform,accountById,orderedBackgroundAccounts:platform=>accounts.filter(account=>account.platform===platform),views,normalizeMessageTargets,distributeTargets,nativeSubmits:{pending:()=>false},quitting:false,require};
   const handlers=compileActions(...dependencies.map(name=>scope[name]));
   t.after(async()=>{bridge.shutdown();await jobs.close();const resolved=path.resolve(root);assert.ok(resolved.startsWith(output+path.sep));fs.rmSync(resolved,{recursive:true,force:true});});
   const draft=async(accountId='a',jobId)=>{const opened=bridge.open({accountId,...(jobId?{jobId}:{})});await bridge.add({draftId:opened.draftId});return bridge.snapshot(opened.draftId);};
-  return{root,file,media,jobs,bridge,handlers,requests,writes,cleanupErrors,nativeSource,accounts,views,bindings,draft,setIntercept:value=>intercept=value,setFail:value=>fail=value,disk:()=>fs.existsSync(file)?fs.readFileSync(file):null};
+  return{root,file,media,jobs,progress,bridge,handlers,requests,writes,cleanupErrors,nativeSource,accounts,views,bindings,draft,setIntercept:value=>intercept=value,setFail:value=>fail=value,disk:()=>fs.existsSync(file)?fs.readFileSync(file):null};
 }
 
 async function operation(h,kind){
@@ -107,7 +109,7 @@ test('任务写失败保留draft与旧落盘，关闭草稿仍保留文件；恢
     await assert.rejects(work.run(),/public job persistence failure/);assert.equal(h.writes.length,writeCount);assert.deepEqual(h.jobs.snapshot().jobs,before);assert.deepEqual(h.disk(),disk);assert.equal(h.jobs.snapshot().runtime.halted,true);assert.deepEqual(h.media.references(work.draft.draftId),refs);assert.ok(h.bridge.contexts.has(work.draft.draftId));assert.deepEqual(fs.readFileSync(asset),png);assert.deepEqual(fs.readFileSync(h.nativeSource),png);
     h.bridge.close({draftId:work.draft.draftId});assert.equal(h.bridge.contexts.has(work.draft.draftId),false);assert.deepEqual(fs.readFileSync(asset),png);assert.equal(h.bridge.collect().skipped,'task-storage-unsettled');
     const orphan=await h.draft(),orphanAsset=h.media.assetPath(orphan.mediaList[0].assetId);h.bridge.close({draftId:orphan.draftId});assert.ok(fs.existsSync(orphanAsset));
-    h.setFail(false);await h.handlers.messageJobAction({command:'retryPersistence'});assert.equal(h.jobs.snapshot().runtime.halted,false);assert.equal(h.writes.length,writeCount+1);assert.deepEqual(fs.readFileSync(asset),png);assert.equal(fs.existsSync(orphanAsset),false);assert.ok(h.jobs.snapshot().jobs.every(job=>job.mediaList.length===refs.length));
+    h.setFail(false);const recovered=await h.handlers.messageJobAction({command:'retryPersistence'});assert.equal(recovered.revision,h.progress.revision);assert.ok(recovered.revision>0);assert.equal(recovered.runtime.halted,false);assert.deepEqual(recovered.jobs,h.jobs.snapshot().jobs);assert.equal(h.jobs.snapshot().runtime.halted,false);assert.equal(h.writes.length,writeCount+1);assert.deepEqual(fs.readFileSync(asset),png);assert.equal(fs.existsSync(orphanAsset),false);assert.ok(h.jobs.snapshot().jobs.every(job=>job.mediaList.length===refs.length));
     const saved=h.jobs.snapshot().jobs[0],reopened=h.bridge.open({accountId:saved.accountId,jobId:saved.id}),preview=h.bridge.resolvePreview(reopened.draftId,refs[0].assetId);assert.deepEqual(await streamBytes(preview.openStream()),png);h.bridge.close({draftId:reopened.draftId});assert.deepEqual(h.cleanupErrors,[]);
   });
 });
@@ -135,11 +137,12 @@ test('复制等待目标核对时源任务删除或改空附件，拒绝复制�
 });
 
 
-test('任务快照只在引用任务数量减少时回收资产，成员进度更新不扫描整库',()=>{
-  const callback=source.match(/onChange:(snapshot=>\{[^\n]+\})\}\);/);assert.ok(callback,'Production job observer must be present');
-  const calls=[],scope={messageJobCount:0,win:{isDestroyed:()=>false,webContents:{send:(channel,snapshot)=>calls.push(['send',snapshot.jobs.length])}},mediaLocalSync:{start:snapshot=>calls.push(['sync',snapshot.jobs.length])},taskMediaBridge:{collect:()=>calls.push(['gc'])}};
+test('生产任务observer只在引用任务数量减少时回收资产，成员进度更新不扫描整库',()=>{
+  const callback=source.match(/onStateChange:(manager=>\{[^\n]+\})\}\);/);assert.ok(callback,'Production lazy-state job observer must be present');
+  const calls=[],scope={messageJobCount:0,quitting:false,mediaTransferTurns:new Map(),messageJobProgress:{publish:()=>calls.push(['progress'])},messageJobMetrics:{setActive:value=>calls.push(['active',value])},retainTaskMediaCaches:manager=>calls.push(['retain',manager.state.jobs.length]),mediaLocalSync:{start:snapshot=>calls.push(['sync',snapshot.jobs.length])},taskMediaBridge:{collect:()=>calls.push(['gc'])}};
   const observe=vm.runInNewContext('('+callback[1]+')',scope);
-  observe({jobs:[{},{}]});observe({jobs:[{},{}]});assert.equal(calls.filter(call=>call[0]==='gc').length,0);
-  observe({jobs:[{}]});assert.equal(calls.filter(call=>call[0]==='gc').length,1);
-  observe({jobs:[]});assert.equal(calls.filter(call=>call[0]==='gc').length,2);
+  const manager=jobs=>({state:{jobs},active:new Map(),snapshot:()=>assert.fail('Observer must not clone the task state')});
+  observe(manager([{},{}]));observe(manager([{},{}]));assert.equal(calls.filter(call=>call[0]==='gc').length,0);
+  observe(manager([{}]));assert.equal(calls.filter(call=>call[0]==='gc').length,1);
+  observe(manager([]));assert.equal(calls.filter(call=>call[0]==='gc').length,2);assert.equal(calls.filter(call=>call[0]==='progress').length,4);assert.equal(calls.filter(call=>call[0]==='retain').length,4);
 });

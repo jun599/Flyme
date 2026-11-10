@@ -6,15 +6,16 @@ const {executeTaskMedia}=require('../src/task-media-submit.cjs');
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 const code=source.slice(source.indexOf('async function messagePlatform('),source.indexOf('function diagnosticErrorCode('));
 function harness({bindings=[{ready:true,ownerId:'123@c.us'}],isOff=false}={}){
-  const account={id:'a',platform:'whatsapp',isOff,translation:{outgoing:false,incoming:false,prohibitChinese:false}},record={starting:false,navigationRevision:1,view:{webContents:{isDestroyed:()=>false,isLoading:()=>false}}},calls=[],policies=new Map(),policyReads=[];
+  const account={id:'a',platform:'whatsapp',isOff,translation:{outgoing:false,incoming:false,prohibitChinese:false}},record={starting:false,navigationRevision:1,view:{webContents:{isDestroyed:()=>false,isLoading:()=>false}}},calls=[],policies=new Map(),policyReads=[],timings=[];
   const scope={readOnlyInspection:false,quitting:false,accountById:()=>account,views:new Map([['a',record]]),nativeSubmits:new NativeSubmitGuard(),runMessagePlatform:()=>{},store:{effectiveTranslation:(id,peer)=>{policyReads.push({id,peer});return policies.get(peer)||account.translation;}},prohibitsChinese,Date,JSON,require:name=>name==='node:crypto'?require('node:crypto'):{setTimeout:async(_ms,_value,{signal})=>{signal?.throwIfAborted();}},recordDiagnostic:()=>{},diagnosticErrorCode:()=> 'PUBLIC_TEST_FAILURE',getView:async()=>record};
+  Object.assign(scope,{performance,messageJobMetrics:{record:value=>timings.push(value)}});
   record.view.webContents.executeJavaScript=async()=>{calls.push('native');return bindings[Math.min(calls.length-1,bindings.length-1)];};
   vm.runInNewContext(code+'\nthis.binding=messageJobBinding;this.platform=messagePlatform;',scope);
-  return{scope,account,record,calls,policies,policyReads};
+  return{scope,account,record,calls,policies,policyReads,timings};
 }
 test('冷启动owner先出现也继续等待真实发送接口，不把未就绪永久判成绑定失败',async()=>{
   const h=harness({bindings:[{ready:false,ownerId:'123@c.us'},{ready:true,ownerId:'123@c.us'}]});
-  const result=await h.scope.binding('a');assert.equal(result.ready,true);assert.equal(result.ownerId,'123@c.us');assert.equal(h.calls.length,2);
+  const result=await h.scope.binding('a');assert.equal(result.ready,true);assert.equal(result.ownerId,'123@c.us');assert.equal(h.calls.length,2);assert.equal(h.timings.length,1);assert.equal(h.timings[0].phase,'binding');assert.ok(Number.isFinite(h.timings[0].durationMs)&&h.timings[0].durationMs>=0);
 });
 test('暂停账号和仍在真实原生提交中的账号均不重建网页或读绑定',async()=>{
   const h=harness({isOff:true});let opens=0;h.scope.getView=async()=>{opens++;return h.record;};h.scope.views.clear();

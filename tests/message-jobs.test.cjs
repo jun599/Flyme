@@ -221,6 +221,60 @@ test('同账号串行、其他账号可并行；重复tick不重复提交',async
   const releases=[];const h=harness({execute:()=>new Promise(resolve=>releases.push(resolve))});createStarted(h,input());createStarted(h,input());createStarted(h,input({accountId:'b'}));const first=h.manager.tick();await flush();assert.equal(h.calls.length,2);await h.manager.tick();assert.equal(h.calls.length,2);for(const resolve of releases)resolve({submitted:true});await first;h.manager.close();
 });
 
+test('同账号已到期任务每次只处理一个目标并公平轮转，不受新建任务插队',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const first=createStarted(h,input({targets:['first-1','first-2','first-3'],stepMin:0,stepMax:0}));
+  const second=createStarted(h,input({targets:['second-1','second-2','second-3'],stepMin:0,stepMax:0}));
+  await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.calls[0].jobId,second.id);
+  const third=createStarted(h,input({targets:['third-1','third-2','third-3'],stepMin:0,stepMax:0}));
+  await h.manager.tick();assert.equal(h.calls.length,2);assert.equal(h.calls[1].jobId,first.id);
+  for(let index=0;index<4;index++)await h.manager.tick();
+  assert.deepEqual(h.calls.map(request=>request.jobId),[second.id,first.id,second.id,third.id,first.id,second.id]);
+  assert.deepEqual(h.calls.filter(request=>request.jobId===first.id).map(request=>request.uid),['first-1','first-2']);
+});
+
+test('持续创建同账号新任务时，已有到期任务仍在有界轮次内取得下个目标',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const old=createStarted(h,input({targets:['old-1','old-2','old-3'],stepMin:0,stepMax:0}));
+  await h.manager.tick();
+  for(let index=0;index<6;index++){
+    createStarted(h,input({targets:['new-'+index],stepMin:0,stepMax:0}));
+    await h.manager.tick();
+  }
+  assert.deepEqual(h.calls.filter(request=>request.jobId===old.id).map(request=>request.uid),['old-1','old-2','old-3']);
+  assert.deepEqual(h.calls.map(request=>request.uid),['old-1','old-2','new-0','old-3','new-1','new-2','new-3']);
+});
+
+test('公平轮转保留每任务间隔、定时窗口和暂停停止阻塞条件',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const due=createStarted(h,input({targets:['due-1','due-2','due-3'],stepMin:10,stepMax:10}));
+  await h.manager.tick();assert.equal(h.job(due.id).nextRunAt,11000);
+  const scheduled=createStarted(h,input({kind:'cron',execTime:2000,outTime:5000,targets:['scheduled'],stepMin:0,stepMax:0}));
+  const expired=createStarted(h,input({kind:'cron',execTime:0,outTime:1500,targets:['expired'],stepMin:0,stepMax:0}));
+  const paused=h.manager.create(input({targets:['paused'],stepMin:0,stepMax:0}));
+  const stopped=createStarted(h,input({targets:['stopped'],stepMin:0,stepMax:0}));h.manager.stop(stopped.id);
+  const blocked=createStarted(h,input({accountId:'blocked-account',targets:['blocked'],stepMin:0,stepMax:0}));
+  h.manager.state.jobs.find(job=>job.id===blocked.id).status='blocked';
+  h.clock=2000;await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(expired.id).status,'outTime');
+  h.clock=2001;await h.manager.tick();assert.deepEqual(h.calls.map(request=>request.uid),['due-1','scheduled']);
+  h.clock=11000;await h.manager.tick();assert.deepEqual(h.calls.map(request=>request.uid),['due-1','scheduled','due-2']);
+  assert.equal(h.job(paused.id).status,'paused');assert.equal(h.job(stopped.id).status,'stopped');assert.equal(h.job(blocked.id).status,'blocked');
+});
+
+test('公平队列清理被移除的任务，跨账号仍独立并行且一个账号只有一个在途',async t=>{
+  const gates=[],h=harness({execute:()=>{const gate=deferred();gates.push(gate);return gate.promise;}});t.after(()=>{for(const gate of gates)gate.resolve({submitted:true});h.manager.close();});
+  const removed=h.manager.create(input({targets:['removed'],stepMin:0,stepMax:0}));
+  await h.manager.tick();h.manager.remove(removed.id);
+  const a=createStarted(h,input({targets:['a-1','a-2'],stepMin:0,stepMax:0}));
+  createStarted(h,input({targets:['a-new-1','a-new-2'],stepMin:0,stepMax:0}));
+  const b=createStarted(h,input({accountId:'b',targets:['b-1','b-2'],stepMin:0,stepMax:0}));
+  const work=h.manager.tick();await flush();assert.equal(h.calls.length,2);assert.deepEqual(new Set(h.calls.map(request=>request.accountId)),new Set(['a','b']));
+  await h.manager.tick();assert.equal(h.calls.length,2);for(const gate of gates)gate.resolve({submitted:true});await work;
+  const next=h.manager.tick();await flush();
+  assert.equal(h.calls.length,4);assert.equal(h.calls.filter(request=>request.jobId===a.id).length,1);assert.equal(h.calls.filter(request=>request.jobId===b.id).length,2);
+  for(const gate of gates)gate.resolve({submitted:true});await next;
+});
+
 test('重试失败成员不能在同账号其他成员仍提交时改变任务或取消当前成员',async()=>{
  const gate=deferred(),h=harness({execute:async request=>{if(request.uid==='one')return{submitted:false,code:'public-not-submitted'};request.markPreparing();await gate.promise;return{submitted:false,code:'public-not-submitted'};}}),job=createStarted(h,input({stepMin:0,stepMax:0}));let pending;
  try{await h.manager.tick();assert.equal(h.job(job.id).members[0].status,'fail');pending=h.manager.tick();await flush();assert.equal(h.calls.length,2);assert.equal(h.manager.active.has('a'),true);const before=h.manager.snapshot(),writes=h.writes.length;assert.throws(()=>h.manager.retryFailed(job.id,'one'),/当前提交尚未结束/);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);assert.equal(h.calls[1].signal.aborted,false);}
@@ -429,6 +483,26 @@ test('已保存通知清除本次pending，观察者重入的新保存不会被�
   h.manager.onChange=snapshot=>{seen++;assert.equal(h.manager.pendingCommit,null);assert.deepEqual(snapshot.jobs,h.saved.jobs);if(seen===1)second=h.manager.create(input({title:'Public observer next'}));};
   const first=h.manager.create(input({title:'Public observer first'}));h.held[0].resolve();await first;await flush();assert.ok(h.manager.pendingCommit);assert.equal(h.held.length,2);
   let flushed=false;const work=h.manager.flush().then(()=>{flushed=true;});await flush();assert.equal(flushed,false);h.held[1].resolve();await second;await work;assert.equal(seen,2);assert.equal(h.manager.snapshot().jobs.length,2);await h.manager.close();
+});
+
+test('轻量观察者只在持久成功后获得manager，不隐式生成快照且保留重入保存',async()=>{
+  let seen=0,snapshots=0,second;
+  const h=asyncStorageHarness({onStateChange:manager=>{
+    seen++;assert.equal(manager,h.manager);assert.equal(manager.pendingCommit,null);assert.deepEqual(manager.state.jobs,h.saved.jobs);assert.deepEqual(manager.runtime().activeAccountIds,[]);
+    if(seen===1)second=manager.create(input({title:'Public light observer next'}));
+  }});
+  const snapshot=h.manager.snapshot.bind(h.manager);h.manager.snapshot=()=>{snapshots++;return snapshot();};h.hold=true;
+  const first=h.manager.create(input({title:'Public light observer first'}));assert.equal(seen,0);h.held[0].resolve();await first;await flush();
+  assert.equal(seen,1);assert.equal(snapshots,0);assert.ok(h.manager.pendingCommit);assert.equal(h.held.length,2);
+  h.hold=false;h.held[1].resolve();await second;await h.manager.flush();assert.equal(seen,2);assert.equal(snapshots,0);
+  assert.equal(h.manager.snapshot().jobs.length,2);await h.manager.close();
+});
+
+test('旧onChange仍提供隔离快照，轻量观察者异常同样标记observer-failed',()=>{
+  const h=harness();h.manager.onChange=snapshot=>{snapshot.jobs[0].members[0].uid='observer-write';snapshot.runtime.activeAccountIds.push('observer-write');};
+  const created=h.manager.create(input());assert.equal(h.job(created.id).members[0].uid,'one');assert.deepEqual([...h.manager.active.keys()],[]);h.manager.close();
+  const light=harness();light.manager.onStateChange=()=>{throw Error('private observer details');};
+  const saved=light.manager.create(input());assert.equal(light.job(saved.id).status,'paused');assert.equal(light.manager.observerError,'observer-failed');assert.equal(JSON.stringify(light.saved).includes('private observer details'),false);light.manager.close();
 });
 
 test('sending落盘等待时暂停，在暂停也落盘前不调用执行器，成员保持waiting可继续',async()=>{

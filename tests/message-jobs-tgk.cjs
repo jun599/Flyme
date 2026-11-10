@@ -8,9 +8,9 @@ fs.mkdirSync(base,{recursive:true});
 const output=fs.mkdtempSync(path.join(base,'message-jobs-tgk-')),profile=path.join(output,'profile');
 fs.mkdirSync(profile);
 const fixtureURL='https://web.telegram.org/k',fixtureURLs=new Set([fixtureURL,fixtureURL+'/']),fixture=fs.readFileSync(path.join(__dirname,'fixtures','telegram-message-native.html'),'utf8');
-const sourceFiles=['src/main.cjs','src/core.cjs','src/preload.cjs','src/message-jobs.cjs','src/message-platform.cjs','src/native-submit-guard.cjs','src/renderer/message-jobs.js'];
+const sourceFiles=['src/main.cjs','src/core.cjs','src/preload.cjs','src/message-jobs.cjs','src/message-job-progress.cjs','src/message-platform.cjs','src/native-submit-guard.cjs','src/renderer/message-jobs.js','tests/fixtures/message-jobs-completion.cjs'];
 const sourceHashes=()=>Object.fromEntries(sourceFiles.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
-const beforeHashes=sourceHashes(),checks=[],snapshots=[],completedJobs=[],errors=[],blockedNetwork=[],launchedPids=[];
+const beforeHashes=sourceHashes(),checks=[],snapshots=[],completedJobs=[],errors=[],blockedNetwork=[],launchedPids=[],actionBoundaries=[];
 let app,page,guest,accountId,passed=false,error='',bootNumber=0,failureMetadata=[];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label='condition',timeout=25000){const end=Date.now()+timeout;let last;while(Date.now()<end){try{const value=await fn();if(value)return value;}catch(value){last=value;}await sleep(75);}throw new Error('TGK contract timeout: '+label,{cause:last});}
@@ -38,6 +38,19 @@ async function boot(){
   page=await app.firstWindow();page.setDefaultTimeout(15000);page.on('pageerror',value=>errors.push({boot:bootNumber,surface:'desktop',message:value.message}));
   await page.getByTestId('platform-demo').waitFor();
   assert.equal(path.resolve((await state()).runtime.dataDir),profile,'Production Store must use only the fresh test profile');
+  await app.evaluate((_electron,{root,profile})=>{const require=process.getBuiltinModule('module').createRequire(root+'/package.json');globalThis.__messageJobCompletion=require(root+'/tests/fixtures/message-jobs-completion.cjs').observeCompletedJobs(profile);},{root,profile});
+  await app.evaluate(({ipcMain},profile)=>{
+    const trace=globalThis.__tgkCommandBoundary={sequence:0,events:[]},original=ipcMain._invokeHandlers.get('free:invoke'),file=process.getBuiltinModule('path').join(profile,'message-jobs.json');
+    if(typeof original!=='function')throw Error('Production desktop invoke handler missing');
+    ipcMain._invokeHandlers.set('free:invoke',async function(event,action,input){
+      if(action!=='messageJobAction')return Reflect.apply(original,this,[event,action,input]);
+      const fields={id:input?.id,command:input?.command};trace.events.push({sequence:++trace.sequence,type:'command-start',...fields});
+      try{
+        const result=await Reflect.apply(original,this,[event,action,input]),durable=JSON.parse(process.getBuiltinModule('fs').readFileSync(file,'utf8')).jobs.find(job=>job.id===input.id);
+        trace.events.push({sequence:++trace.sequence,type:'command-complete',...fields,ok:true,resultStatus:result.status,durableStatus:durable?.status,durableMemberStatuses:durable?.members.map(member=>member.status)});return result;
+      }catch(error){trace.events.push({sequence:++trace.sequence,type:'command-complete',...fields,ok:false,error:String(error.message||error)});throw error;}
+    });
+  },profile);
   await page.evaluate(()=>{window.fixtureJobUpdates=[];free.onMessageJobs(snapshot=>window.fixtureJobUpdates.push(snapshot));});
 }
 async function attachGuest(){
@@ -80,12 +93,24 @@ async function save(title,text,{selected=['menu_456'],manual=''}={}){
   assert.equal(saved.status,'paused');assert.equal(saved.platform,'telegram-k');assert.equal(saved.ownerId,'123');
   return saved;
 }
-async function action(id,command){await page.locator('[data-job-id="'+id+'"][data-job-command="'+command+'"]').click();}
+async function action(id,command){
+  const began=await app.evaluate(()=>globalThis.__tgkCommandBoundary.sequence);
+  await page.locator('[data-job-id="'+id+'"][data-job-command="'+command+'"]').click();
+  const atClick=await app.evaluate(()=>structuredClone(globalThis.__tgkCommandBoundary));
+  // A Playwright click does not await the renderer's async event handler or the
+  // production worker's durable write. Observe that exact command's real ACK.
+  const completed=await until(()=>app.evaluate((_electron,{began,id,command})=>globalThis.__tgkCommandBoundary.events.find(event=>event.sequence>began&&event.type==='command-complete'&&event.id===id&&event.command===command),{began,id,command}),command+' production command ACK');
+  actionBoundaries.push({boot:bootNumber,id,command,began,sequenceAtClick:atClick.sequence,completedAtClick:atClick.events.some(event=>event.sequence>began&&event.type==='command-complete'&&event.id===id&&event.command===command),completed});
+  assert.equal(completed.ok,true,completed.error||command+' must succeed');
+  if(command==='pause'){assert.equal(completed.resultStatus,'paused');assert.equal(completed.durableStatus,'paused','pause ACK must already have reached the production durable file');}
+  return completed;
+}
 async function inactive(id,predicate,label){
   return until(async()=>{const value=await jobs(),item=value.jobs.find(entry=>entry.id===id);return !value.runtime.activeAccountIds.includes(accountId)&&predicate(item)?item:null;},label);
 }
 async function completedAndCleaned(id,label){
-  const terminal=await until(()=>page.evaluate(id=>fixtureJobUpdates.flatMap(snapshot=>snapshot.jobs).find(job=>job.id===id&&job.status==='complete'&&job.members.every(member=>member.status==='complete'&&member.submitted===true)),id),label+' confirmed terminal notification');
+  const observed=await until(()=>app.evaluate((_electron,id)=>{const value=globalThis.__messageJobCompletion;if(value.errors.length)throw Error(value.errors.join('\n'));return value.completed.get(id);},id),label+' durable terminal state'),terminal=observed.job;
+  assert.equal(observed.pendingCommit,false);assert.deepEqual(observed.durable,terminal,'completion must already have been acknowledged by the production durable writer');
   assert.equal(terminal.accountId,accountId);assert.equal(terminal.platform,'telegram-k');assert.equal(terminal.ownerId,'123');
   await until(async()=>{const value=await jobs();return !value.runtime.activeAccountIds.includes(accountId)&&!value.jobs.some(job=>job.id===id);},label+' successful history removed after native scope release');
   completedJobs.push({boot:bootNumber,job:terminal});return terminal;
@@ -160,8 +185,9 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   const prepareCount=(await snapshot()).sent.length,prepareGate=await hold('getAppConfig');
   await action(preparation.id,'start');await entered(prepareGate);
   const oldAttempt=(await job(preparation.id)).members[0].attemptId;assert.ok(oldAttempt);
-  await action(preparation.id,'pause');
-  assert.equal((await job(preparation.id)).status,'paused');
+  const preparationPause=await action(preparation.id,'pause'),pausedDuringPreparation=await job(preparation.id),heldPreparation=await snapshot(),durablePreparation=JSON.parse(fs.readFileSync(path.join(profile,'message-jobs.json'),'utf8')).jobs.find(value=>value.id===preparation.id);
+  assert.equal(pausedDuringPreparation.status,'paused');assert.equal(durablePreparation.status,'paused');assert.equal(heldPreparation.gates.find(value=>value.id===prepareGate).entered,true);assert.equal(heldPreparation.gates.find(value=>value.id===prepareGate).released,false,'getAppConfig remains held until the real pause ACK and durable state are checked');assert.equal(heldPreparation.sent.length,prepareCount,'no native send may precede the confirmed pause during preparation');
+  snapshots.push({label:'pause-command-ACK-durable-before-preparation-gate-release',boot:bootNumber,command:preparationPause,job:pausedDuringPreparation,durable:durablePreparation,fixture:heldPreparation});
   await release(prepareGate);
   const cancelled=await inactive(preparation.id,value=>value.status==='paused'&&value.members[0].status==='waiting','pause cancels preparation');
   assert.equal(cancelled.members[0].submitted,false);assert.equal(cancelled.members[0].reasonCode,'cancelled-before-submit');
@@ -228,7 +254,7 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
 })().catch(async value=>{error=value.stack||String(value);console.error(error);process.exitCode=1;try{failureMetadata=await ownPageMetadata();}catch(metadataError){failureMetadata=[{error:metadataError.message}];}}).finally(async()=>{
   try{if(guest&&!guest.isClosed())await record('finally');}catch{}
   try{await close();}catch(value){error+=(error?'\n':'')+'Close: '+(value.stack||value);passed=false;process.exitCode=1;}
-  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,errors,blockedNetwork,launchedPids,protectedPid:8624,profile,sourceHashes:beforeHashes,snapshots,completedJobs,failureMetadata,fixtureOnly:true,realDataTouched:false,originalExecuted:false,thirdPartyScriptExecuted:false,realMessageSent:false,externalApiCalled:false,realTelegramAccepted:false},null,2));
+  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,errors,blockedNetwork,launchedPids,protectedPid:8624,profile,sourceHashes:beforeHashes,snapshots,completedJobs,actionBoundaries,failureMetadata,fixtureOnly:true,realDataTouched:false,originalExecuted:false,thirdPartyScriptExecuted:false,realMessageSent:false,externalApiCalled:false,realTelegramAccepted:false},null,2));
   console.log(JSON.stringify({passed,checks,output}));
 });
 

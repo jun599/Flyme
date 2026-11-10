@@ -115,7 +115,7 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 | window | `{command:'minimize'|'maximize'|'close'|'restart'}` |
 | accountAction | `{command:'reloadAll'|'suspendAll'|'closeWindows'|'home'|'toggleTranslations'|'openLogDir',platform?,accountId?,ids?}`；reloadAll只刷新现存客体，suspendAll为暂停会话；closeWindows另见下述固定集合契约 |
 | clearTranslationCache | 无payload；取消语音任务并清 `voice-cache.json`、语音内存文字与自有语音结果，再清宿主文字内存、`translation-cache.json`及合法提示词sidecar，逐网页清自有文字译文。包含重启后尚未加载的sidecar；持久失败或文字网页回执失败须reject，不能假称全部清完。旧在途结果不得回写，保留平台消息、账号及登录目录 |
-| getMessageJobs / messageTargets | 无payload取本地任务快照 / `{accountId}`取固定平台reader当前允许的候选；后者只读不发送。TGK按实际槽位及页面/worker owner互证，返回ownerId/sessionId与已核权限的候选或明确失败 |
+| getMessageJobs / messageTargets | 无payload读带revision的本地快照；可传`{subscriptionId}`建立本次工具增量订阅 / `{accountId}`取固定平台reader当前允许的候选；后者只读不发送。TGK按实际槽位及页面/worker owner互证，返回ownerId/sessionId与已核权限的候选或明确失败 |
 | openTaskMediaDraft / addTaskMedia | `{accountId,jobId?}`建立独立草稿 / `{draftId}`由宿主原生选择器添加一项；不接收文件路径，返回媒体草稿快照，详见本地任务媒体契约 |
 | removeTaskMedia / closeTaskMediaDraft | `{draftId,itemId}`移除当前草稿项并返回快照 / `{draftId}`关闭并取消在途导入，返回`{closed:true}` |
 | saveMessageJob / updateMessageJob / copyMessageJob | 保存暂停意图 / `{id,...input}`编辑未执行任务 / `{id}`复制为新暂停任务；字段和绑定见下述消息任务契约 |
@@ -323,9 +323,11 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 
 ## 本地群发与定时任务
 
-这组接口仅可信桌面经`free:invoke`调用，客体网页没有保存/开始任务的IPC能力。`onMessageJobs`订阅`free:message-jobs`，公开的是本地任务完整快照及运行状态；任务正文/目标只用于已授权任务界面和执行，不写入分类诊断日志。
+这组接口仅可信桌面经`free:invoke`调用，客体网页没有保存/开始任务的IPC能力。任务正文/目标只用于已授权任务界面和执行，不写入分类诊断日志。2026-11-10 源码改为按群发工具生命周期订阅增量进度；旧安装包仍采用各自版本的合同。
 
-- `getMessageJobs()`返回`{version:1,jobs,runtime}`；runtime含started/closed/halted、storageError/observerError/schedulerError和activeAccountIds。
+- `getMessageJobs()`返回`{version:1,jobs,runtime,revision}`；runtime含started/closed/halted、storageError/observerError/schedulerError和activeAccountIds。`getMessageJobs({subscriptionId})`以非空、最多100字符的字母/数字/下划线/短横线token建立本次工具订阅，同时返回完整快照和token。渲染端先监听再读取，按revision丢弃迟到数据。
+- `onMessageJobs`随后接收`{subscriptionId,revision,jobs,removed,runtime}`，jobs只含变化任务，removed为删除ID。50ms内合并最新状态，渲染端按动画帧更新；不是逐状态审计流。关闭工具调用`unsubscribeMessageJobs({subscriptionId})`；只接受当前token，不让旧弹窗退订新弹窗。无订阅时不构造进度快照、不计时推送；调度、耐久写入与后台发送继续。桌面文档导航/进程退出清退订阅。
+- `getMessageJobMetrics()`只向可信桌面返回内存中的固定阶段耗时、缓存命中/读盘跳过/字节统计和主进程资源峰值，最多200条阶段样本；不记录正文、目标、路径或密钥。资源采样只在任务调度/实际媒体Promise在途时启用，进程重启清空，不构成服务端送达或真实平台网速证据。
 - `messageTargets({accountId})`调用固定原生reader，返回ready/ownerId/targets或明确能力失败；TGK另含sessionId。普通WA只列已加载、canSend明确true、未暂停/终止、非COMMUNITY的已确认会话；不冒称远端全部联系人。TGK按实际tab槽位、页面myId/唯一self及指定槽位worker owner互证；联系人菜单保留已加载history、非bot/777000的范围，群排broadcast/migrated，再核原生权限与费用条件。四个并发只读管线是本项目资源上限，不是Free或Telegram原值。
 - `saveMessageJob(input)`的允许字段为`accountId,kind,title,targets,messageList,mediaDraftId,mediaList,stepMin,stepMax,sendType,dailySend,specifiedDate,hours,minutes,outTime`；`mediaDraftId`与兼容旧调用的`mediaList`互斥，实际引用与草稿作用域见下节。platform/ownerId由宿主重读原账号绑定，网页/桌面表单不能自填owner绕过。kind为broadcast/cron；发送方式immediately/scheduled；周期once/everyDay。新任务固定paused，保存和复制均不发送。
 - `updateMessageJob({id,...input})`只允许原账号/平台/登录owner相同、未执行且无未明结果的任务；`copyMessageJob({id})`重验身份后复制为新暂停任务。普通WA/TGK保存、更新、复制均先完成下述原生目标解析；失败不新增任务、不部分覆盖原任务。
@@ -335,6 +337,10 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 2026-11-05 界面按实际任务状态显示命令：waiting 已授权，不再提供只会重置间隔的“继续”；paused／可恢复 blocked 才显示开始或继续，其他同账号任务在途／未明时可明确“加入等待队列”，不承诺立即发送。本任务 uncertain 必须先核对，native 在途期间不可删除或解除未明。retryFailed 还要求同账号无 active，且该成员没有已确认提交的附件回执；恢复成员为 waiting／任务 paused，仍需另行开始。retryPersistence 在耐久恢复 ACK 后重新 wake 已授权 waiting 队列，暂停与未明任务不会自动开始或重发。桌面每任务命令在途禁止重复提交，命令成功／列表读取失败分开显示，只读刷新不重复 mutation。
 
 任务仅支持普通WA及TGK；两种WA和TGK/Z的聊天/语音能力不等于四者都支持群发任务。边界为最多1000个任务、每任务10000个唯一目标/1000条候选文本、文本12000字符、间隔0–86400秒。普通WA先规范号码/菜单前缀及`s.whatsapp.net`，缺少模型的号码用固定`WAWebWidFactory.createWid`及`WAWebFindChatAction.findOrCreateLatestChat`解析，以原生返回的PN/LID及实际collection成员身份去重，不自行猜LID或拼假Chat。保存的`targetReferences`只保留用户号码或已可信引用；重启后恢复必须仍解析到同一canonical目标，号码换绑拒绝改投。TGK使用原生resolvePhone及peer/权限检查，新解析User不要求先有history。
+
+2026-11-10 调度续修：媒体按账号持有实际Promise，不再让一个账号的上传阻塞所有账号；不新增全局并发数或媒体总字节上限。同账号的到期任务按目标轮转，新任务追加队尾，仍核自己的间隔、时间窗口、暂停/未明状态和原生在途锁。取消或外层超时不会提前释放尚未settle的同账号原生工作。
+
+同任务、同账号网页的已校验不可变File可复用。宿主以资产元数据和文件stat身份生成不含路径的摘要，命中时跳过重复读盘/hash/base64/guest解码；每次仍stat复核，文件身份变化重新读取并校验。guest缓存还绑定owner/epoch/TGK槽位，只保存File及不可变解码元数据，不复用原生目标、准备结果或发送意图。每目标仍独立准备、禁止中文校验、耐久意图和逐项ACK；任务删除/媒体引用变化、导航或网页销毁释放相应缓存。内部`retain-cache/clear-cache`只由宿主调用，不新增网页桌面能力。
 
 主进程已按`supportsTaskMedia`启用下述有限媒体执行器；不支持的格式/旧引用仍在调用前明确`media-unsupported`，不静默丢附件仅发文字。菜单候选仍只列已载入的已确认集合，手输号码解析不是远端完整联系人枚举。
 

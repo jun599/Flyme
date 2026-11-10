@@ -129,3 +129,27 @@ test('拖入IPC仅接受可信桌面主frame，不注册到通用action分发',a
   const actions=source.slice(source.indexOf('const actions={'),source.indexOf('app.whenReady()'));
   assert.doesNotMatch(actions,/free:task-media-drop|addDroppedTaskMedia|addDropped:/);
 });
+
+async function submissionFixture(){
+  const h=fixture(),draft=h.bridge.open({accountId:'a'});await h.bridge.add({draftId:draft.draftId});const mediaList=h.store.references(draft.draftId),input={accountId:'a',jobId:'public-job',ownerId:'public-owner',uid:'public-target',attemptId:'public-attempt',mediaList,signal:new AbortController().signal};
+  h.jobs.push({id:input.jobId,accountId:input.accountId,ownerId:input.ownerId,platform:'whatsapp',status:'waitSending',mediaList,members:[{uid:input.uid,status:'sending',attemptId:input.attemptId}]});return{...h,input};
+}
+
+test('已验证guest File命中时反馈跳过读盘/hash，仍复核自有文件identity且不返回路径',async()=>{
+  const h=await submissionFixture();let reads=0;const chunks=h.store.submissionChunks.bind(h.store);
+  h.store.submissionChunks=async function*(...args){reads++;yield* chunks(...args);};
+  const first=h.bridge.submissionChunks(h.input),start=(await first.next()).value;assert.equal(start.kind,'start');assert.match(start.identity,/^[0-9a-f]{64}$/);assert.equal(JSON.stringify(start).includes(h.directory),false);
+  assert.equal((await first.next({reuse:true})).value.kind,'finish');assert.equal((await first.next()).done,true);assert.equal(reads,0);assert.equal(h.store.submitLeases.size,0);
+  const events=[];for await(const event of h.bridge.submissionChunks(h.input))events.push(event.kind);assert.deepEqual(events,['start','chunk','finish']);assert.equal(reads,1);assert.equal(h.store.submitLeases.size,0);
+});
+
+test('缓存反馈不能绕过文件变化、任务引用变化或取消，未再次读取字节',async()=>{
+  for(const changed of ['file','references','cancel']){
+    const h=await submissionFixture(),controller=new AbortController();h.input.signal=controller.signal;h.store.submissionChunks=async function*(){throw Error('Cache hit must not read bytes');};
+    const events=h.bridge.submissionChunks(h.input);await events.next();
+    if(changed==='file'){const file=h.store.assetPath(h.input.mediaList[0].assetId),bytes=Buffer.from(PNG);bytes[bytes.length-1]^=1;fs.writeFileSync(file,bytes);}
+    if(changed==='references')h.jobs[0].mediaList=[];
+    if(changed==='cancel')controller.abort();
+    await assert.rejects(events.next({reuse:true}),/发生变化|发送意图已变化/);assert.equal(h.store.submitLeases.size,0);
+  }
+});

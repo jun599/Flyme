@@ -236,6 +236,7 @@ const pageToken=crypto.randomUUID(),cache=new Map(),bindings=new Map();
 const labels={followedMember:'账号',phone:'号码',nickName:'昵称',remarks:'备注',sex:'性别',national:'国家',mail:'邮箱',label:'标签'};
 const originalNameSelector='[data-testid="cell-frame-title"] span[title], [data-testid="conversation-info-header-chat-title"], span[dir="auto"][title]';
 const namespace='data-free-contacts';
+const noteResizeObserver=new ResizeObserver(entries=>{for(const {target}of entries){const binding=bindings.get(target);if(binding)layoutBinding(binding);}});
 function element(tag,className,text) {const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node;}
 function owned(node) {node.setAttribute(namespace,'');return node;}
 function isolate(node,keyboard=true) {
@@ -264,7 +265,7 @@ function save(field,value,expected=contextKey()) {
 function resetBindings() {for(const binding of bindings.values())removeBinding(binding);bindings.clear();}
 function assertBinding(container,binding) {
   const refreshed=scan(),{native,anchor,wrapper}=binding;
-  if(!refreshed||snapshot?.ownerId!==binding.ownerId||bindings.get(container)!==binding||!container.isConnected||!wrapper.isConnected||wrapper.parentElement!==anchor||native.parentElement!==anchor||container.querySelector(originalNameSelector)!==native||!container.contains(wrapper))throw new Error('联系人备注行或登录账号已变化，旧编辑已失效，请重新编辑');
+  if(!refreshed||snapshot?.ownerId!==binding.ownerId||bindings.get(container)!==binding||!container.isConnected||!wrapper.isConnected||wrapper.parentElement!==container||native.parentElement!==anchor||container.querySelector(originalNameSelector)!==native||!container.contains(wrapper))throw new Error('联系人备注行或登录账号已变化，旧编辑已失效，请重新编辑');
 }
 function restoreInlineStyle(node,name,previous,expected) {
   if(node.style.getPropertyValue(name)!==expected||node.style.getPropertyPriority(name))return;
@@ -272,20 +273,45 @@ function restoreInlineStyle(node,name,previous,expected) {
 }
 function removeBinding(binding) {
   const {wrapper,native,anchor}=binding;
+  noteResizeObserver.unobserve(binding.container);
   if(binding.masked)restoreInlineStyle(native,'visibility',binding.visibility,'hidden');
   if(binding.padded)restoreInlineStyle(anchor,'padding-bottom',binding.padding,binding.appliedPadding);
+  for(const item of binding.layoutStyles)restoreInlineStyle(item.node,item.name,item.previous,item.applied);
   wrapper.remove();
 }
+function setLayoutStyle(binding,node,name,value) {
+  let item=binding.layoutStyles.find(item=>item.node===node&&item.name===name);
+  if(item&&(node.style.getPropertyValue(name)!==item.applied||node.style.getPropertyPriority(name)))return;
+  if(!item){item={node,name,previous:[node.style.getPropertyValue(name),node.style.getPropertyPriority(name)]};binding.layoutStyles.push(item);}
+  if(item.applied!==value)node.style.setProperty(name,value);
+  item.applied=value;
+}
 function layoutBinding(binding) {
-  const {wrapper,native,anchor,input}=binding;
-  if(!binding.padded){
-    const value=parseFloat(getComputedStyle(anchor).paddingBottom)||0;
-    binding.appliedPadding=(value+14)+'px';anchor.style.setProperty('padding-bottom',binding.appliedPadding);binding.padded=true;
+  const {container,wrapper,native,anchor,input,replacement,header}=binding;
+  const bounds=native.getBoundingClientRect(),area=container.getBoundingClientRect(),anchorBounds=anchor.getBoundingClientRect(),containerStyle=getComputedStyle(container),nativeStyle=getComputedStyle(native),anchorStyle=getComputedStyle(anchor);
+  const noteOffset=Math.max(bounds.bottom,anchorBounds.top+(parseFloat(anchorStyle.paddingTop)||0)+(parseFloat(anchorStyle.lineHeight)||native.offsetHeight))-bounds.top;
+  let right=area.right-(parseFloat(containerStyle.paddingRight)||0)-(container.clientLeft||0);
+  if(header){
+    let column=native;while(column.parentElement&&column.parentElement!==container)column=column.parentElement;
+    for(const sibling of container.children){
+      if(sibling===column||sibling===wrapper)continue;
+      const box=sibling.getBoundingClientRect();
+      if(box.width&&box.left>bounds.left)right=Math.min(right,box.left);
+    }
   }
-  wrapper.style.left=native.offsetLeft+'px';wrapper.style.top=native.offsetTop+'px';
-  const bounds=native.getBoundingClientRect(),parentBounds=anchor.getBoundingClientRect();
-  wrapper.style.width=Math.max(0,parentBounds.right-bounds.left)+'px';wrapper.style.height=native.offsetHeight+'px';
-  wrapper.style.font=getComputedStyle(native).font;input.style.top=native.offsetHeight+'px';
+  const width=Math.max(0,right-bounds.left)+'px',resized=wrapper.style.width!==width;
+  wrapper.style.left=(bounds.left-area.left-(container.clientLeft||0))+'px';wrapper.style.top=(bounds.top-area.top-(container.clientTop||0))+'px';
+  wrapper.style.width=width;wrapper.style.font=nativeStyle.font;
+  replacement.style.width=Math.max(0,Math.min(right,anchorBounds.right)-bounds.left)+'px';input.style.top=noteOffset+'px';
+  if(header&&(resized||binding.measuredValue!==input.value)){
+    input.style.height='0px';binding.noteHeight=Math.max(14,input.scrollHeight);input.style.height=binding.noteHeight+'px';binding.measuredValue=input.value;
+  }
+  const noteHeight=header?binding.noteHeight:14;
+  wrapper.style.height=(noteOffset+noteHeight)+'px';
+  if(!binding.padded||anchor.style.getPropertyValue('padding-bottom')===binding.appliedPadding&&!anchor.style.getPropertyPriority('padding-bottom')){
+    binding.appliedPadding=(binding.basePadding+noteHeight)+'px';anchor.style.setProperty('padding-bottom',binding.appliedPadding);binding.padded=true;
+  }
+  if(header)setLayoutStyle(binding,container,'min-height',(binding.headerHeight+Math.max(0,noteHeight-14))+'px');
 }
 function syncInline() {
   for(const binding of bindings.values()) {
@@ -307,18 +333,24 @@ function bindName(container,peerId) {
   if(!native||native.closest('['+namespace+']'))return;
   if(binding)return;
   const anchor=native.parentElement;if(!anchor)return;
-  const wrapper=owned(element('span','lw-mark-wrap')),input=element('input','lw-mark-ipt'),replacement=element('span');
-  input.dataset.uid=peerId;input.type='text';input.maxLength=200;input.placeholder=guestLabel('添加备注');input.setAttribute('aria-label',guestLabel('添加备注'));isolate(input,false);
-  wrapper.append(input,replacement);anchor.append(wrapper);
+  const header=container===document.querySelector('#main > header');
+  const wrapper=owned(element('span','lw-mark-wrap')),input=element(header?'textarea':'input','lw-mark-ipt'),replacement=element('span');
+  if(header){input.rows=1;wrapper.classList.add('lw-mark-header');}else input.type='text';
+  input.dataset.uid=peerId;input.maxLength=200;input.placeholder=guestLabel('添加备注');input.setAttribute('aria-label',guestLabel('添加备注'));isolate(input,false);
+  wrapper.append(input,replacement);container.append(wrapper);
   // React keeps ownership of its native title: do not move it into our node or
   // modify hidden. It must remain replaceable by its original parent.
-  binding={wrapper,native,anchor,input,replacement,peerId,ownerId:snapshot.ownerId,visibility:[native.style.getPropertyValue('visibility'),native.style.getPropertyPriority('visibility')],padding:[anchor.style.getPropertyValue('padding-bottom'),anchor.style.getPropertyPriority('padding-bottom')],masked:false,padded:false};bindings.set(container,binding);
+  binding={container,wrapper,native,anchor,input,replacement,header,noteHeight:14,headerHeight:container.getBoundingClientRect().height,layoutStyles:[],basePadding:parseFloat(getComputedStyle(anchor).paddingBottom)||0,peerId,ownerId:snapshot.ownerId,visibility:[native.style.getPropertyValue('visibility'),native.style.getPropertyPriority('visibility')],padding:[anchor.style.getPropertyValue('padding-bottom'),anchor.style.getPropertyPriority('padding-bottom')],masked:false,padded:false};bindings.set(container,binding);
+  if(getComputedStyle(container).position==='static')setLayoutStyle(binding,container,'position','relative');
+  if(header)setLayoutStyle(binding,container,'height','auto');
+  noteResizeObserver.observe(container);
   input.addEventListener('input',event=>{
     if(!event.isTrusted)return;
     try{assertBinding(container,binding);}catch(error){reportError(error);return;}
     const value=input.value.trim(),old=cache.get(peerId)||{nickName:'',remarks:''};cache.set(peerId,{...old,remarks:value});
     for(const other of bindings.values())if(other.peerId===peerId&&other.input!==input){other.input.value=value;other.input.title=value;}
     input.title=value;
+    for(const other of bindings.values())if(other.peerId===peerId)layoutBinding(other);
   });
   input.addEventListener('change',event=>{
     if(!event.isTrusted)return;
@@ -496,6 +528,7 @@ const CSS=`
 [data-free-contacts].lw-mark-wrap>span[hidden]{display:none}
 [data-free-contacts]>.lw-mark-ipt{position:absolute;width:100%;height:14px;border:none;outline:none;padding:0;background:transparent;color:red;font-size:12px;line-height:14px;display:block;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 [data-free-contacts]>.lw-mark-ipt{pointer-events:auto}
+[data-free-contacts].lw-mark-header>.lw-mark-ipt{resize:none;font-family:inherit;white-space:pre-wrap;overflow-wrap:anywhere;text-overflow:clip}
 [data-free-contacts].lw-contact-info-wrap{display:flex;color:#000!important;flex:none!important;width:300px;height:100%;overflow:auto;position:relative;z-index:200;background-color:#fff;padding:10px;box-sizing:border-box;flex-direction:column}
 .lw-contact-info-wrap[data-free-contacts] input{background-color:#fff!important;color:#000!important}
 .lw-contact-info-wrap[data-free-contacts] input::selection{background-color:rgb(40,180,149)!important}

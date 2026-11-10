@@ -74,9 +74,11 @@ class TaskMediaBridge {
     };
     current();
     for(let index=0;index<input.mediaList.length;index++){
-      const ref=input.mediaList[index];current();
-      yield{kind:'start',index,ref};
-      for await(const chunk of this.store.submissionChunks(ref,{signal:input.signal})){current();yield{kind:'chunk',index,chunk};}
+      const ref=input.mediaList[index];current();const identity=this.store.submissionIdentity(ref);
+      const reuse=yield{kind:'start',index,ref,identity};
+      current();
+      if(reuse?.reuse!==true)for await(const chunk of this.store.submissionChunks(ref,{signal:input.signal})){current();yield{kind:'chunk',index,chunk};}
+      if(this.store.submissionIdentity(ref)!==identity)throw new Error('媒体文件在准备期间发生变化，未开始上传');
       current();yield{kind:'finish',index,ref};
     }
   }

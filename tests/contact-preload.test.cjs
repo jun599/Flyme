@@ -35,7 +35,7 @@ function harness() {
   const spies={requests:[],received:[],errors:[],sideClosed:0};
   let resolve,reject;const request=new Promise((yes,no)=>{resolve=yes;reject=no;});
   class Storage{getItem(){return JSON.stringify(owner);}}
-  const sandbox={document,Storage,localStorage:new Storage(),window:{addEventListener(){}},getComputedStyle:node=>({paddingBottom:node.style.getPropertyValue('padding-bottom')||'0px',font:'16px sans-serif'}),crypto:{randomUUID:()=> 'contact-preload-unit-token'},require:name=>{assert.equal(name,'electron');return{ipcRenderer:{on:(channel,fn)=>callbacks.set(channel,fn),send(){}},contextBridge:{executeInMainWorld:({func})=>func()}};},setTimeout,clearTimeout,setInterval,clearInterval,spies,request};
+  const sandbox={document,Storage,localStorage:new Storage(),window:{addEventListener(){}},ResizeObserver:class{observe(){}unobserve(){}},getComputedStyle:node=>({paddingBottom:node.style.getPropertyValue('padding-bottom')||'0px',font:'16px sans-serif'}),crypto:{randomUUID:()=> 'contact-preload-unit-token'},require:name=>{assert.equal(name,'electron');return{ipcRenderer:{on:(channel,fn)=>callbacks.set(channel,fn),send(){}},contextBridge:{executeInMainWorld:({func})=>func()}};},setTimeout,clearTimeout,setInterval,clearInterval,spies,request};
   vm.createContext(sandbox);vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/whatsapp-contacts-preload.cjs'),'utf8'),sandbox);
   vm.runInContext(`active=true; snapshot={ownerId:'10001@c.us',current:{peerId:'20001@lid'}};
     invoke=(...args)=>{spies.requests.push(args);return args[0]==='read-visible'?Promise.resolve({}):request;};

@@ -9,12 +9,12 @@ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42
 const ref=(patch={})=>({id:randomUUID(),assetId:randomUUID(),name:'public.png',type:'image/png',size:png.length,sha256:createHash('sha256').update(png).digest('hex'),...patch});
 const deferred=()=>{let resolve;return{promise:new Promise(done=>resolve=done),get resolve(){return resolve;}};};
 function harness(platform='whatsapp',kind='cron'){
-  const calls=[],sends=[],events=new Map(),wid=(user,server='c.us')=>({user:String(user),server,_serialized:user+'@'+server}),target={id:wid(456),canSend:true,isSuspendedOrTerminated:()=>false,formattedTitle:'Public target'},collection={_models:[target]},socket={state:'CONNECTED',hasSynced:true,on(name,fn){const list=events.get(name)||[];list.push(fn);events.set(name,list);},off(name,fn){events.set(name,(events.get(name)||[]).filter(value=>value!==fn));}},pn=wid(123),lid=wid(124,'lid');
+  const calls=[],sends=[],requests=[],metrics={hashes:0,decodes:0,nativeFiles:[]},events=new Map(),wid=(user,server='c.us')=>({user:String(user),server,_serialized:user+'@'+server}),target={id:wid(456),canSend:true,isSuspendedOrTerminated:()=>false,formattedTitle:'Public target'},collection={_models:[target]},socket={state:'CONNECTED',hasSynced:true,on(name,fn){const list=events.get(name)||[];list.push(fn);events.set(name,list);},off(name,fn){events.set(name,(events.get(name)||[]).filter(value=>value!==fn));}},pn=wid(123),lid=wid(124,'lid');
   let owner='123@c.us',hook=async()=>{},resultMode='ok',sender='123',editReceipt=value=>value;
   class MsgKey{#wire;constructor({fromMe,remote,id,wire,self,participant}){this.fromMe=fromMe;this.remote=remote;this.id=id;if(self!==undefined)this.self=self;if(participant!==undefined)this.participant=participant;this.#wire=wire;}toString(){return this.#wire;}clone(){return new MsgKey({fromMe:this.fromMe,remote:this.remote,id:this.id,wire:this.#wire,self:this.self,participant:this.participant});}equals(other){return other instanceof MsgKey&&this.toString()===other.toString();}}
   const rawModule={async genOutgoingMsgData(chat,type){await hook('raw');const key=new MsgKey({wire:'true_'+chat.id._serialized+'_public-key',id:'public-key',fromMe:true,remote:chat.id});assert.equal(key._serialized,undefined);return{id:key,from:pn,to:chat.id,type};}},modules={
     WAWebChatCollection:{ChatCollection:collection},WAWebSocketModel:{Socket:socket},WAWebSendTextMsgChatAction:{async sendTextMsgToChat(){throw Error('Text fallback forbidden');}},WAWebUserPrefsMeUser:{getMaybeMePnUser(){return pn;},getMaybeMeLidUser(){return lid;}},WAWebMsgDataUtils:rawModule,WAWebMsgKey:MsgKey,
-    WAWebMediaOpaqueData:class MediaOpaqueData{static async createFromData(file,type){calls.push('opaque');await hook('opaque');return{file,type};}},WAWebPrepRawMedia:{prepRawMedia(opaque){calls.push('prep');return{async waitForPrep(){await hook('wait');return{type:'image'};}}}},WAWebSendMsgResultAction:{SendMsgResult:{OK:'OK'}},
+    WAWebMediaOpaqueData:class MediaOpaqueData{static async createFromData(file,type){calls.push('opaque');metrics.nativeFiles.push(file);await hook('opaque');return{file,type};}},WAWebPrepRawMedia:{prepRawMedia(opaque){calls.push('prep');return{async waitForPrep(){await hook('wait');return{type:'image'};}}}},WAWebSendMsgResultAction:{SendMsgResult:{OK:'OK'}},
     WAWebMediaPrepSendToChat:async function mediaPrepSendToChat({chat,prep,options}){calls.push('send');sends.push({chat,prep,options});await hook('send');options.onMsgKeyCreated(options.productMsgOptions.id.clone());if(resultMode==='reject')throw Error('Public unknown');if(resultMode==='error')return{messageSendResult:'ERROR_UNKNOWN'};return{messageSendResult:'OK',msg:{id:options.productMsgOptions.id.clone(),from:options.productMsgOptions.from,to:options.productMsgOptions.to}};}
   };
   const peers={123:{_:'user',id:123,pFlags:{self:true}},456:{_:'user',id:456,pFlags:{}}},root={myId:123,addEventListener(name,fn){const list=events.get(name)||[];list.push(fn);events.set(name,list);},removeEventListener(name,fn){events.set(name,(events.get(name)||[]).filter(value=>value!==fn));}},proxy={mirrors:{peers,messages:{}},getTabState(){return{accountNumber:1};},async invoke(channel,payload){
@@ -26,7 +26,7 @@ function harness(platform='whatsapp',kind='cron'){
     if(payload.method==='getRequirementToContact')return{_:'requirementToContactEmpty'};
     if(payload.method==='getStarsAmount')return 0;
     if(payload.method==='getAppConfig')return{};
-    if(payload.method==='uploadRichMessageMedia')return{type:'photo',photo:{_:'photo',id:'901',access_hash:'77',file_reference:new Uint8Array([1,2])}};
+    if(payload.method==='uploadRichMessageMedia'){metrics.nativeFiles.push(payload.args[0].sendFileDetails.file);return{type:'photo',photo:{_:'photo',id:'901',access_hash:'77',file_reference:new Uint8Array([1,2])}};}
     if(payload.method==='invokeApi'){
       sends.push(payload);const params=payload.args[1];if(resultMode==='reject')throw Error('Public unknown');if(resultMode==='error')return{};
       const peer=params.peer,peerId=peer._==='inputPeerChannel'?{_:'peerChannel',channel_id:peer.channel_id}:peer._==='inputPeerChat'?{_:'peerChat',chat_id:peer.chat_id}:{_:'peerUser',user_id:peer.user_id};
@@ -35,18 +35,19 @@ function harness(platform='whatsapp',kind='cron'){
     if(payload.method==='processUpdateMessage'){if(resultMode==='local-update-error')throw Error('Public local update failure');return;}
     throw Error('Unexpected native method '+payload.method);
   }};
-  const context=vm.createContext({window:{require(name){const mod=modules[name];if(!mod)throw Error('Missing '+name);return mod;},rootScope:root,apiManagerProxy:proxy},location:{origin:platform==='whatsapp'?'https://web.whatsapp.com':'https://web.telegram.org',pathname:'/k/'},Storage:{prototype:{getItem(){return owner;}}},localStorage:{},crypto:webcrypto,File,Blob,Uint8Array,Uint32Array,atob,setTimeout,clearTimeout,createImageBitmap:async()=>({width:1,height:1,close(){}})});
+  const crypto={subtle:{digest(...args){metrics.hashes++;return webcrypto.subtle.digest(...args);}},getRandomValues:value=>webcrypto.getRandomValues(value)};
+  const context=vm.createContext({window:{require(name){const mod=modules[name];if(!mod)throw Error('Missing '+name);return mod;},rootScope:root,apiManagerProxy:proxy},location:{origin:platform==='whatsapp'?'https://web.whatsapp.com':'https://web.telegram.org',pathname:'/k/'},Storage:{prototype:{getItem(){return owner;}}},localStorage:{},crypto,File,Blob,Uint8Array,Uint32Array,atob,setTimeout,clearTimeout,createImageBitmap:async()=>{metrics.decodes++;return{width:1,height:1,close(){}};}});
   const run=async(fn,input)=>{context.input={platform,...input};return JSON.parse(JSON.stringify(await vm.runInContext('('+fn.toString()+')(input)',context)));};
   const attemptId='public-media-attempt-123',ownerId=platform==='whatsapp'?'123@c.us':'123';
   const prepare=async(mediaList,uid=platform==='whatsapp'?'456@c.us':'menu_456',taskKind=kind)=>run(runMessagePlatform,{action:'prepare',operationId:attemptId,ownerId,uid,text:'Public final caption',mediaList,kind:taskKind});
-  const invoke=input=>run(runTaskMediaPlatform,{operationId:attemptId,ownerId,...input});
+  const invoke=input=>{requests.push(input);return run(runTaskMediaPlatform,{operationId:attemptId,ownerId,...input});};
   const input=(mediaList,uid=platform==='whatsapp'?'456@c.us':'menu_456')=>({accountId:'public-account',jobId:'public-job',attemptId,ownerId,platform,kind,uid,mediaList,signal:new AbortController().signal});
   const chunks=async function*(request){for(let index=0;index<request.mediaList.length;index++){yield{kind:'start',index,ref:request.mediaList[index]};yield{kind:'chunk',index,chunk:png};yield{kind:'finish',index,ref:request.mediaList[index]};}};
-  return{calls,sends,modules,root,peers,context,socket,prepare,invoke,input,chunks,attemptId,ownerId,setReceipt:value=>editReceipt=value,setHook:value=>hook=value,setMode:value=>resultMode=value,setOwner:value=>owner=value,setWorkerOwner:value=>sender=value,emit:event=>{for(const fn of events.get(event)||[])fn();},cancel:()=>run(runMessagePlatform,{action:'cancel',operationId:attemptId,ownerId})};
+  return{calls,sends,requests,metrics,modules,root,peers,context,socket,prepare,invoke,input,chunks,attemptId,ownerId,setReceipt:value=>editReceipt=value,setHook:value=>hook=value,setMode:value=>resultMode=value,setOwner:value=>owner=value,setWorkerOwner:value=>sender=value,emit:event=>{for(const fn of events.get(event)||[])fn();},cancel:()=>run(runMessagePlatform,{action:'cancel',operationId:attemptId,ownerId})};
 }
 
 function hostMediaHarness(platform,kind='cron',count=1){
-  const native=harness(platform,kind),media=Array.from({length:count},()=>ref()),progress=[],policyReads=[],requests=[];
+  const native=harness(platform,kind),media=Array.from({length:count},()=>ref()),progress=[],policyReads=[],requests=[],timings=[];
   const account={id:'a',platform,isOff:false,translation:{prohibitChinese:false,outgoing:false}};
   const record={navigationRevision:1,view:{webContents:{isDestroyed:()=>false,executeJavaScript:program=>{
     const prefix='('+runTaskMediaPlatform.toString()+')(';
@@ -56,12 +57,12 @@ function hostMediaHarness(platform,kind='cron',count=1){
   const {NativeSubmitGuard}=require('../src/native-submit-guard.cjs'),{prohibitsChinese}=require('../src/core.cjs');
   const scope={readOnlyInspection:false,quitting:false,accountById:()=>account,views:new Map([['a',record]]),nativeSubmits:new NativeSubmitGuard(),
     store:{effectiveTranslation:(id,peer)=>{policyReads.push({id,peer,enabled:account.translation.prohibitChinese});return account.translation;}},
-    prohibitsChinese,runMessagePlatform,runTaskMediaPlatform,executeTaskMedia:executeMedia,require,JSON,
+    prohibitsChinese,runMessagePlatform,runTaskMediaPlatform,executeTaskMedia:executeMedia,require,JSON,performance,messageJobMetrics:{record:value=>timings.push(value)},
     requireTaskMedia:()=>({submissionChunks:native.chunks}),recordDiagnostic(){},diagnosticErrorCode:()=> 'ISOLATED_NATIVE_MEDIA_FAILURE'};
   const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
   vm.runInNewContext(source.slice(source.indexOf('async function messagePlatform('),source.indexOf('function diagnosticErrorCode('))+';this.submit=messagePlatform;',scope);
   const controller=new AbortController();
-  return{native,account,record,progress,policyReads,requests,scope,controller,submit:(patch={})=>scope.submit('a','submit',{
+  return{native,account,record,progress,policyReads,requests,timings,scope,controller,submit:(patch={})=>scope.submit('a','submit',{
     platform,ownerId:native.ownerId,uid:platform==='whatsapp'?'456@c.us':'menu_456',text:'公开中文附言',mediaList:media,kind,
     attemptId:native.attemptId,signal:controller.signal,beforeCommit:()=>true,recordMediaProgress:receipt=>{progress.push(receipt);return true;},...patch
   })};
@@ -91,6 +92,7 @@ test('最终有效策略保留允许的中文和禁中文下非汉字发送，�
     const text=prohibitChinese?'Public allowed caption':'允许的中文附言',result=await h.submit({text});
     assert.equal(result.submitted,true);assert.equal(h.native.sends.length,1);assert.equal(platform==='whatsapp'?h.native.sends[0].options.caption:h.native.sends[0].args[1].message,text);
     assert.deepEqual(h.requests.map(value=>value.action),['allocate','append','finish','commit-item','release']);
+    assert.deepEqual(h.timings.map(value=>value.phase),['read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']);assert.ok(h.timings.every(value=>Number.isFinite(value.durationMs)&&value.durationMs>=0));
     if(platform==='whatsapp')assert.deepEqual(h.native.calls,['opaque','prep','send']);else assert.equal(h.native.calls.filter(value=>value==='uploadRichMessageMedia').length,1);
   }
 });
@@ -286,4 +288,95 @@ test('自有媒体提交流在最后hash失败时抛错；活动读取租约阻�
  const base=path.resolve('output/task-media-submit-units'),root=fs.mkdtempSync((fs.mkdirSync(base,{recursive:true}),path.join(base,'run-')));t.after(()=>{assert.ok(root.startsWith(base+path.sep));fs.rmSync(root,{recursive:true,force:true});});const source=path.join(root,'public.png');fs.writeFileSync(source,png);const store=new TaskMediaStore({directory:path.join(root,'media')}),draft=store.beginDraft({accountId:'public'});await store.importFile(draft.draftId,source);const refs=store.references(draft.draftId);store.close(draft.draftId);
  const generator=store.submissionChunks(refs[0]);assert.deepEqual((await generator.next()).value,png);assert.deepEqual(store.collect([]).removed,[]);await generator.return();assert.equal(store.submitLeases.size,0);
  const file=store.assetPath(refs[0].assetId),corrupt=Buffer.from(png);corrupt[corrupt.length-1]^=1;fs.writeFileSync(file,corrupt);await assert.rejects(async()=>{for await(const chunk of store.submissionChunks(refs[0]))assert.equal(chunk.length,png.length);},/摘要/);assert.equal(store.submitLeases.size,0);assert.deepEqual(store.collect([]).removed,[refs[0].assetId]);
+});
+
+function reusableChunks({identity='a'.repeat(64),read=()=>{}}={}){
+  return async function*(request){for(let index=0;index<request.mediaList.length;index++){
+    const feedback=yield{kind:'start',index,identity};
+    if(feedback?.reuse!==true){read();yield{kind:'chunk',index,chunk:png};}
+    yield{kind:'finish',index};
+  }};
+}
+const cacheSize=h=>vm.runInContext('window[Symbol.for(input.platform===\'whatsapp\'?\'free.rebuild.message.whatsapp.v2\':\'free.rebuild.message.telegram.v1\')].mediaFiles.size',h.context);
+
+test('同任务跨目标复用已验证File，不再传chunks/hash/解码，每目标仍各自原生prepare和commit',async()=>{
+  for(const platform of ['whatsapp','telegram-k']){
+    const h=harness(platform),media=[ref()],timings=[];let reads=0,ticks=0;const chunks=reusableChunks({read:()=>reads++}),options={chunks,invoke:h.invoke,beginSubmit:()=>true,onTiming:value=>timings.push(value),now:()=>ticks++};
+    await h.prepare(media);assert.equal((await executeTaskMedia({...options,input:h.input(media)})).submitted,true);
+    const firstRequestCount=h.requests.length;
+    const uid=platform==='whatsapp'?'789@c.us':'menu_789';
+    if(platform==='whatsapp'){const collection=h.modules.WAWebChatCollection.ChatCollection;collection._models.push({...collection._models[0],id:{user:'789',server:'c.us',_serialized:'789@c.us'}});}else h.peers[789]={_:'user',id:789,pFlags:{}};
+    await h.prepare(media,uid);assert.equal((await executeTaskMedia({...options,input:h.input(media,uid)})).submitted,true);
+    assert.deepEqual(h.requests.slice(firstRequestCount).map(value=>value.action),['allocate','finish','commit-item','release']);
+    assert.equal(reads,1);assert.equal(h.metrics.hashes,1);assert.equal(h.metrics.decodes,platform==='telegram-k'?1:0);assert.equal(h.metrics.nativeFiles.length,2);assert.equal(h.metrics.nativeFiles[0],h.metrics.nativeFiles[1]);assert.equal(h.sends.length,2);assert.equal(cacheSize(h),1);
+    if(platform==='whatsapp'){assert.equal(h.calls.filter(value=>value==='prep').length,2);assert.notEqual(h.sends[0].options.productMsgOptions,h.sends[1].options.productMsgOptions);}else assert.equal(h.calls.filter(value=>value==='uploadRichMessageMedia').length,2);
+    assert.deepEqual(timings.filter(value=>value.phase==='media-transfer').map(({cacheHit,bytes})=>({cacheHit,bytes})),[{cacheHit:false,bytes:png.length},{cacheHit:true,bytes:0}]);
+    assert.deepEqual(timings.filter(value=>value.phase==='read-verify').map(value=>value.readSkipped),[false,true]);
+    assert.deepEqual(timings.map(value=>value.phase),Array(2).fill(['read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']).flat());
+    assert.ok(timings.every(value=>Number.isFinite(value.durationMs)&&value.durationMs>=0));assert.equal(JSON.stringify(timings).includes(media[0].assetId),false);
+  }
+});
+
+test('文件身份、完整资产元数据、任务、登录epoch、TG账号槽与页面隔离缓存，clear释放复用引用',async()=>{
+  for(const platform of ['whatsapp','telegram-k'])for(const changed of ['identity','metadata','job','epoch','account','page','clear']){
+    if(changed==='account'&&platform==='whatsapp')continue;
+    let h=harness(platform),media=[ref()],reads=0;const options=()=>({input:h.input(media),chunks:reusableChunks({read:()=>reads++}),invoke:h.invoke,beginSubmit:()=>true});
+    await h.prepare(media);assert.equal((await executeTaskMedia(options())).submitted,true);
+    if(changed==='metadata')media=[{...media[0],name:'renamed.png'}];
+    if(changed==='epoch')h.emit(platform==='whatsapp'?'change:state':'account_switched');
+    if(changed==='account')h.context.window.apiManagerProxy.getTabState=()=>({accountNumber:2});
+    if(changed==='page')h=harness(platform);
+    if(changed==='clear'){assert.equal((await h.invoke({action:'clear-cache'})).cacheCleared,true);assert.equal(cacheSize(h),0);}
+    await h.prepare(media);const next=options();if(changed==='identity')next.chunks=reusableChunks({identity:'b'.repeat(64),read:()=>reads++});if(changed==='job')next.input.jobId='other-public-job';
+    assert.equal((await executeTaskMedia(next)).submitted,true,platform+' '+changed);assert.equal(reads,2,platform+' '+changed);
+  }
+});
+
+test('任务引用变更清缓存且阻止在途异步验证重新挂回已移除媒体，活动File由operation持有到release',async()=>{
+  for(const platform of ['whatsapp','telegram-k']){
+    const h=harness(platform),media=[ref()],input=h.input(media),gate=deferred(),entered=deferred();let reads=0;
+    const options={input,chunks:reusableChunks({read:()=>reads++}),invoke:h.invoke,beginSubmit:()=>true};
+    await h.prepare(media);await executeTaskMedia(options);assert.equal(cacheSize(h),1);
+    await h.invoke({action:'retain-cache',operationId:undefined,references:[{jobId:input.jobId,ownerId:input.ownerId,mediaList:media}]});assert.equal(cacheSize(h),1);
+    await h.invoke({action:'retain-cache',operationId:undefined,references:[{jobId:input.jobId,ownerId:'other-owner',mediaList:media}]});assert.equal(cacheSize(h),0);
+    await h.invoke({action:'retain-cache',references:[{jobId:input.jobId,ownerId:input.ownerId,mediaList:media}]});
+    await h.prepare(media);h.setHook(async stage=>{if(stage===(platform==='whatsapp'?'opaque':'uploadRichMessageMedia')){entered.resolve();await gate.promise;}});
+    const pending=executeTaskMedia(options);await entered.promise;assert.equal(cacheSize(h),1);
+    await h.invoke({action:'retain-cache',operationId:undefined,references:[]});assert.equal(cacheSize(h),0);gate.resolve();assert.equal((await pending).submitted,true);assert.equal(cacheSize(h),0);assert.equal(h.sends.length,2);
+    assert.equal(vm.runInContext('window[Symbol.for(input.platform===\'whatsapp\'?\'free.rebuild.message.whatsapp.v2\':\'free.rebuild.message.telegram.v1\')].operations.size',h.context),0);
+  }
+  const h=harness(),media=[ref()],input=h.input(media),gate=deferred(),entered=deferred(),digest=h.context.crypto.subtle.digest;
+  h.context.crypto.subtle.digest=async(...args)=>{entered.resolve();await gate.promise;return digest(...args);};await h.prepare(media);
+  const pending=executeTaskMedia({input,chunks:reusableChunks(),invoke:h.invoke,beginSubmit:()=>true});await entered.promise;
+  await h.invoke({action:'retain-cache',operationId:undefined,references:[]});gate.resolve();assert.equal((await pending).submitted,true);assert.equal(cacheSize(h),0);assert.equal(h.sends.length,1);
+});
+
+test('缓存命中后仍校验当前登录、原生契约并保留耐久ACK，诊断回调失败不能诱导重发',async()=>{
+  const h=harness(),media=[ref()],chunks=reusableChunks();await h.prepare(media);await executeTaskMedia({input:h.input(media),chunks,invoke:h.invoke,beginSubmit:()=>true});
+  await h.prepare(media);delete h.modules.WAWebMediaOpaqueData.createFromData;let begun=0;
+  const denied=await executeTaskMedia({input:h.input(media),chunks,invoke:h.invoke,beginSubmit:()=>{begun++;return true;},onTiming(){throw Error('Public diagnostics unavailable');}});
+  assert.equal(denied.code,'native-media-contract-unavailable');assert.equal(begun,0);assert.equal(h.sends.length,1);assert.equal(h.metrics.hashes,1);
+  const safe=harness(),progress=[];await safe.prepare(media);const result=await executeTaskMedia({input:safe.input(media),chunks,invoke:safe.invoke,beginSubmit:()=>true,recordMediaProgress:receipt=>{progress.push(receipt.status);return true;},onTiming(){throw Error('Public diagnostics unavailable');}});
+  assert.equal(result.submitted,true);assert.deepEqual(progress,['uncertain','submitted']);assert.equal(safe.sends.length,1);
+});
+
+test('缓存管理动作限已确认平台origin，非法identity和缺失operation不读取字节或发送',async()=>{
+  const h=harness(),media=[ref()];await h.prepare(media);
+  assert.equal((await h.invoke({action:'allocate',index:0,jobId:'public-job',identity:'bad'})).code,'invalid-media-identity');
+  assert.equal((await h.invoke({action:'allocate',index:0,jobId:'public-job',identity:'a'.repeat(64),operationId:undefined})).code,'invalid-media-operation');
+  assert.equal((await h.invoke({action:'retain-cache',references:[{jobId:'public-job',ownerId:'public-owner',mediaList:null}]})).code,'invalid-media-references');
+  h.context.location.origin='https://public.invalid';assert.equal((await h.invoke({action:'clear-cache',operationId:undefined})).code,'platform-origin-unconfirmed');assert.equal(h.sends.length,0);
+});
+
+test('真实媒体库与bridge联动复用仅流读一次，缓存后的同大小文件篡改在下次原生准备前阻断',async t=>{
+  const base=path.resolve('output/task-media-reuse-units');fs.mkdirSync(base,{recursive:true});const root=fs.mkdtempSync(path.join(base,'public-'));
+  t.after(()=>{assert.ok(root.startsWith(base+path.sep));fs.rmSync(root,{recursive:true,force:true});});
+  const source=path.join(root,'public.png');fs.writeFileSync(source,png);const store=new TaskMediaStore({directory:path.join(root,'owned')}),draft=store.beginDraft({accountId:'public-account'});await store.importFile(draft.draftId,source);
+  const {TaskMediaBridge}=require('../src/task-media-bridge.cjs'),h=harness(),media=store.references(draft.draftId),input=h.input(media),job={id:input.jobId,accountId:input.accountId,platform:input.platform,ownerId:input.ownerId,status:'waitSending',mediaList:media,members:[{uid:input.uid,status:'sending',attemptId:input.attemptId}]};
+  const bridge=new TaskMediaBridge({store,getAccount:id=>({id,platform:input.platform}),getJobs:()=>({jobs:[job]})}),stream=store.submissionChunks.bind(store);let reads=0;
+  store.submissionChunks=async function*(...args){reads++;yield* stream(...args);};const options={input,chunks:request=>bridge.submissionChunks(request),invoke:h.invoke,beginSubmit:()=>true};
+  for(let target=0;target<2;target++){await h.prepare(media);assert.equal((await executeTaskMedia(options)).submitted,true);}
+  assert.equal(reads,1);assert.equal(h.metrics.hashes,1);assert.equal(h.requests.filter(value=>value.action==='append').length,1);assert.equal(h.sends.length,2);
+  const corrupted=Buffer.from(png);corrupted[corrupted.length-1]^=1;fs.writeFileSync(store.assetPath(media[0].assetId),corrupted);await h.prepare(media);
+  const denied=await executeTaskMedia(options);assert.equal(denied.code,'media-transfer-failed');assert.equal(denied.state,'not-submitted');assert.equal(denied.uncertain,undefined);assert.equal(reads,2);assert.equal(h.sends.length,2);assert.equal(h.metrics.hashes,1);assert.equal(cacheSize(h),0);assert.equal(store.submitLeases.size,0);
 });

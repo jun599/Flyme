@@ -12,9 +12,31 @@ async function runTaskMediaPlatform(input) {
   const own=(object,key)=>object&&(typeof object==='object'||typeof object==='function')?Object.getOwnPropertyDescriptor(object,key):undefined;
   const read=(object,key)=>{for(let at=object,n=0;at&&n<8;at=Object.getPrototypeOf(at),n++){const d=own(at,key);if(d)return Object.hasOwn(d,'value')?d.value:typeof d.get==='function'?Reflect.apply(d.get,object,[]):undefined;}};
   const denied=code=>({ready:false,submitted:false,state:'not-submitted',code});
-  if(!input||!['allocate','append','finish','commit-item','release','sync-status'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform)||typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId))return denied('invalid-media-operation');
+  if(!input||!['allocate','append','finish','commit-item','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
   if(input.platform==='whatsapp'?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!/^\/k(?:\/|$)/.test(location.pathname))return denied('platform-origin-unconfirmed');
-  const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1'),state=own(window,slot)?.value,operation=state?.operations.get(input.operationId);
+  const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1'),state=own(window,slot)?.value;
+  const types=['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm'];
+  const validMedia=ref=>ref&&types.includes(ref.type)&&Number.isSafeInteger(ref.size)&&ref.size>=1&&ref.size<=100*1024*1024&&typeof ref.name==='string'&&ref.name.length>0&&ref.name.length<=255&&!/[\0-\x1f/\\]/.test(ref.name)&&typeof ref.sha256==='string'&&/^[0-9a-f]{64}$/.test(ref.sha256)&&typeof ref.assetId==='string';
+  const mediaKey=ref=>JSON.stringify([ref.assetId,ref.name,ref.type,ref.size,ref.sha256]);
+  const identifier=value=>typeof value==='string'&&value.length>0&&value.length<=200&&!/[\0-\x1f]/.test(value);
+  if(input.action==='clear-cache'){
+    state?.mediaFiles?.clear();
+    for(const operation of state?.operations.values()||[])if(operation.transfer)operation.transfer.cache=null;
+    return{ready:true,submitted:false,cacheCleared:true};
+  }
+  if(input.action==='retain-cache'){
+    if(!Array.isArray(input.references)||input.references.length>1000||input.references.some(value=>!value||!identifier(value.jobId)||!identifier(value.ownerId)||!Array.isArray(value.mediaList)||value.mediaList.length>50))return denied('invalid-media-references');
+    if(!state)return{ready:true,submitted:false,cacheRetained:true};
+    const references=new Map(input.references.map(value=>[value.jobId,{ownerId:value.ownerId,keys:new Set(value.mediaList.filter(validMedia).map(mediaKey))}]));
+    const retained=value=>{const job=references.get(value.jobId);return job?.ownerId===value.ownerId&&job.keys.has(value.refKey);};
+    for(const [key,value]of state.mediaFiles||[])if(!retained(value))state.mediaFiles.delete(key);
+    // Removing a task reference releases the reusable cache immediately. An
+    // active native preparation owns its File until that operation releases.
+    for(const operation of state.operations.values())if(operation.transfer?.cache&&!retained(operation.transfer.cache))operation.transfer.cache=null;
+    state.mediaFileReferences=references;return{ready:true,submitted:false,cacheRetained:true};
+  }
+  if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId))return denied('invalid-media-operation');
+  const operation=state?.operations.get(input.operationId);
   if(input.action==='sync-status'){
     const updates=state?.localUpdates;if(!(updates instanceof Map))return{ready:true,submitted:false,updates:[]};
     return{ready:true,submitted:false,updates:[...updates.values()].filter(value=>value.ownerId===input.ownerId&&value.operationId===input.operationId).map(value=>({id:value.id,index:value.index,state:value.state}))};
@@ -27,11 +49,20 @@ async function runTaskMediaPlatform(input) {
   const current=(allowCancelled=false)=>operation.current(allowCancelled)&&state.operations.get(input.operationId)===operation;
   if(!current())return denied('login-session-changed');
   if(!Array.isArray(operation.mediaList)||!operation.mediaList.length||operation.mediaList.length>50||!Number.isSafeInteger(input.index)||input.index<0||input.index>=operation.mediaList.length||(operation.mediaCursor??0)!==input.index)return denied('media-order-unconfirmed');
-  const ref=operation.mediaList[input.index],types=['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm'];
-  if(!ref||!types.includes(ref.type)||!Number.isSafeInteger(ref.size)||ref.size<1||ref.size>100*1024*1024||typeof ref.name!=='string'||!ref.name||ref.name.length>255||/[\0-\x1f/\\]/.test(ref.name)||typeof ref.sha256!=='string'||!/^[0-9a-f]{64}$/.test(ref.sha256)||typeof ref.assetId!=='string')return denied('media-format-unavailable');
+  const ref=operation.mediaList[input.index];
+  if(!validMedia(ref))return denied('media-format-unavailable');
   if(input.action==='allocate'){
     if(operation.transfer||operation.mediaActive)return denied('media-transfer-pending');
-    operation.transfer={index:input.index,ref,bytes:0,chunks:[],file:null,metadata:null};return{ready:true,allocated:true,submitted:false};
+    if(input.identity!==undefined&&(typeof input.identity!=='string'||!/^[0-9a-f]{64}$/.test(input.identity)||!identifier(input.jobId)))return denied('invalid-media-identity');
+    if(state.mediaFileOwner!==operation.ownerId||state.mediaFileEpoch!==state.epoch||state.mediaFileAccount!==operation.accountNumber){
+      state.mediaFiles=new Map();state.mediaFileOwner=operation.ownerId;state.mediaFileEpoch=state.epoch;state.mediaFileAccount=operation.accountNumber;
+    }
+    const refKey=mediaKey(ref),retained=state.mediaFileReferences?.get(input.jobId);
+    const cache=input.identity!==undefined&&(!state.mediaFileReferences||retained?.ownerId===operation.ownerId&&retained.keys.has(refKey))?{jobId:input.jobId,ownerId:operation.ownerId,refKey,identity:input.identity,key:JSON.stringify([input.jobId,refKey,input.identity])}:null;
+    if(cache)for(const [key,value]of state.mediaFiles)if(value.jobId===cache.jobId&&value.refKey===refKey&&value.identity!==cache.identity)state.mediaFiles.delete(key);
+    const cached=cache&&state.mediaFiles.get(cache.key);
+    operation.transfer={index:input.index,ref,cache,bytes:cached?ref.size:0,chunks:[],file:cached?.file??null,metadata:cached?.metadata??null};
+    return{ready:true,allocated:true,submitted:false,cachedFile:!!cached};
   }
   const transfer=operation.transfer;
   if(operation.mediaActive)return{ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
@@ -44,12 +75,15 @@ async function runTaskMediaPlatform(input) {
     transfer.bytes+=decoded.length;transfer.chunks.push(decoded);return{ready:true,appended:true,submitted:false};
   }
   if(input.action==='finish'){
-    if(transfer.file||transfer.bytes!==ref.size||!current())return denied('media-size-unconfirmed');
+    if(transfer.finished||transfer.bytes!==ref.size||!current())return denied('media-size-unconfirmed');
     try{
-      const file=new File(transfer.chunks,ref.name,{type:ref.type}),digest=await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
-      if(!current()||operation.transfer!==transfer)return denied('login-session-changed');
-      const sha256=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
-      if(sha256!==ref.sha256)return denied('media-digest-unconfirmed');
+      const file=transfer.file??new File(transfer.chunks,ref.name,{type:ref.type});
+      if(!transfer.file){
+        const digest=await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
+        if(!current()||operation.transfer!==transfer)return denied('login-session-changed');
+        const sha256=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+        if(sha256!==ref.sha256)return denied('media-digest-unconfirmed');
+      }
       if(input.platform==='whatsapp'){
         // Missing exports are a proven local preflight failure, before the
         // durable/native handoff. Do not mislabel these as an unknown send.
@@ -59,8 +93,8 @@ async function runTaskMediaPlatform(input) {
           transfer.contract={prefs,getPn,getLid,rawModule,raw,opaque,create,prepModule,prepRaw,send,resultKinds,keyClass,keyPrototype,keyToString};
         }catch{return denied('native-media-contract-unavailable');}
       }else if(typeof operation.manager!=='function'||!operation.inputPeer)return denied('native-media-contract-unavailable');
-      let metadata;
-      if(input.platform==='telegram-k'){
+      let metadata=transfer.metadata;
+      if(input.platform==='telegram-k'&&!metadata){
         if(ref.type.startsWith('image/')){const bitmap=await createImageBitmap(file);try{metadata={width:bitmap.width,height:bitmap.height};}finally{bitmap.close();}}
         else{
           const video=document.createElement('video'),url=URL.createObjectURL(file);
@@ -70,7 +104,8 @@ async function runTaskMediaPlatform(input) {
         if(!metadata||!Number.isSafeInteger(metadata.width)||metadata.width<1||metadata.width>32768||!Number.isSafeInteger(metadata.height)||metadata.height<1||metadata.height>32768||metadata.duration!==undefined&&(!Number.isSafeInteger(metadata.duration)||metadata.duration<0))return denied('media-metadata-unconfirmed');
       }
       if(!current()||operation.transfer!==transfer)return denied('login-session-changed');
-      transfer.chunks=[];transfer.file=file;transfer.metadata=metadata;operation.preparedAt=Date.now();
+      transfer.chunks=[];transfer.file=file;transfer.metadata=metadata&&Object.freeze(metadata);transfer.finished=true;operation.preparedAt=Date.now();
+      if(transfer.cache)state.mediaFiles.set(transfer.cache.key,{...transfer.cache,file,metadata:transfer.metadata});
     }catch{return denied('media-decode-unavailable');}
   }
   if(!transfer.file||!current())return denied('media-transfer-unavailable');
@@ -174,33 +209,58 @@ async function runTaskMediaPlatform(input) {
   finally{delete operation.cancelNativeUpload;operation.mediaActive=false;}
 }
 
-async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProgress,current=()=>true}={}) {
-  const receipts=[];let entered=false,submitted=0;
+async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProgress,current=()=>true,onTiming,now=()=>performance.now()}={}) {
+  const receipts=[];let entered=false,submitted=0,iterator,exhausted=false,feedback,readVerifyMs=0,transferMs=0,cacheHit=false,bytes=0;
   const stopped=code=>({submitted:false,...(entered?{uncertain:true}:{state:'not-submitted'}),code,mediaSubmitted:submitted,receipts});
   const active=()=>!input.signal?.aborted&&current();
+  const report=(phase,index,durationMs,extra={})=>{
+    // Diagnostics cannot erase a durable receipt or prevent its persistence.
+    try{onTiming?.({phase,index,durationMs:Math.max(0,durationMs),...extra});}catch{}
+  };
+  const timing=(phase,index,started,extra={})=>report(phase,index,now()-started,extra);
+  const timed=async(phase,index,work)=>{const started=now();try{return await work();}finally{timing(phase,index,started);}};
   try{
     if(!supportsTaskMedia(input.platform,input.mediaList))return stopped('media-format-unavailable');
     if(typeof recordMediaProgress!=='function')return stopped('media-progress-storage-unavailable');
-    for await(const event of chunks(input)){
-      if(!active())return stopped('cancelled-before-submit');
-      const base={operationId:input.attemptId,ownerId:input.ownerId,index:event.index};let result;
-      if(event.kind==='start')result=await invoke({...base,action:'allocate'});
-      else if(event.kind==='chunk')result=await invoke({...base,action:'append',base64:event.chunk.toString('base64')});
-      else if(event.kind==='finish'){
-        result=await invoke({...base,action:'finish'});
-        if(result?.ready!==true||result.itemPrepared!==true||!active())return stopped(result?.code||'native-media-preparation-unconfirmed');
-        if(!entered&&(typeof beginSubmit!=='function'||await beginSubmit()!==true))return stopped('cancelled-before-submit');
+    iterator=chunks(input)[Symbol.asyncIterator]();
+    try{
+      while(true){
+        const readStarted=now(),next=await iterator.next(feedback),readMs=now()-readStarted;feedback=undefined;
+        if(next.done){exhausted=true;break;}
+        const event=next.value;
         if(!active())return stopped('cancelled-before-submit');
-        if(await recordMediaProgress({index:event.index,assetId:input.mediaList[event.index].assetId,status:'uncertain'})!==true)return stopped('media-progress-storage-unavailable');
-        if(!active())return stopped('cancelled-before-submit');
-        entered=true;
-        result=await invoke({...base,action:'commit-item'});
-        if(Array.isArray(result?.receipts))receipts.push(...result.receipts);
-        if(result?.submitted===true&&result.mediaSubmitted===1)submitted++;
-        if(Array.isArray(result?.receipts))for(const receipt of result.receipts)if(await recordMediaProgress(receipt)!==true)return stopped('media-progress-storage-unavailable');
-        if(result?.submitted!==true||result.uncertain||result.mediaSubmitted!==1)return stopped(result?.code||'native-media-result-unconfirmed');
-      }else return stopped('media-transfer-unconfirmed');
-      if(result?.ready!==true)return stopped(result?.code||'media-transfer-unconfirmed');
+        const base={operationId:input.attemptId,ownerId:input.ownerId,index:event.index};let result;
+        if(event.kind==='start'){
+          readVerifyMs=readMs;transferMs=0;bytes=0;const transferStarted=now();
+          result=await invoke({...base,action:'allocate',jobId:input.jobId,...(event.identity===undefined?{}:{identity:event.identity})});
+          transferMs+=now()-transferStarted;
+          cacheHit=result?.cachedFile===true;feedback={reuse:cacheHit};
+        }else if(event.kind==='chunk'){
+          readVerifyMs+=readMs;const transferStarted=now();
+          bytes+=event.chunk.length;result=await invoke({...base,action:'append',base64:event.chunk.toString('base64')});transferMs+=now()-transferStarted;
+        }else if(event.kind==='finish'){
+          readVerifyMs+=readMs;report('read-verify',event.index,readVerifyMs,{cacheHit,readSkipped:cacheHit});
+          report('media-transfer',event.index,transferMs,{cacheHit,bytes});
+          result=await timed('native-prepare',event.index,()=>invoke({...base,action:'finish'}));
+          if(result?.ready!==true||result.itemPrepared!==true||!active())return stopped(result?.code||'native-media-preparation-unconfirmed');
+          const intentStarted=now();
+          if(!entered&&(typeof beginSubmit!=='function'||await beginSubmit()!==true))return stopped('cancelled-before-submit');
+          if(!active())return stopped('cancelled-before-submit');
+          const durable=await recordMediaProgress({index:event.index,assetId:input.mediaList[event.index].assetId,status:'uncertain'});
+          timing('durable-intent',event.index,intentStarted);
+          if(durable!==true)return stopped('media-progress-storage-unavailable');
+          if(!active())return stopped('cancelled-before-submit');
+          entered=true;
+          result=await timed('native-submit',event.index,()=>invoke({...base,action:'commit-item'}));
+          if(Array.isArray(result?.receipts))receipts.push(...result.receipts);
+          if(result?.submitted===true&&result.mediaSubmitted===1)submitted++;
+          if(Array.isArray(result?.receipts))for(const receipt of result.receipts)if(await timed('durable-ack',event.index,()=>recordMediaProgress(receipt))!==true)return stopped('media-progress-storage-unavailable');
+          if(result?.submitted!==true||result.uncertain||result.mediaSubmitted!==1)return stopped(result?.code||'native-media-result-unconfirmed');
+        }else return stopped('media-transfer-unconfirmed');
+        if(result?.ready!==true)return stopped(result?.code||'media-transfer-unconfirmed');
+      }
+    }finally{
+      if(!exhausted)await iterator.return?.();
     }
     if(submitted!==input.mediaList.length)return stopped('media-result-unconfirmed');
     return{submitted:true,state:'submitted',mediaSubmitted:submitted,receipts};

@@ -148,13 +148,14 @@ function validateState(state) {
 }
 
 class MessageJobs {
-  constructor({file,storage,execute,getBinding,supportsMedia=false,readOnly=false,now=Date.now,random=Math.random,setTimer=setTimeout,clearTimer=clearTimeout,onChange=()=>{},intervalMs=5000,executionTimeoutMs=60000}={}) {
+  constructor({file,storage,execute,getBinding,supportsMedia=false,readOnly=false,now=Date.now,random=Math.random,setTimer=setTimeout,clearTimer=clearTimeout,onChange=()=>{},onStateChange=null,intervalMs=5000,executionTimeoutMs=60000}={}) {
     this.storage=storage||fileStorage(file);
     if(typeof this.storage.load!=='function'||typeof this.storage.save!=='function')throw new Error('任务存储接口无效');
     for(const fn of [now,random,setTimer,clearTimer,onChange])if(typeof fn!=='function')throw new Error('任务运行接口无效');
-    Object.assign(this,{execute,getBinding,supportsMedia,readOnly:readOnly===true,now,random,setTimer,clearTimer,onChange,intervalMs,executionTimeoutMs});
+    if(onStateChange!==null&&typeof onStateChange!=='function')throw new Error('任务运行接口无效');
+    Object.assign(this,{execute,getBinding,supportsMedia,readOnly:readOnly===true,now,random,setTimer,clearTimer,onChange,onStateChange,intervalMs,executionTimeoutMs});
     number(intervalMs,'调度间隔',1,60000);number(executionTimeoutMs,'执行超时',1,3600000);
-    this.state=clone(validateState(this.storage.load()));this.active=new Map();this.started=false;this.closed=false;this.timer=null;this.halted=false;this.pendingState=null;this.pendingCommit=null;this.persistenceError=null;this.closeTask=null;this.storageError='';this.observerError='';this.schedulerError='';
+    this.state=clone(validateState(this.storage.load()));this.active=new Map();this.dispatchOrder=[];this.started=false;this.closed=false;this.timer=null;this.halted=false;this.pendingState=null;this.pendingCommit=null;this.persistenceError=null;this.closeTask=null;this.storageError='';this.observerError='';this.schedulerError='';
     const restored=clone(this.state);let changed=false;
     for(const job of restored.jobs) {
       if(job.running){job.running=false;changed=true;}
@@ -164,10 +165,13 @@ class MessageJobs {
     }
     if(!this.readOnly){const compacted=this.compactHistory(restored);if(changed||compacted!==restored)this.commit(compacted);}
   }
-  snapshot(){return {...clone(this.state),runtime:{started:this.started,closed:this.closed,halted:this.halted,storageError:this.storageError,observerError:this.observerError,schedulerError:this.schedulerError,activeAccountIds:[...this.active.keys()]}};}
+  runtime(){return{started:this.started,closed:this.closed,halted:this.halted,storageError:this.storageError,observerError:this.observerError,schedulerError:this.schedulerError,activeAccountIds:[...this.active.keys()]};}
+  snapshot(){return {...clone(this.state),runtime:this.runtime()};}
   find(id,state=this.state){const job=state.jobs.find(job=>job.id===id);if(!job)throw new Error('任务不存在');return job;}
   assertWritable(){if(this.readOnly)throw new Error('只读检查期间不改写任务或执行消息');if(this.closed)throw new Error('任务调度器已关闭');if(this.halted)throw new Error('任务持久化失败，已停止执行，请先恢复存储');}
-  notify(){try{this.onChange(this.snapshot());}catch{this.observerError='observer-failed';}}
+  // Trusted local observers may inspect committed state and request a snapshot
+  // only when needed. The original onChange contract remains an isolated copy.
+  notify(){try{if(this.onStateChange)this.onStateChange(this);else this.onChange(this.snapshot());}catch{this.observerError='observer-failed';}}
   async prepare(){await this.storage.prepare?.();await this.flush();}
   async flush(){while(this.pendingCommit)await this.pendingCommit;if(this.halted)throw this.persistenceError||new Error('任务持久化失败，已停止执行');}
   compactHistory(state){
@@ -278,16 +282,23 @@ class MessageJobs {
       for(const job of next.jobs){if(!this.rollDaily(job,now)&&expired(job)){job.status='outTime';job.reasonCode='expired';}}
       await this.commit(next);
     }
-    const work=[],uncertain=this.uncertainAccounts();
-    for(const job of this.state.jobs) {
+    const work=[],uncertain=this.uncertainAccounts(),jobs=new Map(this.state.jobs.map(job=>[job.id,job])),known=new Set(this.dispatchOrder),selected=new Set();
+    // Existing tasks keep their place; unshifted new tasks join the tail.
+    // Rotating after one target gives each account its own fair dispatch order.
+    this.dispatchOrder=this.dispatchOrder.filter(id=>jobs.has(id));
+    for(const job of this.state.jobs)if(!known.has(job.id))this.dispatchOrder.push(job.id);
+    for(const id of this.dispatchOrder) {
+      const job=jobs.get(id);
       if(job.status!=='waiting'||job.nextRunAt>now||this.active.has(job.accountId)||!scheduledWindowOpen(job,now))continue;
       if(uncertain.has(job.accountId))continue;
       const scope={jobId:job.id,controller:new AbortController(),called:false};this.active.set(job.accountId,scope);
+      selected.add(job.id);
       work.push(this.run(job.id,scope).finally(async()=>{
         const released=this.active.get(job.accountId)===scope;if(released)this.active.delete(job.accountId);
         try{const committed=await this.pruneHistory();if(released&&!committed)this.notify();}finally{this.wake();}
       }));
     }
+    this.dispatchOrder=this.dispatchOrder.filter(id=>!selected.has(id)).concat([...selected]);
     await Promise.all(work);return {started:work.length,blocked:this.storageError||''};
   }
   async binding(job,signal){

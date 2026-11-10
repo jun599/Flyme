@@ -42,12 +42,12 @@ function checkType(head,type) {
   };
   if(!matches[type])throw new Error('媒体内容与文件类型不符或格式不受支持');
 }
-function statOrNull(file){try{return fs.lstatSync(file);}catch(error){if(error.code==='ENOENT')return null;throw error;}}
-function regular(file,{missing=false}={}) {
-  const stat=statOrNull(file);
+function statOrNull(file,options){try{return fs.lstatSync(file,options);}catch(error){if(error.code==='ENOENT')return null;throw error;}}
+function regular(file,{missing=false,bigint=false}={}) {
+  const stat=statOrNull(file,bigint?{bigint:true}:undefined);
   if(!stat&&missing)return null;
   if(!stat)throw new Error('媒体文件缺失');
-  if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw new Error('媒体文件不是安全的自有普通文件');
+  if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==(bigint?1n:1))throw new Error('媒体文件不是安全的自有普通文件');
   return stat;
 }
 function safeDirectories(directory,create=false) {
@@ -119,6 +119,15 @@ class TaskMediaStore {
       if(chunkSize!==undefined&&(!Number.isSafeInteger(chunkSize)||chunkSize<4096||chunkSize>1024*1024))throw new Error('媒体读取块大小无效');
       return fs.createReadStream(file,{fd,autoClose:true,...(start===undefined?{}:{start}),...(end===undefined?{}:{end}),...(chunkSize===undefined?{}:{highWaterMark:chunkSize})});
     }catch(error){fs.closeSync(fd);throw error;}
+  }
+  submissionIdentity(ref) {
+    metadata(ref);const asset=this.assets.get(ref.assetId);
+    if(!asset||['name','type','size','sha256'].some(key=>asset[key]!==ref[key]))throw new Error('媒体资产元数据缺失或不匹配');
+    const stat=regular(this.assetPath(ref.assetId),{bigint:true});
+    if(stat.size!==BigInt(ref.size))throw new Error('媒体文件大小与元数据不符');
+    // Immutable guest Files may be reused only while the owned source keeps
+    // this identity. No path or file contents leave the main process here.
+    return createHash('sha256').update([stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':')).digest('hex');
   }
   async *submissionChunks(ref,{signal}={}) {
     // Only persisted owned bytes are streamed. Consumers must finish the
