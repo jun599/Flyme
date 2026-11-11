@@ -153,7 +153,13 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 
 两种 WhatsApp 新增只读 `free:chat:unread`：guest 主frame、精确 `https://web.whatsapp.com` 来源、当前pageToken及平台均须通过校验。payload只允许 `{pageToken,source:'whatsapp-native',state:'ready',count}`（整数0至10亿），或 `state:'unavailable',reason:<固定错误码>`，不接受正文、联系人、会话ID或“新消息”标志。独立读取当前已加载 ChatCollection 的未读字段和原列表可见性getter，过滤归档、社区及有效静音；不写原生未读。`runtime.nativeUnread` 与 `runtime.newMessages` 分开，前者ready时优先显示，选中/聚焦账号不清除；unavailable不能解释为确认零未读。首次、历史或模块重建的汇总不触发声音/系统通知；页级可靠到达另走下述ActivityBridge，不由此汇总推断。
 
-0.1.8新增内部main→guest `free:chat:refresh-unread({pageToken})`，只携当前chat页token。宿主先核有效record、账号、数量及`source:'whatsapp-native'`，仅向该普通/纯净WA的当前guest发送；失败记录固定诊断，不阻断原到达计数和提醒。preload拒绝旧token、额外字段、非WA、已停止页面及不满足`metadataAllowed`的请求，复用上述固定reader重读真实聚合，再经既有`free:chat:unread`上报变化；不从arrival数量推算未读，不授予网页调用新IPC的能力。
+Telegram K/Z 复用同一只读未读协议，source 固定为 `telegram-native`，要求账号平台与官方 `https://web.telegram.org` 来源及版本路径匹配：K 仅 `/k`，Z 仅 `/a` 或 `/z`。ready/count 范围与字段白名单不变；unavailable 原因仅 `origin-unconfirmed/module-unavailable/models-unconfirmed/inspection-paused`。导航重置保留原平台source，以失效状态清除旧ready来源。Telegram 界面说明为“Telegram 未读计数”，按平台口径展示，不混称消息条数或对话数。原生计数与当前会话及收发翻译开关独立；前台查看账号不清原生计数，初始、历史和增减同步不制造新来信、提示音或系统弹窗。
+
+内部main→guest `free:chat:refresh-unread({pageToken})`只携当前chat页token。宿主先核有效record、账号、数量及匹配平台的`source:'whatsapp-native'|'telegram-native'`，仅向该账号当前guest发送；失败记录固定诊断，不阻断原到达计数和提醒。preload拒绝旧token、额外字段、非WA/TG、已停止页面及不满足`metadataAllowed`的请求，复用固定reader在100ms快请求／1秒后备节流中重读真实聚合，再经既有`free:chat:unread`上报变化；不从arrival数量推算未读，不授予网页调用新IPC的能力。
+
+Telegram K/Z页级到达另走`free:chat:telegram-arrival`，仅允许七字段`{pageToken,configRevision,source:'telegram-native',state:'ready'|'waiting'|'unavailable',reason:<固定枚举>,sequence,audibleSequence}`。两序号为本页单调累计值，0至10亿且audible不大于总数；主进程核当前主frame、官方origin和K/Z路径、账号/view/token及配置修订，只按未消费增量交给既有提醒策略。新文档/导航重置，普通配置及聊天切换不重置；同值重传不重响。只发计数和固定状态，不发正文、联系人、peer或媒体地址。`telegramActivity:{state,reason}`随`free:view`显示实际提醒故障；初始同步、登录和模块加载等待不当作错误，提醒故障不等于消息收发或翻译停止。
+
+K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频道同步getter核验；Z固定监听原生`apiUpdate`中`updateMessage/isFromNew/isFull`。首次/历史/己方消息不提醒，同秒新ID可入、已观察ID不重报；原生静音及silent元数据保留。两版DOM路径不能再次制造提醒；未读聚合仍独立，不把汇总上升推断成新来信。K语音初始前沿通过已核`AppImManager.chat`原生getter及`Chat.getHistoryStorage/getHistoryMaxId`同步读取，并核普通history空间和peer/mid，不全扫共享缓存；未就绪保留未知。来源和隔离证据见[本轮报告](../output/parity-fixes-20261111/tg-implementation.md)。
 
 快请求按最近一次读取至少100ms合并；普通scan及后备轮询仍按1秒节流，被节流的请求保留trailing读取。两者共享一个timer并取最早deadline，快请求可提前普通timer，连续请求不延后已排定的读取；无DOM变化的聊天也可由原生到达催促读取。timer回调重核当前状态/元数据许可，pagehide清理待读timer，重复聚合不重复IPC。100ms是读取节流间隔，不是消息到屏幕的硬时限。平台真实计数下降、清零和unavailable保持原语义，`nativeUnread`优先级不变，不叠加`newMessages`掩盖轮询等待。
 
@@ -356,13 +362,13 @@ TGK保存前内部固定动作`resolve-targets`接受`{operationId,ownerId,targe
 
 ## 原生任务媒体提交（0.1.7）
 
-仅普通WA/TGK，当前原生MIME白名单为`image/png,image/jpeg,image/gif,image/webp,video/mp4,video/quicktime,video/webm`，每任务最多50项、每项100MiB。新导入仅接受上述可发送格式对应扩展名；旧索引中的其他格式保留兼容，不据此开放新导入。各账号媒体任务共用单一传输队尾，槽位保持到实际Promise结算；取消等待队尾的任务不启动上传，不同时解码多份大文件。
+仅普通WA/TGK，当前原生MIME白名单为`image/png,image/jpeg,image/gif,image/webp,video/mp4,video/quicktime,video/webm`，每任务最多50项、每项100MiB。新导入仅接受上述可发送格式对应扩展名；旧索引中的其他格式保留兼容，不据此开放新导入。不同账号媒体任务独立执行，同账号槽位保持到实际Promise结算；取消等待任务不启动上传，同账号顺序准备媒体。
 
-宿主`TaskMediaBridge.submissionChunks`只从自有资产库按持久job/account/platform/owner/member/attempt/ref意图流式读入，每块最多1MiB，持续核取消/任务变化并完成SHA-256校验。固定page-world `runTaskMediaPlatform`仅处理`allocate/append/finish/commit-item/release/sync-status`；块可按有界base64穿过固定脚本调用，完整File及摘要/视频元数据核对后才允许原生提交。网页不传路径、URL或任选callee。`beginSubmit`只授权首个原生阶段；每项调用前等待异步耐久保存`uncertain`进度，匹配ACK后等待`submitted`保存成功再进入下一项。进度写盘失败停止后项并保留pendingState，不能假成功。
+宿主`TaskMediaBridge.submissionChunks`只从自有资产库按持久job/account/platform/owner/member/attempt/ref意图流式读入，每块最多1MiB，持续核取消/任务变化并完成SHA-256校验。固定page-world `runTaskMediaPlatform`处理`allocate/append/finish/commit-item/commit-album/release/sync-status`及宿主缓存管理动作；块可按有界base64穿过固定脚本调用，完整File及摘要/视频元数据核对后才允许原生提交。网页不传路径、URL或任选callee。`beginSubmit`只授权首个原生阶段；每次调用前等待异步耐久保存本次所有项的`uncertain`进度，匹配ACK后等待各项`submitted`保存成功再进入下一项或下一组。进度写盘失败停止后项并保留pendingState，不能假成功。
 
-WA固定链捕获原始from/to/key及Chat，经OpaqueData、prepRawMedia/waitForPrep和MediaPrepSendToChat；仅SendMsgResult.OK与key/owner/peer一致才确认。TGK固定accountNumber上传，经`messages.sendMedia`返回的Updates关联randomId/messageId/owner/peer/media ID，上传完成或本地气泡出现不算ACK。任务chosenText在普通WhatsApp群发中作为首项附言，定时任务及Telegram仍在末项，任务低层提交不重复进入手动caption hook。这里是自有有限适配；原TGK定时caller不消费mediaList等缺陷不照搬，也不声称复刻相册分组或全部格式。
+WA固定链捕获原始from/to/key及Chat，经OpaqueData、prepRawMedia/waitForPrep和MediaPrepSendToChat；仅SendMsgResult.OK与key/owner/peer一致才确认。TGK固定实际accountNumber上传；单项使用`messages.sendMedia`，普通图片与视频的多项选择按顺序每组最多10项预上传后使用`messages.sendMultiMedia`（尾组1项仍用sendMedia）。含GIF动画时按原站caller规则整选择逐项sendMedia，附言仅首项；GIF解码尺寸并按容器帧延时生成seconds元数据，isAnimated=true，上传返回须为video/document而非photo。相册收到实际Animated document时不误交给分组RPC。这是原站`sendGrouped`的底层合同，避免其void外层丢失逐项ACK。每项从真实Updates关联randomId/messageId/owner/peer/media ID；同组所有实际`grouped_id`一致才确认相册完整成功，缺项或分组未确认保留确证项并记未明，不能重发整组。上传完成或本地气泡出现不算ACK。任务chosenText在普通WhatsApp群发中作为首项附言、WA定时中为末项；Telegram相册仅第一组首项带附言。任务低层提交不重复进入手动caption hook，不宣称支持全部格式。
 
-成员`mediaResults`项为`{index,assetId,status:'uncertain'|'submitted',messageId?,localUpdateState?,localUpdateId?}`，只接受对应保存引用/attempt的有限回执。同attempt在超时/取消后的已知ACK仍可补入，但不自动重开成员；已删除、人工核对或换attempt的任务不能被旧回调覆盖。取消停止后项，不抹去匹配的真实提交结果。只要已有submitted媒体，就禁止把整成员标not-submitted后整批重发；partial/unknown保留明确结果，NativeSubmitGuard未结束时也不能解除未明或移除记录。
+成员`mediaResults`项为`{index,assetId,status:'uncertain'|'submitted',messageId?,groupedId?,localUpdateState?,localUpdateId?}`，只接受对应保存引用/attempt的有限回执。groupedId仅来自已确认提交媒体的真实服务器分组ID。同attempt在超时/取消后的已知ACK仍可补入，但不自动重开成员；已删除、人工核对或换attempt的任务不能被旧回调覆盖。取消停止后项或后组，不抹去匹配的真实提交结果。只要已有submitted媒体，就禁止把整成员标not-submitted后整批重发；partial/unknown保留明确结果，NativeSubmitGuard未结束时也不能解除未明或移除记录。
 
 TGK的网页显示同步与服务器ACK分开：page内至多128条自有`localUpdates`，pending原生Promise保留到settle；ACK无需等待`processUpdateMessage`。有限`sync-status`只返回该owner/attempt的`{id,index,state}`，不含消息正文。宿主MediaLocalSync最多32个观察scope，每秒核原view/navigation/owner/member/attempt后查询，覆盖当前成员及每日任务归档；同一attempt的镜像只查询一次，回执身份一致才同步，pending最多30轮；`getMessageJobs`或任务快照可触发观察。仅将精确`localUpdateId=attemptId:index`、已submitted项的pending更新为applied/failed，终态幂等；不改发送结果、任务顺序或调度，不重发。blocked/仍pending明确留给网页核对，不伪报显示已完成。
 

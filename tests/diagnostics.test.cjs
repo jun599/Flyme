@@ -3,6 +3,23 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const {LocalDiagnostics,normalizeGuestDiagnostics,MAX_LOG_BYTES}=require('../src/diagnostics.cjs');
 const base=path.resolve(__dirname,'../output/tests');fs.mkdirSync(base,{recursive:true});
 const guest={adapter:'demo',supported:true,canRead:true,canCompose:true,conversationType:'unknown',hasStableConversation:false,translatedCount:2,pendingCount:0,observedNewMessages:3,events:[{at:42,kind:'incoming-error',code:'translation-failed'}]};
+
+test('主进程全部固定诊断事件能保留原失败代码，任意事件和私密错误仍受限',t=>{
+  const dir=fs.mkdtempSync(path.join(base,'main-event-contract-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));const logger=new LocalDiagnostics(dir);
+  const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
+  const events=new Set([...source.matchAll(/recordDiagnostic\(\s*['"](?:info|warn|error)['"]\s*,\s*['"]([^'"]+)['"]/g)].map(match=>match[1]));
+  for(const event of ['message-jobs-close-failed','voice-cache-save-failed','navigation-save-failed','proxy-inspection-cleanup-failed','navigation-writer-start-failed','media-local-sync-unavailable','task-media-cleanup-failed','task-media-init-failed'])assert.ok(events.has(event),event);
+  for(const event of events){assert.equal(logger.record('warn',event,'','ENOSPC'),true,event);assert.equal(logger.recent.at(-1).code,'ENOSPC');assert.equal(logger.recent.at(-1).event,event);}
+  assert.throws(()=>logger.record('warn','arbitrary-private-event','','ENOSPC'),/日志事件无效/);
+  assert.equal(logger.record('warn','task-media-init-failed','','private-error-with-key'),true);assert.equal(logger.recent.at(-1).code,'UNAVAILABLE');
+  assert.doesNotMatch(fs.readFileSync(path.join(logger.directory,'main.log'),'utf8'),/private-/);
+});
+
+test('缓存后台保存和线程启动失败可记录，不让诊断回调覆盖原错误',t=>{
+  const dir=fs.mkdtempSync(path.join(base,'cache-log-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));const logger=new LocalDiagnostics(dir);
+  for(const [event,code]of [['translation-cache-save-failed','ENOSPC'],['translation-cache-save-recovered',''],['translation-cache-writer-start-failed','ATOMIC_WRITER_FAILED']])assert.equal(logger.record(event.endsWith('recovered')?'info':'warn',event,'',code),true);
+  assert.equal(logger.recent.length,3);assert.equal(logger.recent.at(-1).code,'ATOMIC_WRITER_FAILED');
+});
 test('诊断白名单丢弃页面/存储/正文/密钥等额外数据并拒绝无效边界',()=>{
   const raw={...guest,html:'private-chat',apiKey:'private-key',events:[{...guest.events[0],text:'private-message',url:'https://secret.test/?key=private-key'}]};
   assert.deepEqual(normalizeGuestDiagnostics(raw),guest);

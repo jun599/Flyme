@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Public native pin fixture</title>
+<style>body{font:16px Arial;margin:20px}#layout{display:flex}.rail{width:40px}.drawer{min-width:20px}#sidebar-parent{position:relative;width:440px}#side{padding:8px;border:1px solid #ddd}.row{display:flex;padding:14px;border-bottom:1px solid #eee;gap:16px}.row [data-pin]{margin-left:auto}button{padding:6px 12px}#native-menu{position:fixed;left:500px;top:100px;background:#fff;border:1px solid #aaa;padding:20px}</style>
+<h1>Public isolated native pin fixture</h1><p>No real account, platform scripts or external operations.</p>
+<div id="layout"><div class="rail"><div class="drawer"></div></div><div id="sidebar-parent"><div id="side"><div id="pane-side"></div></div></div></div><div id="native-menu" hidden></div>
+<script>
+'use strict';
+(()=>{
+ const scenario=new URL(location.href).searchParams.get('scenario')||'last',models=new Map(),retired=[],nativeCalls=[],observations=[];let installed=false;
+ const seed=scenario==='multi'?{'101':111,'102':222}:scenario==='server'?{'101':111}:scenario==='alias'?{'301':100,'401':200}:{};
+ localStorage.setItem('hg-pin-chat',JSON.stringify(seed));
+ function chat(user,{pin=0,lid=false,phone=''}={}){let value=pin;const model={id:{user,isLid:()=>lid},...(phone?{contact:{phoneNumber:{user:phone}}}:{})};Object.defineProperty(model,'pin',{get:()=>value,set:next=>{value=next;for(const row of document.querySelectorAll('[data-chat="'+user+'"]')){row.dataset.pin=String(next);row.querySelector('[data-pin]').textContent=next?'Pinned':'Not pinned';}}});models.set(user,model);return model;}
+ chat('201');chat('101',{pin:scenario==='multi'?88:0});chat('102');if(scenario==='alias')chat('301',{lid:true});
+ const bridge={getPinLimit:()=>3,async setPin(input){nativeCalls.push({user:input.chatId.user,time:input.newPinTime});models.get(input.chatId.user).pin=input.newPinTime;return'native-result';}};
+ function nativeFlatList(props){var ref=props.ref;void ref;const pane=document.querySelector('#pane-side');pane.replaceChildren();for(const model of props.data){const row=document.createElement('div');row.className='row';row.dataset.chat=model.id.user;row.dataset.pin=String(model.pin);row.innerHTML='<span>Public '+model.id.user+'</span><span data-pin>'+(model.pin?'Pinned':'Not pinned')+'</span><button data-menu="'+model.id.user+'">Menu</button>';row.querySelector('button').onclick=()=>{const menu=document.querySelector('#native-menu');menu.replaceChildren();const item=document.createElement('button');item.id='native-pin-action';item.textContent=model.pin?'Unpin chat':'Pin chat';item.onclick=async()=>{await bridge.setPin({chatId:model.id,newPinTime:model.pin?0:123});observations.push({scenario,user:model.id.user,immediate:snapshot()});menu.hidden=true;render();};menu.append(item);menu.hidden=false;};pane.append(row);}return props;}
+ const flat={default:nativeFlatList};window.require=name=>({WAWebChatPinBridge:bridge,WAWebChatCollection:{ChatCollection:{get:id=>models.get(id.user)}},'WAWebFlatList.react':flat}[name]);
+ const order=scenario==='alias'?['201','301']:['201','102','101'];
+ function render(){return flat.default({'aria-rowcount':order.length,data:order.map(user=>models.get(user)),ref:null});}
+ function snapshot(){return{scenario,modelPins:Object.fromEntries([...models].map(([user,value])=>[user,value.pin])),retiredPins:retired.map(value=>value.pin),rows:[...document.querySelectorAll('[data-chat]')].map(row=>({user:row.dataset.chat,pin:Number(row.dataset.pin),label:row.querySelector('[data-pin]').textContent})),saved:JSON.parse(localStorage.getItem('hg-pin-chat')),nativeCalls:structuredClone(nativeCalls)};}
+ window.fixture={render,snapshot,observations:()=>structuredClone(observations),serverPin(user,time,again=false){models.get(user).pin=time;if(again)render();},replaceAlias(){const old=models.get('301');retired.push(old);chat('301',{pin:55,lid:true,phone:'401'});render();}};render();
+})();
+</script>

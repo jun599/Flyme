@@ -70,13 +70,16 @@ test('快请求重新读真实聚合，保留3→5→1→0及unavailable，不�
   for(const event of g.sent){assert.equal(event.channel,'free:chat:unread');assert.equal(Object.hasOwn(event.payload,'body'),false);assert.equal(Object.hasOwn(event.payload,'conversationId'),false);}
 });
 
-test('refresh只接受当前token单字段、WA及允许元数据的配置，旧页和额外数据均不能触发读取',()=>{
+test('WA refresh只接受当前token单字段及允许元数据配置，无关平台/旧页/额外数据不能触发WA读取',()=>{
   const g=guest();
   for(const payload of [null,[],{},'public-unread-page-token',{pageToken:'old-page-token'},{pageToken:'public-unread-page-token',count:10},{pageToken:'public-unread-page-token',text:'public fixture'}])g.refresh(payload);
   assert.deepEqual(g.reads,[]);assert.equal(g.timers.size,0);
-  g.run("adapterName='telegram-k'");g.refresh();g.run("adapterName='custom'");g.refresh();assert.equal(g.reads.length,0);
+  g.run("adapterName='custom'");g.refresh();g.run("adapterName='google-chat'");g.refresh();assert.equal(g.reads.length,0);
   g.run("adapterName='whatsapp';config.settings.readOnlyInspection=true");g.refresh();assert.equal(g.reads.length,0);assert.equal(g.timers.size,0);
   g.run('config.settings.metadataInspection=true');g.refresh();assert.equal(g.reads.length,1);assert.equal(g.snapshots().at(-1).count,0);
+});
+test('误把Telegram配置送入WA来源时不读取WA集合，原生Telegram快刷新由独立reader负责',()=>{
+  const g=guest({platform:'telegram-k'});g.refresh();assert.equal(g.reads.length,0);assert.equal(g.snapshots().at(-1).source,'telegram-native');assert.equal(g.snapshots().at(-1).state,'unavailable');assert.equal(g.timers.size,0);
 });
 
 test('等待中的快读取重新核对元数据权限，配置改为检查态后不读模型，恢复许可后可继续',()=>{

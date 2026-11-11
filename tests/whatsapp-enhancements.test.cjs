@@ -149,6 +149,34 @@ test('停止native hooks恢复原导出和本地pin的内存显示值，不覆�
   const neverStarted = nativeHarness(); neverStarted.reconcile(false); assert.deepEqual(neverStarted.loads, []); assert.deepEqual(neverStarted.writes, []);
 });
 
+test('取消最后一个本地pin立即恢复模型，不等待下一次列表重排或调用原生取消',async()=>{
+  const h=nativeHarness(),chat=h.chat('101');h.reconcile(true);
+  await h.bridge.setPin({chatId:chat.id,newPinTime:123});h.render({'aria-rowcount':1,data:[chat],ref:null});assert.ok(chat.pin>0);
+  await h.bridge.setPin({chatId:chat.id,newPinTime:0});assert.equal(chat.pin,0);assert.deepEqual(JSON.parse(h.saved()),{});assert.equal(h.nativeCalls.length,0);
+});
+
+test('取消本地pin只恢复对应聊天，原生pin值和其后服务器更新不被覆盖',async()=>{
+  const h=nativeHarness(),one=h.chat('101'),two=h.chat('102');one.pin=88;h.reconcile(true);
+  for(const chat of [one,two])await h.bridge.setPin({chatId:chat.id,newPinTime:123});
+  h.render({'aria-rowcount':2,data:[one,two],ref:null});const twoPin=two.pin;
+  await h.bridge.setPin({chatId:one.id,newPinTime:0});assert.equal(one.pin,88);assert.equal(two.pin,twoPin);assert.equal(h.nativeCalls.length,0);
+  assert.equal(await h.bridge.setPin({chatId:one.id,newPinTime:0}),'native-result');assert.equal(h.nativeCalls.length,1);
+  two.pin=9999;await h.bridge.setPin({chatId:two.id,newPinTime:0});assert.equal(two.pin,9999);
+});
+
+test('列表再次应用本地pin之前观察到的服务器pin更新成为恢复基线',async()=>{
+  const h=nativeHarness(),chat=h.chat('101');h.reconcile(true);await h.bridge.setPin({chatId:chat.id,newPinTime:123});
+  const render=()=>h.render({'aria-rowcount':1,data:[chat],ref:null});render();chat.pin=4444;render();assert.notEqual(chat.pin,4444);
+  await h.bridge.setPin({chatId:chat.id,newPinTime:0});assert.equal(chat.pin,4444);
+});
+
+test('LID补出电话号码后取消会清除两种本地别名并恢复被替换的模型',async()=>{
+  const h=nativeHarness({stored:'{"301":100,"401":200}'}),old=h.chat('301',{lid:true});h.reconcile(true);
+  h.render({'aria-rowcount':1,data:[old],ref:null});assert.equal(old.pin,100);
+  const current=h.chat('301',{lid:true,phone:'401'});current.pin=55;h.render({'aria-rowcount':1,data:[current],ref:null});assert.equal(current.pin,200);
+  await h.bridge.setPin({chatId:current.id,newPinTime:0});assert.deepEqual(JSON.parse(h.saved()),{});assert.equal(old.pin,0);assert.equal(current.pin,55);assert.equal(h.nativeCalls.length,0);
+});
+
 test('native列表形态未确证或保存map损坏时不单独放开pin数量，也不覆写原数据', () => {
   for (const options of [{ shape: 'unknown' }, { stored: '{broken' }, { stored: '{"101":"bad"}' }]) {
     const h = nativeHarness(options), before = h.saved(), result = h.reconcile(true);

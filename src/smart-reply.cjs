@@ -8,9 +8,8 @@ function messageReplyPrompt(context,language){
 }
 function originalReplyText(value){
   if(typeof value!=='string'||!value.trim())throw new Error('生成回复为空');
-  // Free core.bin queryAutoReply, UTF-16 offset 132009. Preserve its exact
-  // single-line prefix/quote extraction; multiline non-matches remain intact.
-  const match=value.match(/^(?:.+[:：])?(['"“])?(.+)(\1|”)?$/);
-  return match?match[2]:value;
+  // The reply prompt already requests plain reply text. Treat its content as
+  // content: a colon may belong to a time, URL, speaker or the reply itself.
+  return value;
 }
 module.exports={EMOTIONS,messageReplyPrompt,originalReplyText};

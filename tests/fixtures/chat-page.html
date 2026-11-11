@@ -4,7 +4,20 @@ const platform = new URLSearchParams(location.search).get('platform');
 let id = 100;
 // Public native metadata fixture. The actual context helper reads these exact
 // platform fields; no contact names or DOM signs establish a peer's type.
-window.apiManagerProxy={mirrors:{peers:{},messages:{}}};window.appImManager={chat:{peerId:0}};
+window.apiManagerProxy={mirrors:{peers:{},messages:{'0_history':{}}},
+  getMessageFromStorage(key,mid){if(key.endsWith('history')&&Number.isInteger(mid)&&mid<4294967296)key='0_history';return this.mirrors.messages[key]?.[mid];},
+  getMessageByPeer(peer,mid){return this.getMessageFromStorage(peer+'_history',mid)||this.getMessageFromStorage(peer+'_logs',mid);}
+};
+class PublicNativeChat {
+  constructor(){this.peerId=0;}
+  getHistoryStorage(){return {type:'history',key:'history_'+this.peerId};}
+  getHistoryMaxId(){return Math.max(0,...Object.values(apiManagerProxy.mirrors.messages['0_history']).filter(message=>String(message.peerId)===String(this.peerId)).map(message=>message.mid));}
+}
+class PublicNativeImManager {
+  constructor(){this.currentChat=new PublicNativeChat();}
+  get chat(){return this.currentChat;}
+}
+window.appImManager=new PublicNativeImManager();
 window.telegramContextFixture={global:{auth:{state:'authorizationStateReady'},chats:{byId:{},lastMessageIds:{all:{}}},users:{byId:{}},messages:{byChatId:{}}},list:{}};
 function nativeTelegramContext(kind,value){
   window.appImManager.chat.peerId=value||0;
@@ -59,7 +72,7 @@ window.fixture = {
     else{row.className=platform==='demo'?'message'+(own?' mine':''):'custom-message';row.dataset.id=String(number);}
     if(platform==='telegram-k'||platform==='telegram-z'){
       const peer=document.querySelector('section').dataset.peerId||document.querySelector('section').dataset.chatId,date=options.timestamp??Math.floor(Date.now()/1000)-(options.old||options.prepend?172800:0),mid=String(number);
-      if(peer){apiManagerProxy.mirrors.messages[peer+'_history'][mid]={mid:Number(mid),peerId:Number(peer),date,pFlags:own?{out:true}:{}};
+      if(peer){apiManagerProxy.mirrors.messages[Number.isInteger(Number(mid))&&Number(mid)<4294967296?'0_history':peer+'_history'][mid]={mid:Number(mid),peerId:Number(peer),date,pFlags:own?{out:true}:{}};
       telegramContextFixture.global.messages.byChatId[peer].byId[mid]={id:Number(mid),chatId:peer,date,isOutgoing:!!own};
       if(Number.isSafeInteger(Number(mid)))telegramContextFixture.global.chats.lastMessageIds.all[peer]=Math.max(telegramContextFixture.global.chats.lastMessageIds.all[peer]||0,Number(mid));}
     }

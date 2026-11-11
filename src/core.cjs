@@ -779,7 +779,7 @@ async function translate(config,request,decode=String,fetcher=fetch) {
       const timeout=AbortSignal.timeout(20000);
       const abortSignal=signal?AbortSignal.any([signal,timeout]):timeout;
       try {response=await fetcher(url.href,{signal:abortSignal,redirect:'error',headers:{Accept:'application/json'}});}
-      catch(error) {if(signal?.aborted)throw signal.reason||error;throw new Error('无法连接 Google 网页翻译，请检查网络或改用其他翻译服务');}
+      catch(error) {if(abortSignal.aborted)throw abortSignal.reason||error;throw new Error('无法连接 Google 网页翻译，请检查网络或改用其他翻译服务');}
       if (!response.ok) {void response.body?.cancel().catch(()=>{});throw new Error(`Google 网页翻译返回 HTTP ${response.status}，请稍后重试或更换服务`);}
       const data=await readJSONResponse(response,{signal:abortSignal,invalidMessage:'Google 网页翻译返回格式已变化',tooLargeMessage:'Google 网页翻译响应过大'});
       if (!Array.isArray(data?.[0])) throw new Error('Google 网页翻译返回格式已变化');

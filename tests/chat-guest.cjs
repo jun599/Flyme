@@ -80,12 +80,13 @@ async function run() {
     assert.equal((await translations(id)).length, 1);
     assert.equal((await hostEvents(id, 'context')).at(-1).conversationType, 'private');
     assert.ok((await translations(id))[0].conversationId);
-    assert.equal((await hostEvents(id, 'new-message')).length, platform==='whatsapp'?0:1, 'TG/demo report direct events; legacy WA without native identity cannot bypass the activity ledger');
+    const directArrivals=['demo','custom'].includes(platform)?1:0;
+    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'WA/TG DOM cannot bypass native arrival admission; custom/demo retain direct events');
     assert.equal(await page.locator('[data-free-translation] .hg-translate-res').locator('..').evaluate(element => element.style.fontSize), '16px');
     const incomingId = await page.locator('#messages > div').nth(2).getAttribute(platform === 'telegram-k' ? 'data-mid' : platform === 'telegram-z' ? 'data-message-id' : 'data-id');
     await page.evaluate(id => fixture.append('Incoming fixture', { id }), incomingId);
     await delay(100); assert.equal((await translations(id)).length, 1, 'the same message ID must not be uploaded twice');
-    assert.equal((await hostEvents(id, 'new-message')).length, platform==='whatsapp'?0:1, 'duplicate messages must not inflate local new-message counts');
+    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'duplicate messages must not inflate local new-message counts');
     const beforeOwn = await translations(id), ownId = await page.evaluate(() => { const id=fixture.append('Own new message', { own: true }); document.body.dataset.unrelated = 'change'; return id; });
     if (platform.startsWith('telegram-')) {
       const ownRow = page.locator(platform==='telegram-k'?`[data-mid="${ownId}"]`:`[data-message-id="${ownId}"]`);
@@ -95,7 +96,7 @@ async function run() {
       assert.deepEqual(own[0].translationLanguages,{from:'en',to:'zh'});assert.equal(own[0].conversationId,'1001');assert.equal(own[0].conversationKey,platform+':1001');
       assert.equal(await ownRow.locator('.hg-translate-res').innerText(),'译文：Own new message');
       assert.equal(requests.filter(value=>value.text==='Incoming fixture'&&value.direction==='incoming').length,1,'self display must not duplicate the other participant request');
-      assert.equal((await hostEvents(id,'new-message')).length,1,'self display must not report a new incoming message');
+      assert.equal((await hostEvents(id,'new-message')).length,0,'self display must not bypass Telegram native arrival admission');
     } else if (platform !== 'custom') { await delay(150); assert.equal((await translations(id)).length, 1); }
     else await until(async () => (await translations(id)).length === 2); // Custom CSS defines what counts as incoming.
     const beforePrepend = (await translations(id)).length;
@@ -340,9 +341,9 @@ async function run() {
     const windows=new Set(electronApp.windows()),id=await electronApp.evaluate((_electron,platform)=>global.chatFixture.open(platform),platform),page=await until(()=>electronApp.windows().find(value=>!windows.has(value)));
     await page.waitForFunction(()=>!!window.fixture);await page.evaluate(()=>fixture.conversation('private','Empty'));await configure(id,config(platform));await until(async()=>(await hostEvents(id,'context')).at(-1)?.conversationType==='private');await delay(150);
     assert.equal((await translations(id)).length,0);await page.evaluate(()=>fixture.append('Public first today from empty',{id:901,timestamp:Math.floor(Date.now()/1000)+1}));
-    await until(async()=>(await translations(id)).length===1);await page.locator('.hg-translate-res').waitFor();assert.equal(await page.locator('.hg-translate-res').innerText(),'译文：Public first today from empty');assert.equal((await hostEvents(id,'new-message')).length,1);
-    await page.evaluate(()=>fixture.append('Public yesterday mounted later',{id:900,old:true,prepend:true}));await until(()=>page.locator('.hg-old-history-btn').count().then(count=>count===1));assert.equal((await translations(id)).length,1);assert.equal((await hostEvents(id,'new-message')).length,1);
-    assert.equal(await page.locator('#messages').getByText('Public yesterday mounted later',{exact:true}).count(),1);checks.push(platform+': empty baseline first today text translates and reports once with history off; later yesterday history stays original/manual and never reports arrival');
+    await until(async()=>(await translations(id)).length===1);await page.locator('.hg-translate-res').waitFor();assert.equal(await page.locator('.hg-translate-res').innerText(),'译文：Public first today from empty');assert.equal((await hostEvents(id,'new-message')).length,0);
+    await page.evaluate(()=>fixture.append('Public yesterday mounted later',{id:900,old:true,prepend:true}));await until(()=>page.locator('.hg-old-history-btn').count().then(count=>count===1));assert.equal((await translations(id)).length,1);assert.equal((await hostEvents(id,'new-message')).length,0);
+    assert.equal(await page.locator('#messages').getByText('Public yesterday mounted later',{exact:true}).count(),1);checks.push(platform+': empty baseline first today text translates once with history off; DOM cannot emit duplicate native alerts; later yesterday history stays original/manual');
   }
   // A real chat editor changes microphone to send only after input, and may replace
   // the button while React accepts translated text. A permanent fixture button hid this path.
@@ -778,6 +779,8 @@ async function run() {
   await page.evaluate(() => fixture.append('Service failure'));
   await page.locator('[data-free-translation]').waitFor();
   assert.equal(await page.locator('[data-free-translation] .hg-translate-error').innerText(), '翻译失败，点击重试');
+  assert.equal(await page.locator('[data-free-translation] .hg-translate-error-detail').innerText(), '翻译请求未完成，请点击重试');
+  assert.equal(await page.locator('[data-free-translation]').getAttribute('title'), '翻译请求未完成，请点击重试');
   const failureToken = (await hostEvents(id, 'ready')).at(-1).pageToken;
   const failureDiagnostics = await command(id, null, 'get-diagnostics', undefined, undefined, failureToken);
   assert.ok(failureDiagnostics.diagnostics.events.some(event => event.kind === 'incoming-error' && event.code === 'translation-failed'));

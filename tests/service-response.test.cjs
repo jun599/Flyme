@@ -49,6 +49,22 @@ for(const kind of ['google','libretranslate','openai','models','ai'])test(kind+'
   const task=kind==='models'?listModels(config,{fetcher}):kind==='ai'?askAIStream(config,[{role:'user',content:'Public question'}],{fetcher}):translate(config,{text:'Public source',from:'en',to:'zh'},String,fetcher);
   await assert.rejects(task,error=>/429/.test(error.message)&&!error.message.includes('remote private detail'));assert.equal(pulls,0);assert.equal(cancelled,true);
 });
+test('Google响应头前的自有超时保留TimeoutError，不改写成普通网络故障或重试',async t=>{
+  const original=AbortSignal.timeout;const requested=[];t.mock.method(AbortSignal,'timeout',ms=>{requested.push(ms);return original(5);});
+  const controller=new AbortController();let calls=0,captured;
+  const fetcher=(_url,options)=>{calls++;captured=options.signal;return new Promise((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));};
+  const keeper=setTimeout(()=>{},500);try{
+    const task=translate({provider:'google'},{text:'Public source',from:'en',to:'zh',signal:controller.signal},String,fetcher);
+    await assert.rejects(task,error=>error===captured.reason&&error.name==='TimeoutError');
+    assert.equal(controller.signal.aborted,false);assert.equal(captured.aborted,true);assert.equal(calls,1);assert.deepEqual(requested,[20000]);
+  }finally{clearTimeout(keeper);}
+});
+test('Google响应头前的主动取消保持原原因，普通连接失败仍不给出远端私密细节',async()=>{
+  const controller=new AbortController(),reason=Error('Public explicit cancellation');let calls=0;
+  const task=translate({provider:'google'},{text:'Public source',from:'en',to:'zh',signal:controller.signal},String,(_url,options)=>{calls++;return new Promise((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));});
+  controller.abort(reason);await assert.rejects(task,error=>error===reason);assert.equal(calls,1);
+  await assert.rejects(translate({provider:'google'},{text:'Public source',from:'en',to:'zh'},String,async()=>{throw new TypeError('remote private connection detail');}),error=>/无法连接 Google/.test(error.message)&&!error.message.includes('remote private'));
+});
 test('完成状态检查拒绝明确失败，保留stop、缺省/null及既有兼容终止标记',()=>{
   for(const reason of ['length','content_filter','tool_calls','function_call'])assert.throws(()=>completionText({choices:[{finish_reason:reason,message:{content:'partial'}}]}));
   for(const reason of [undefined,null,'stop','compatible-end']){assert.doesNotThrow(()=>checkCompletionChoice({finish_reason:reason}));assert.equal(completionText({choices:[{finish_reason:reason,message:{content:'Public complete'}}]}),'Public complete');}

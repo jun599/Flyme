@@ -46,12 +46,12 @@ const nativeStagedPlatform=platform=>['whatsapp','whatsapp-pure','telegram-k','t
 
 // 可信主窗口与隔离聊天 preload 之间的有限消息协议。
 class ChatBridge {
-  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),getVoiceSettings=()=>({voiceEnabled:false,voiceAuto:false}),onMessage=()=>{},onUnread=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
-    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,getVoiceSettings,onMessage,onUnread,onSmartReply,getScenePosition,onScenePosition});
+  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),getVoiceSettings=()=>({voiceEnabled:false,voiceAuto:false}),onMessage=()=>{},onUnread=()=>{},onCacheState=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
+    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,getVoiceSettings,onMessage,onUnread,onCacheState,onSmartReply,getScenePosition,onScenePosition});
     this.getTranslation=getTranslation??((id)=>getAccount(id).translation);
     this.pending=new Map();this.commands=new Map();this.cache=new Map();this.inflight=new Map();this.supersededIncoming=new WeakSet();this.nativeEditing=new WeakSet();
     this.cacheWriter=cacheFile?new AtomicWriter(path.dirname(path.resolve(cacheFile))):null;
-    this.translationCache=new TranslationCache(cacheFile,this.cacheWriter);
+    this.cacheErrors=new Map();this.translationCache=this.makeCache(cacheFile);
     this.cacheFile=cacheFile;this.getCacheIdentity=getCacheIdentity;this.translationCaches=new Map([['',this.translationCache]]);this.captionRequests=new Map();
     this.cacheGeneration=0;this.cacheClearTask=null;this.cacheClosing=false;this.cacheCloseTask=null;
     this.cancelling=new Map();this.submitted=new Set();
@@ -61,6 +61,7 @@ class ChatBridge {
       this.translationQueue.cancel(record,'网页已变化，旧翻译已取消');
       this.invalidate(record.id,'网页已更新，旧的发送确认已取消');
       record.context=null;record.chatStatus=null;record.captionAttempt=null;
+      if(record.pageToken!==payload?.pageToken){record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;}
       this.resetUnread(record);
       record.pageToken=typeof payload?.pageToken==='string'&&/^[\w-]{8,100}$/.test(payload.pageToken)?payload.pageToken:'';
       const boundary=payload?.historyBoundary,day=new Date(boundary);
@@ -83,19 +84,34 @@ class ChatBridge {
     });
     ipcMain.on('free:chat:new-message',(event,payload)=>{
       const record=this.record(event);if (!record||!record.context?.conversationKey||payload?.conversationKey!==record.context.conversationKey||payload.conversationId!==record.context.conversationId) return;
-      if(['whatsapp','whatsapp-pure'].includes(this.getAccount(record.id).platform))return;
+      if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(this.getAccount(record.id).platform))return;
       this.onMessage(record,{conversationId:payload.conversationId,preview:String(payload.preview??'').slice(0,200)});
+    });
+    ipcMain.on('free:chat:telegram-arrival',(event,payload)=>{
+      const record=this.record(event),settings=this.getSettings();
+      if(!record||settings.readOnlyInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).length!==7||Object.keys(payload).some(key=>!['pageToken','configRevision','source','state','reason','sequence','audibleSequence'].includes(key))||payload.pageToken!==record.pageToken||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||payload.source!=='telegram-native')return;
+      const account=this.getAccount(record.id);
+      if(account.isOff||!['telegram-k','telegram-z'].includes(account.platform))return;
+      try{const url=new URL(event.senderFrame.url);if(url.origin!=='https://web.telegram.org'||!(account.platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/(?:a|z)(?:\/|$)/).test(url.pathname))return;}catch{return;}
+      if(!['ready','waiting','unavailable'].includes(payload.state)||!['','inspection-paused','origin-unconfirmed','event-contract-unavailable','sync-pending','login-required','native-metadata-unavailable','dedup-capacity-reached','pending-capacity-reached','event-counter-overflow','module-loading'].includes(payload.reason)||payload.state==='ready'&&payload.reason!==''||!Number.isSafeInteger(payload.sequence)||payload.sequence<0||payload.sequence>1000000000||payload.sequence<(record.telegramArrivalSequence||0)||!Number.isSafeInteger(payload.audibleSequence)||payload.audibleSequence<(record.telegramAudibleSequence||0)||payload.audibleSequence>payload.sequence)return;
+      const count=payload.sequence-(record.telegramArrivalSequence||0);
+      const audible=payload.audibleSequence-(record.telegramAudibleSequence||0);if(audible>count)return;
+      record.telegramArrivalSequence=payload.sequence;record.telegramAudibleSequence=payload.audibleSequence;
+      const snapshot={state:payload.state,reason:payload.reason};
+      if(JSON.stringify(record.telegramActivity)!==JSON.stringify(snapshot)){record.telegramActivity=snapshot;this.report(record);}
+      if(count)this.onMessage(record,{source:'telegram-native',sequence:payload.sequence,count,silent:audible===0});
     });
     ipcMain.on('free:chat:unread',(event,payload)=>{
       const record=this.record(event);
       const settings=this.getSettings();
-      if(!record||settings.readOnlyInspection&&!settings.metadataInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||payload.pageToken!==record.pageToken||payload.source!=='whatsapp-native')return;
+      if(!record||settings.readOnlyInspection&&!settings.metadataInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||payload.pageToken!==record.pageToken)return;
       const account=this.getAccount(record.id);
-      if(account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform))return;
-      try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')return;}catch{return;}
+      const wa=['whatsapp','whatsapp-pure'].includes(account.platform),telegram=['telegram-k','telegram-z'].includes(account.platform),source=wa?'whatsapp-native':telegram?'telegram-native':null;
+      if(account.isOff||!source||payload.source!==source)return;
+      try{const url=new URL(event.senderFrame.url);if(wa?url.origin!=='https://web.whatsapp.com':url.origin!=='https://web.telegram.org'||!(account.platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/(?:a|z)(?:\/|$)/).test(url.pathname))return;}catch{return;}
       let snapshot;
-      if(payload.state==='ready'&&Object.keys(payload).every(key=>['pageToken','source','state','count'].includes(key))&&Number.isSafeInteger(payload.count)&&payload.count>=0&&payload.count<=1000000000)snapshot={source:'whatsapp-native',state:'ready',count:payload.count};
-      else if(payload.state==='unavailable'&&Object.keys(payload).every(key=>['pageToken','source','state','reason'].includes(key))&&['origin-unconfirmed','module-unavailable','models-unconfirmed','inspection-paused'].includes(payload.reason))snapshot={source:'whatsapp-native',state:'unavailable',reason:payload.reason};
+      if(payload.state==='ready'&&Object.keys(payload).every(key=>['pageToken','source','state','count'].includes(key))&&Number.isSafeInteger(payload.count)&&payload.count>=0&&payload.count<=1000000000)snapshot={source,state:'ready',count:payload.count};
+      else if(payload.state==='unavailable'&&Object.keys(payload).every(key=>['pageToken','source','state','reason'].includes(key))&&['origin-unconfirmed','module-unavailable','models-unconfirmed','inspection-paused'].includes(payload.reason))snapshot={source,state:'unavailable',reason:payload.reason};
       else return;
       if(JSON.stringify(record.unreadSnapshot)===JSON.stringify(snapshot))return;
       record.unreadSnapshot=snapshot;this.onUnread(record,snapshot);
@@ -287,6 +303,14 @@ class ChatBridge {
     if(directory&&(!directory.isDirectory()||directory.isSymbolicLink()))throw new Error('提示词缓存目录不是独立目录，未清除任何链接目标');
     for(const target of [file,file+'.tmp']){const stat=read(target);if(stat&&(!stat.isFile()||stat.isSymbolicLink()||stat.nlink>1))throw new Error('提示词缓存含链接或异常文件，未跟随或覆盖');}
   }
+  makeCache(file) {
+    let cache;cache=new TranslationCache(file,this.cacheWriter,{onState:error=>{
+      if(error)this.cacheErrors.set(cache,error);else this.cacheErrors.delete(cache);
+      // Namespaces share the visible warning: one recovered file must not
+      // dismiss another file's still-unsaved results.
+      this.onCacheState(this.cacheErrors.values().next().value??null);
+    }});return cache;
+  }
   clearCache() {
     if(this.closed||this.cacheClosing)throw new Error('译文缓存已关闭');
     const all=new Map(this.translationCaches);
@@ -297,7 +321,7 @@ class ChatBridge {
         if(!fold(name).startsWith(fold(prefix))||!fold(name).endsWith(fold(parsed.ext)))continue;
         const identity=fold(name.slice(prefix.length,parsed.ext?-parsed.ext.length:undefined));if(!/^[a-f0-9]{64}$/.test(identity))continue;
         const file=path.join(directory,name);this.safePromptCacheFile(file);
-        if(!all.has(identity)){const cache=new TranslationCache(undefined,this.cacheWriter);cache.file=file;all.set(identity,cache);}
+        if(!all.has(identity)){const cache=this.makeCache(undefined);cache.file=file;all.set(identity,cache);}
       }
     }
     // Preflight all paths before writing any namespace. Only exact owned
@@ -331,7 +355,7 @@ class ChatBridge {
       const parsed=this.cacheFile?path.parse(this.cacheFile):null;
       const file=parsed?path.join(parsed.dir,parsed.name+'.prompt-'+identity+parsed.ext):undefined;
       if(file)this.safePromptCacheFile(file);
-      this.translationCaches.set(identity,new TranslationCache(file,this.cacheWriter));
+      this.translationCaches.set(identity,this.makeCache(file));
     }
     return this.translationCaches.get(identity);
   }
@@ -344,13 +368,14 @@ class ChatBridge {
     this.invalidate(record.id,'网页开始跳转，旧操作已失效');
     this.resetUnread(record);
     record.chatRevision=(record.chatRevision??0)+1;record.contextRevision=(record.contextRevision??0)+1;
-    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;record.captionAttempt=null;
+    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;record.captionAttempt=null;record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;
     for(const [id,command] of this.commands)if(command.accountId===record.id){clearTimeout(command.timer);this.commands.delete(id);command.reject(new Error('网页开始跳转，旧操作已失效'));}
   }
   resetUnread(record) {
     if(!record.unreadSnapshot)return;
+    const source=record.unreadSnapshot.source;
     record.unreadSnapshot=null;
-    this.onUnread(record,{source:'whatsapp-native',state:'unavailable',reason:'page-reloaded'});
+    this.onUnread(record,{source,state:'unavailable',reason:'page-reloaded'});
   }
   input(value,name='消息') {
     if (typeof value!=='string'||!value.trim()||value.length>12000) throw new Error(`${name}必须为1–12000字`);
@@ -431,15 +456,14 @@ class ChatBridge {
       return provider?this.translateOverride(input,record,provider,subject):this.translate(input,record,subject);
     });
     const current=()=>!this.closed&&!this.cacheClosing&&this.cacheGeneration===cacheGeneration&&this.valid(record,revision)&&signature===this.subjectSignature(record,subject)&&!this.getSettings().readOnlyInspection&&!this.supersededIncoming.has(promise);
-    const promise=operation.then(async result=>{
+    const promise=operation.then(result=>{
       if (!current()) throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
       if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
       const displayed=displayResult(result);
-      // Supersede automatic work before awaiting disk: an old HTTP result may
-      // finish while this explicit retry is queued for persistence.
+      // Once an explicit retry succeeds, a later old HTTP result must not
+      // overwrite either the displayed result or the buffered cache.
       if(retry&&!provider){const old=this.inflight.get(automaticKey);if(old&&old!==promise)this.supersededIncoming.add(old);}
-      await persistentCache.setAsync(from,to,text,result.text,current);
-      if(!current())throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
+      persistentCache.remember(from,to,text,result.text);
       if(retry&&!provider)this.cache.set(automaticKey,displayed);
       this.cache.set(key,displayed);while(this.cache.size>500)this.cache.delete(this.cache.keys().next().value);
       return displayed;

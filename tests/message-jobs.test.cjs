@@ -30,6 +30,18 @@ function localSyncFixture({memberStatus='complete',localState='pending',attemptI
   return{h,request};
 }
 
+test('TG相册逐项groupedId随耐久ACK保存和恢复，未明项不能以相册字段冒认提交',async()=>{
+ const media=[{assetId:'public-photo'},{assetId:'public-video'}],h=harness({binding:tgBinding,supportsMedia:true,execute:async request=>{
+  request.markPreparing();assert.equal(request.beginSubmit(),true);
+  for(const index of [0,1])assert.equal(request.recordMediaProgress({index,assetId:media[index].assetId,status:'submitted',messageId:'public-message-'+index,groupedId:'90001',localUpdateState:'pending',localUpdateId:request.attemptId+':'+index}),true);
+  return{submitted:true,mediaSubmitted:2};
+ }}),job=createStarted(h,input({platform:'telegram-k',targets:['menu_456'],mediaList:media}));
+ await h.manager.tick();const received=h.job(job.id).members[0].mediaResults;assert.deepEqual(received.map(value=>value.groupedId),['90001','90001']);assert.deepEqual(h.saved.jobs[0].members[0].mediaResults,received);
+ const restored=harness({initial:h.saved,binding:tgBinding});assert.deepEqual(restored.job(job.id).members[0].mediaResults,received);await restored.manager.tick();assert.equal(restored.calls.length,0);restored.manager.close();
+ for(const groupedId of ['0','invalid',3]){const invalid=clone(h.saved);invalid.jobs[0].members[0].mediaResults[0].groupedId=groupedId;assert.throws(()=>harness({initial:invalid,binding:tgBinding}),/回执无效/);}
+ const invalid=clone(h.saved);Object.assign(invalid.jobs[0].members[0].mediaResults[0],{status:'uncertain'});assert.throws(()=>harness({initial:invalid,binding:tgBinding}),/回执无效/);h.manager.close();
+});
+
 test('启动只清理全确认的一次性成功历史；未来计划、暂停停止、失败未明及媒体待处理均保留，只读不写',()=>{
   const seed=harness(),created=seed.manager.create(input({targets:['one']})),base=clone(seed.saved.jobs[0]);seed.manager.close();
   base.status='complete';base.progressUids=[];base.members=[{uid:'one',status:'complete',submitted:true}];

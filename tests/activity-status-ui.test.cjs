@@ -15,6 +15,20 @@ test('没有聊天上下文仍显示失败；新文档ready才清提示，不将
   const h=harness();h.scope.currentView.chatStatus=null;h.render();assert.match(h.node('#chat-status').textContent,/暂停/);
   h.scope.currentView.waActivity={state:'ready',reason:'',messagesReady:true};h.render();assert.equal(h.node('#chat-action-notice').hidden,true);assert.equal(h.node('#chat-status-summary').textContent,'待检测');
 });
+
+test('TG原生提醒接口故障有可见状态，普通初始化等待不误报，恢复后清理且不影响翻译和输入',()=>{
+  for(const platform of ['telegram-k','telegram-z'])for(const locale of ['zh-CN','en-US']){
+    const h=harness(platform);h.scope.state.settings.locale=locale;
+    for(const reason of ['event-contract-unavailable','native-metadata-unavailable','dedup-capacity-reached','pending-capacity-reached','event-counter-overflow','origin-unconfirmed']){
+      h.scope.currentView.telegramActivity={state:reason==='native-metadata-unavailable'?'waiting':'unavailable',reason};h.render();
+      assert.equal(h.node('#chat-action-notice').hidden,false);assert.match(h.node('#chat-action-notice').textContent,locale==='en-US'?/alerts are paused.*messaging and translation remain available/:/提醒检测已暂停.*消息收发和翻译仍可使用/);
+      assert.equal(h.node('#chat-status').dataset.canCompose,'true');
+    }
+    for(const reason of ['sync-pending','module-loading','login-required','inspection-paused','constructor']){h.scope.currentView.telegramActivity={state:'waiting',reason};h.render();assert.equal(h.node('#chat-action-notice').hidden,true);}
+    h.scope.currentView.telegramActivity={state:'ready',reason:''};h.render();assert.equal(h.node('#chat-action-notice').hidden,true);assert.equal(h.node('#chat-status').dataset.activityState,'ready');
+    h.scope.currentView.telegramActivity={state:'unavailable',reason:'event-contract-unavailable'};h.account.isOff=true;h.render();assert.equal(h.node('#chat-action-notice').hidden,true);
+  }
+});
 test('保留发送错误与只读优先级，关闭账号、其他平台或未知原因不显示伪造恢复指引',()=>{
   const h=harness();h.scope.blockedChatAction={accountId:h.account.id,error:'Public send failure'};h.render();assert.match(h.node('#chat-action-notice').textContent,/Public send failure.*暂停/);
   h.scope.state.runtime.readOnlyInspection=true;h.render();assert.match(h.node('#chat-action-notice').textContent,/只读/);

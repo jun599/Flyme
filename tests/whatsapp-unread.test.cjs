@@ -43,11 +43,11 @@ test('真实WA多模型形状：未初始化归档及普通sentinel不使整个�
 });
 function bridgeHarness({platform='whatsapp',readOnly=false,metadata=false}={}){
   const events=new EventEmitter(),handlers=new Map();events.handle=(name,handler)=>handlers.set(name,handler);
-  const frame={url:'https://web.whatsapp.com/'},contents={mainFrame:frame,isDestroyed:()=>false,send(){}},record={id:'account',pageToken:'page-token-1234',chatRevision:1,view:{webContents:contents},context:null};
+  const telegram=['telegram-k','telegram-z'].includes(platform),frame={url:telegram?'https://web.telegram.org/'+(platform==='telegram-k'?'k':'a')+'/':'https://web.whatsapp.com/'},contents={mainFrame:frame,isDestroyed:()=>false,send(){}},record={id:'account',pageToken:'page-token-1234',chatRevision:1,view:{webContents:contents},context:null};
   const account={id:record.id,platform,isOff:false,translation:{}},unread=[],messages=[],views=new Map([[record.id,record]]),settings={readOnlyInspection:readOnly,metadataInspection:metadata};
   const bridge=new ChatBridge({ipcMain:events,views,getAccount:()=>account,getService:()=>({provider:'none'}),getSelectedId:()=> 'other-background-account',getSettings:()=>settings,translate:()=>assert.fail('No service'),send:()=>assert.fail('No message'),report(){},onUnread:(record,payload)=>unread.push({id:record.id,payload}),onMessage:()=>messages.push('arrival')});
   const event={sender:contents,senderFrame:frame};
-  return {bridge,events,views,record,account,settings,event,unread,messages,emit:(payload,source=event)=>events.emit('free:chat:unread',source,{pageToken:record.pageToken,source:'whatsapp-native',...payload})};
+  return {bridge,events,views,record,account,settings,event,unread,messages,emit:(payload,source=event)=>events.emit('free:chat:unread',source,{pageToken:record.pageToken,source:telegram?'telegram-native':'whatsapp-native',...payload})};
 }
 test('两种WhatsApp前/后台、无context均可同步；初始/历史/增加/减少/零只更新角标、不制造新消息通知',()=>{
   for(const platform of ['whatsapp','whatsapp-pure']){
@@ -61,6 +61,51 @@ test('未读IPC拒绝旧页面、子frame、非WA来源、关闭/删除/检查�
   const badPayloads=[{state:'ready',count:-1},{state:'ready',count:1.1},{state:'ready',count:Infinity},{state:'ready',count:1,body:'Do not forward'},{state:'ready',count:1,conversationId:'private'},{state:'ready',count:1,newIncoming:true},{state:'unavailable',reason:'private text'},{state:'unavailable',reason:'module-unavailable',count:0}];
   const h=bridgeHarness();for(const payload of badPayloads)h.emit(payload);h.emit({state:'ready',count:1,pageToken:'stale-token'});h.emit({state:'ready',count:1},{sender:h.event.sender,senderFrame:{url:h.event.senderFrame.url}});assert.deepEqual(h.unread,[]);
   for(const mutate of [h=>h.account.isOff=true,h=>h.account.platform='custom',h=>h.settings.readOnlyInspection=true,h=>h.event.senderFrame.url='https://attacker.invalid/',h=>h.views.clear()]){const h=bridgeHarness();mutate(h);h.emit({state:'ready',count:1});assert.deepEqual(h.unread,[]);}
+});
+
+test('Telegram K/Z无打开会话也接收原生未读计数；导航清除保留原平台source，不制造来信',()=>{
+  for(const [platform,pathname]of [['telegram-k','/k/'],['telegram-z','/a/'],['telegram-z','/z/']]){
+    const h=bridgeHarness({platform});h.event.senderFrame.url='https://web.telegram.org'+pathname;
+    for(const count of [5,5,8,1,0])h.emit({state:'ready',count});
+    assert.deepEqual(h.unread.map(value=>value.payload),[5,8,1,0].map(count=>({source:'telegram-native',state:'ready',count})));
+    assert.deepEqual(h.messages,[]);assert.equal(h.record.context,null);
+    h.emit({state:'ready',count:2});h.bridge.beginNavigation(h.record);
+    assert.deepEqual(h.unread.at(-1).payload,{source:'telegram-native',state:'unavailable',reason:'page-reloaded'});assert.equal(h.record.pageToken,'');
+  }
+});
+
+test('Telegram未读协议拒绝错误版本/来源、旧token/客体/子frame及非计数数据',()=>{
+  const invalid=[{source:'whatsapp-native',state:'ready',count:1},{source:'telegram-native-extra',state:'ready',count:1},{state:'ready',count:-1},{state:'ready',count:1.5},{state:'ready',count:'1'},{state:'ready',count:1000000001},{state:'ready',count:NaN},{state:'ready',count:1,body:'Not metadata'},{state:'ready',count:1,conversationId:'private'},{state:'ready',count:1,newIncoming:true},{state:'unavailable',reason:'unknown-code'},{state:'unavailable',reason:'models-unconfirmed',count:0}];
+  for(const platform of ['telegram-k','telegram-z']){
+    const h=bridgeHarness({platform});for(const payload of invalid)h.emit(payload);
+    h.emit({state:'ready',count:1,pageToken:'stale-page'});h.emit({state:'ready',count:1},{sender:h.event.sender,senderFrame:{url:h.event.senderFrame.url}});
+    assert.deepEqual(h.unread,[]);
+    for(const url of ['https://web.whatsapp.com/','https://web.telegram.org.attacker.invalid/k/','http://web.telegram.org/k/','https://web.telegram.org/','https://web.telegram.org/k-extra/',platform==='telegram-k'?'https://web.telegram.org/a/':'https://web.telegram.org/k/']){
+      h.event.senderFrame.url=url;h.emit({state:'ready',count:1});assert.deepEqual(h.unread,[],url);
+    }
+    for(const mutate of [h=>h.account.isOff=true,h=>h.account.platform='custom',h=>h.views.clear(),h=>h.record.view.webContents.isDestroyed=()=>true]){
+      const current=bridgeHarness({platform});mutate(current);current.emit({state:'ready',count:1});assert.deepEqual(current.unread,[]);
+    }
+  }
+  const wa=bridgeHarness();wa.emit({source:'telegram-native',state:'ready',count:1});assert.deepEqual(wa.unread,[]);
+});
+
+test('Telegram元数据检查仅接收固定计数/错误枚举，普通只读继续暂停',()=>{
+  for(const platform of ['telegram-k','telegram-z']){
+    const readonly=bridgeHarness({platform,readOnly:true});readonly.emit({state:'ready',count:3});assert.deepEqual(readonly.unread,[]);
+    const h=bridgeHarness({platform,readOnly:true,metadata:true});h.emit({state:'ready',count:1000000000});assert.equal(h.unread[0].payload.count,1000000000);
+    for(const reason of ['origin-unconfirmed','module-unavailable','models-unconfirmed','inspection-paused']){h.emit({state:'unavailable',reason});assert.deepEqual(h.unread.at(-1).payload,{source:'telegram-native',state:'unavailable',reason});}
+    assert.deepEqual(h.messages,[]);
+  }
+});
+
+test('未读UI按平台口径说明Telegram计数，保留WA消息条数和本地观察说明',()=>{
+  const ui=fs.readFileSync(require.resolve('../src/renderer/app.js'),'utf8'),start=ui.indexOf('function displayUnreadCount('),end=ui.indexOf('function updateNewMessageCount(',start);
+  const state={runtime:{nativeUnread:{tg:{source:'telegram-native',state:'ready',count:3},wa:{source:'whatsapp-native',state:'ready',count:4},missing:{source:'telegram-native',state:'unavailable'}},newMessages:{missing:2}}};
+  const scope={state};vm.runInNewContext(ui.slice(start,end),scope);
+  assert.equal(scope.unreadDescription('tg',3),'Telegram 未读计数 3');assert.equal(scope.displayUnreadCount('tg'),3);
+  assert.equal(scope.unreadDescription('wa',4),'WhatsApp 未读消息 4 条');assert.equal(scope.displayUnreadCount('wa'),4);
+  assert.equal(scope.unreadDescription('missing',2),'本地观察到的 2 条新消息，非平台官方未读');assert.equal(scope.displayUnreadCount('missing'),2);
 });
 test('guest汇总独立于当前会话和翻译配置，检查模式不读取native模型，重复汇总不重复IPC',()=>{
   let nativeReads=0,now=10000;const sent=[];

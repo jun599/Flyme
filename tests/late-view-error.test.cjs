@@ -37,7 +37,7 @@ function harness(){
     proxyRouter:{release:ses=>releases.get(ses.accountId)?.shift()?.promise||Promise.resolve()},
     nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){},beginNavigation(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,mediaLocalSync:null,telegramLocalization:null,backgroundViews:{reset(){},visit(){}},
     path,__dirname:'public-source',PLATFORMS,assertAccountPlatformAvailable,DEMO:'file:///public-demo',allowNavigation:()=>true,clearForegroundMessages(){},resolveAccountStatus,
-    process:{versions:{node:'fixture'}},app:{getVersion:()=> 'fixture'},dataDir:'public-isolated-fixture',readOnlyInspection:false,tray:null,notificationFailure:null,windowPresentation:{},loginStartupStatus:{},diagnostics:{directory:'public-isolated-fixture',healthy:true},
+    process:{versions:{node:'fixture'}},app:{getVersion:()=> 'fixture'},dataDir:'public-isolated-fixture',readOnlyInspection:false,tray:null,notificationFailure:null,translationCacheWarning:'',windowPresentation:{},loginStartupStatus:{},diagnostics:{directory:'public-isolated-fixture',healthy:true},
     recordDiagnostic:(level,event,id,code,owner)=>diagnostics.push({level,event,id,code,...owner}),require,
   };
   const code=section('function accountState(','function schedulePlatformBackground(')+section('function schedulePlatformBackground(','function state(')+section('function state(','async function captureCurrentView(')+section('async function createView(','function beginShutdown(')+section('async function messageJobBinding(','function applyTheme(')+

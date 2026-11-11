@@ -239,7 +239,8 @@ function displayUnreadCount(id,observed=state.runtime?.newMessages?.[id]||0) {
   return native?.state==='ready' ? native.count : observed;
 }
 function unreadDescription(id,count) {
-  return state.runtime?.nativeUnread?.[id]?.state==='ready' ? 'WhatsApp 未读消息 '+count+' 条' : '本地观察到的 '+count+' 条新消息，非平台官方未读';
+  const native=state.runtime?.nativeUnread?.[id];
+  return native?.state==='ready' ? native.source==='telegram-native' ? 'Telegram 未读计数 '+count : 'WhatsApp 未读消息 '+count+' 条' : '本地观察到的 '+count+' 条新消息，非平台官方未读';
 }
 function updateNewMessageCount(id, count) {
   const account = state.accounts.find(account => account.id === id);
@@ -310,7 +311,7 @@ function updateState(nextState) {
     $('#browser-address').textContent = account?.url || '尚未选择账号';
     $('#browser-page-title').textContent = account?.name || '账号工作区';
   }
-  if(renderChanged('selected-state',[state.selectedId,selectedAccount(),state.groups,state.sharedStyles,state.settings,currentView,state.runtime?.readOnlyInspection]))renderSelectedAccount();
+  if(renderChanged('selected-state',[state.selectedId,selectedAccount(),state.groups,state.sharedStyles,state.settings,currentView,state.runtime?.readOnlyInspection,state.runtime?.translationCacheWarning]))renderSelectedAccount();
   refreshContextMenu();
   scheduleView();
 }
@@ -383,7 +384,17 @@ function renderAccounts() {
 
 
 function messageActivityNotice() {
-  const account=selectedAccount(),activity=currentView.waActivity;
+  const account=selectedAccount();
+  if(!account||account.isOff)return '';
+  if(['telegram-k','telegram-z'].includes(account.platform)){
+    const activity=currentView.telegramActivity;
+    if(!activity||activity.state==='ready')return '';
+    const reasons={'origin-unconfirmed':'网页来源无法确认','event-contract-unavailable':'原生消息监听接口不可用','native-metadata-unavailable':'原生消息元数据暂不可用','dedup-capacity-reached':'去重记录达到安全上限','pending-capacity-reached':'待确认消息过多','event-counter-overflow':'本页来信计数超出可安全表示范围'};
+    if(!Object.hasOwn(reasons,activity.reason))return '';
+    if(state.settings?.locale==='en-US')return 'Telegram new-message alerts are paused. Refresh this account window to check again. Platform messaging and translation remain available.';
+    return `Telegram 新消息提醒检测已暂停：${reasons[activity.reason]}。请刷新该账号窗口重新检测；平台消息收发和翻译仍可使用。`;
+  }
+  const activity=currentView.waActivity;
   if(!account||account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform)||activity?.state!=='unavailable')return '';
   const reasons={'dedup-capacity-reached':'去重记录达到安全上限','pending-capacity-reached':'待确认消息过多','event-queue-overflow':'待处理通知过多','initial-collection-unconfirmed':'无法确认初始消息集合','dedup-storage-unavailable':'本地来信去重存储不可用','event-counter-overflow':'本页来信计数超出可安全表示范围'};
   const reason=Object.hasOwn(reasons,activity.reason)?reasons[activity.reason]:'';
@@ -398,7 +409,7 @@ function renderChatActionNotice() {
   const element=$('#chat-action-notice'),account=selectedAccount(),previous=element.textContent,wasHidden=element.hidden;
   let message='';
   if(account&&state.runtime.readOnlyInspection)message='只读结构检查：自动翻译、助手和桌面写操作已暂停；本次检查不输入或发送消息。';
-  else message=[account&&blockedChatAction?.accountId===account.id?blockedChatAction.error:'',messageActivityNotice()].filter(Boolean).join(' ');
+  else message=[account&&blockedChatAction?.accountId===account.id?blockedChatAction.error:'',messageActivityNotice(),state.runtime?.translationCacheWarning].filter(Boolean).join(' ');
   element.textContent=message;element.hidden=!message;
   if(previous!==message||wasHidden!==element.hidden)scheduleView();
 }
@@ -478,7 +489,7 @@ function renderChatStatus() {
   const status = currentView.chatStatus;
   const summary = $('#chat-status-summary');
   const activityNotice=messageActivityNotice();
-  $('#chat-status').dataset.activityState=currentView.waActivity?.state||'unknown';
+  $('#chat-status').dataset.activityState=(['telegram-k','telegram-z'].includes(account?.platform)?currentView.telegramActivity:currentView.waActivity)?.state||'unknown';
   if (!account) { $('#chat-status').textContent = '选择账号后检测聊天页面适配状态。'; summary.textContent = ''; return; }
   if (!status) { $('#chat-status').textContent = activityNotice||'正在检测聊天页面；请先登录并进入会话。'; summary.textContent = activityNotice?'提醒检测已暂停':'待检测'; return; }
   const label = value => value === true ? '可用' : value === false ? '不可用' : '待检测';

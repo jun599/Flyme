@@ -168,6 +168,20 @@ test('TGK原生frontier/date/self确定新语音；旧音频晚加载及缺基�
   h.command('disable');delete h.window[Symbol.for('flyme.telegram.context.v1')];const unavailable=h.command('scan',undefined,true);assert.equal(unavailable.automaticReady,false);assert.ok(unavailable.items.every(x=>!x.isNew));
 });
 
+test('TGK共享0_history reader与真实voice接缝：历史只手动、新来语音自动、己方与旧历史不误入',()=>{
+  const h=fixture('telegram-k');h.window.top=h.window;h.window.addEventListener=()=>{};
+  const cache={42:h.message},chat={peerId:Number(h.peer),getHistoryStorage(){return{type:'history',key:'history_'+h.peer};},getHistoryMaxId(){return 42;}};h.window.appImManager=Object.assign(Object.create({get chat(){return this.chats[this.chats.length-1];}}),{chats:[chat]});
+  h.window.apiManagerProxy={mirrors:{peers:{[h.peer]:{_:'user',id:Number(h.peer),pFlags:{}}},messages:{'0_history':cache}},getMessageByPeer(peer,mid){const msg=cache[mid];return Number(msg?.peerId)===peer?msg:null;}};
+  const mount=row=>{row.closest=selector=>selector.startsWith('[hidden]')?null:row;};h.rows.forEach(mount);
+  h.context.document.querySelectorAll=selector=>{assert.ok(['.bubbles .bubble[data-mid]','.audio'].includes(selector));return h.rows;};
+  const readerSource=fs.readFileSync(require.resolve('../src/telegram-context-preload.cjs'),'utf8').split('(function startTelegramContextAdapter')[0];
+  vm.runInContext(readerSource,h.context);h.context.installTelegramContextReaderInMainWorld();
+  const initial=h.command('scan',undefined,true);assert.equal(initial.automaticReady,true);assert.equal(initial.items[0].isNew,false);
+  const old=h.addVoice({timestamp:Math.floor(Date.now()/1000)-1000}),self=h.addVoice({self:true}),fresh=h.addVoice();
+  for(const item of [old,self,fresh]){mount(item.row);cache[item.message.mid]=item.message;}
+  const next=h.command('scan',undefined,true);assert.equal(next.items.filter(item=>item.isNew).length,1);assert.equal(next.items.find(item=>item.isNew).anchor,fresh.row.getAttribute('data-free-voice-anchor'));assert.equal(h.calls.length,0,'metadata scan never downloads');h.command('disable');
+});
+
 test('语音独立配置立即停用、停止轮询；旧文字payload不能复活，重新开启以旧语音为历史',async t=>{
   const h=uiFixture(t);h.emit('free:voice:config',{enabled:false,automatic:true});assert.equal(h.row.children.length,0);assert.equal(h.timers.size,0);assert.equal(h.listeners.size,0);
   h.emit('free:chat:config',{...h.config,configRevision:2});await h.tick();assert.equal(h.row.children.length,0,'stale chat flags do not override dedicated voice state');

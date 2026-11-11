@@ -49,8 +49,8 @@ function mediaReceipts(value,mediaList) {
   if(!Array.isArray(value)||value.length>mediaList.length)throw new Error('媒体逐项回执无效');
   const seen=new Set();return value.map(item=>{
     if(!item||typeof item!=='object'||!Number.isSafeInteger(item.index)||item.index<0||item.index>=mediaList.length||seen.has(item.index)||item.assetId!==mediaList[item.index].assetId||!['submitted','uncertain'].includes(item.status)||item.status==='submitted'&&(typeof item.messageId!=='string'||!item.messageId||item.messageId.length>512||/[\0-\x1f]/.test(item.messageId)))throw new Error('媒体逐项回执无效');
-    if(item.localUpdateState!==undefined&&!['pending','applied','failed','blocked'].includes(item.localUpdateState)||item.localUpdateId!==undefined&&(typeof item.localUpdateId!=='string'||!/^[-\w]{8,100}:\d{1,2}$/.test(item.localUpdateId)))throw new Error('媒体本地同步回执无效');
-    seen.add(item.index);return{index:item.index,assetId:item.assetId,status:item.status,...(item.status==='submitted'?{messageId:item.messageId}:{}),...(item.localUpdateState?{localUpdateState:item.localUpdateState,localUpdateId:item.localUpdateId}:{})};
+    if(item.localUpdateState!==undefined&&!['pending','applied','failed','blocked'].includes(item.localUpdateState)||item.localUpdateId!==undefined&&(typeof item.localUpdateId!=='string'||!/^[-\w]{8,100}:\d{1,2}$/.test(item.localUpdateId))||item.groupedId!==undefined&&(item.status!=='submitted'||typeof item.groupedId!=='string'||!/^[-]?[1-9]\d{0,29}$/.test(item.groupedId)))throw new Error('媒体本地同步回执无效');
+    seen.add(item.index);return{index:item.index,assetId:item.assetId,status:item.status,...(item.status==='submitted'?{messageId:item.messageId}:{}),...(item.groupedId?{groupedId:item.groupedId}:{}),...(item.localUpdateState?{localUpdateState:item.localUpdateState,localUpdateId:item.localUpdateId}:{})};
   });
 }
 function distributeTargets({platform, targets, accounts}) {

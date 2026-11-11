@@ -131,7 +131,7 @@ test('禁中文策略在异步预检后和最后commit门再次检查，明确�
 
 function mediaTaskHarness({count=1,onMedia=()=>{}}={}){
   const media=Array.from({length:count},(_,index)=>({id:'public-ref-'+index,assetId:'public-asset-'+index,type:'image/png',name:'public.png',size:1,sha256:'a'.repeat(64)})),progress=[];
-  const h=telegramHarness(input=>input.action==='prepare'?prepared(input):{ready:true},async input=>{await onMedia(input,h);return input.action==='commit-item'?{ready:true,submitted:true,state:'submitted',mediaSubmitted:1,receipts:[{index:input.index,assetId:media[input.index].assetId,messageId:'public-message-'+input.index,status:'submitted'}]}:{ready:true,...(input.action==='finish'?{itemPrepared:true}:{})};});
+  const h=telegramHarness(input=>input.action==='prepare'?prepared(input):{ready:true},async input=>{await onMedia(input,h);const indexes=input.action==='commit-album'?Array.from({length:input.index%10+1},(_,offset)=>input.index-input.index%10+offset):[input.index];return ['commit-item','commit-album'].includes(input.action)?{ready:true,submitted:true,state:'submitted',mediaSubmitted:indexes.length,receipts:indexes.map(index=>({index,assetId:media[index].assetId,messageId:'public-message-'+index,status:'submitted',...(indexes.length>1?{groupedId:'700'}:{})}))}:{ready:true,...(input.action==='finish'?{itemPrepared:true}:{})};});
   h.scope.executeTaskMedia=executeTaskMedia;h.scope.requireTaskMedia=()=>({submissionChunks:async function*(){for(let index=0;index<media.length;index++){yield{kind:'start',index};yield{kind:'chunk',index,chunk:Buffer.from([0])};yield{kind:'finish',index};}}});
   return Object.assign(h,{media,progress,input:()=>({...telegramInput(),platform:h.account.platform,text:'公开图片附言',mediaList:media,recordMediaProgress:value=>{progress.push(value);return true;},beforeCommit:()=>true})});
 }
@@ -140,8 +140,12 @@ test('媒体附言命中禁中文时首项未提交，不误记uncertain或调�
   const h=mediaTaskHarness({onMedia:(input,scope)=>{if(input.action==='finish')scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.state,'not-submitted');assert.equal(result.submitted,false);assert.equal(result.uncertain,undefined);assert.equal(h.requests.some(value=>value.action==='commit-item'),false);assert.deepEqual(h.progress,[]);
 });
 
-test('多媒体首项已ACK后开启禁中文，停止后续提交但保留已发凭证和不可重发语义',async()=>{
-  const h=mediaTaskHarness({count:2,onMedia:(input,scope)=>{if(input.action==='commit-item'&&input.index===0)scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.submitted,false);assert.equal(result.uncertain,true);assert.equal(result.mediaSubmitted,1);assert.equal(result.receipts[0].status,'submitted');assert.equal(result.receipts[0].messageId,'public-message-0');assert.equal(h.requests.filter(value=>value.action==='commit-item').length,1);assert.equal(h.progress.at(-1).status,'submitted');assert.equal(h.scope.nativeSubmits.pending('a'),false);
+test('首相册已ACK后开启禁中文，停止后续提交但保留已发凭证和不可重发语义',async()=>{
+  const h=mediaTaskHarness({count:11,onMedia:(input,scope)=>{if(input.action==='commit-album'&&input.index===9)scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.submitted,false);assert.equal(result.uncertain,true);assert.equal(result.mediaSubmitted,10);assert.equal(result.receipts[0].status,'submitted');assert.equal(result.receipts[0].messageId,'public-message-0');assert.equal(h.requests.filter(value=>value.action==='commit-album').length,1);assert.equal(h.progress.at(-1).status,'submitted');assert.equal(h.scope.nativeSubmits.pending('a'),false);
+});
+test('相册最后一条意图落盘期间开启禁中文，主进程最后commit-album门阻断整组',async()=>{
+ const h=mediaTaskHarness({count:2}),request=h.input();request.recordMediaProgress=value=>{h.progress.push(value);if(value.index===1&&value.status==='uncertain')h.account.translation.prohibitChinese=true;return true;};
+ const result=await h.scope.platform('a','submit',request);assert.equal(result.code,'chinese-prohibited');assert.equal(result.state,'not-submitted');assert.equal(result.uncertain,undefined);assert.equal(h.requests.some(value=>value.action==='commit-album'),false);assert.equal(result.mediaSubmitted,0);assert.equal(h.scope.nativeSubmits.pending('a'),false);
 });
 
 test('旧自动翻译己方消息存储不再改变有效自发消息策略，也不改写历史设置',()=>{

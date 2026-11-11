@@ -5,14 +5,14 @@ function supportsTaskMedia(platform,refs){return ['whatsapp','telegram-k'].inclu
 
 // This fixed function alone is serialized into the account's main world. It
 // receives bounded chunks of already-owned task bytes, never paths or secrets.
-// finish may prepare/upload bytes but cannot send a message. commit-item
-// hands off synchronously after the host rechecks policy and durable intent.
+// finish may prepare/upload bytes but cannot send a message. commit-item and
+// commit-album hand off after the host rechecks policy and durable intent.
 // Original SDK bundles are never loaded.
 async function runTaskMediaPlatform(input) {
   const own=(object,key)=>object&&(typeof object==='object'||typeof object==='function')?Object.getOwnPropertyDescriptor(object,key):undefined;
   const read=(object,key)=>{for(let at=object,n=0;at&&n<8;at=Object.getPrototypeOf(at),n++){const d=own(at,key);if(d)return Object.hasOwn(d,'value')?d.value:typeof d.get==='function'?Reflect.apply(d.get,object,[]):undefined;}};
   const denied=code=>({ready:false,submitted:false,state:'not-submitted',code});
-  if(!input||!['allocate','append','finish','commit-item','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
+  if(!input||!['allocate','append','finish','commit-item','commit-album','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
   if(input.platform==='whatsapp'?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!/^\/k(?:\/|$)/.test(location.pathname))return denied('platform-origin-unconfirmed');
   const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1'),state=own(window,slot)?.value;
   const types=['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm'];
@@ -44,15 +44,19 @@ async function runTaskMediaPlatform(input) {
   if(!operation||operation.ownerId!==input.ownerId||operation.prepared!==true||typeof operation.current!=='function')return denied('prepared-operation-unavailable');
   if(input.action==='release'){
     if(operation.mediaActive)return{ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
-    operation.transfer=null;state.operations.delete(input.operationId);return{ready:true,released:true,submitted:false};
+    operation.transfer=null;operation.mediaBatch=null;state.operations.delete(input.operationId);return{ready:true,released:true,submitted:false};
   }
   const current=(allowCancelled=false)=>operation.current(allowCancelled)&&state.operations.get(input.operationId)===operation;
   if(!current())return denied('login-session-changed');
-  if(!Array.isArray(operation.mediaList)||!operation.mediaList.length||operation.mediaList.length>50||!Number.isSafeInteger(input.index)||input.index<0||input.index>=operation.mediaList.length||(operation.mediaCursor??0)!==input.index)return denied('media-order-unconfirmed');
+  // Native Web K's composer disables grouping for the entire selection when
+  // an animation is included. GIF is its animated video/document path.
+  const album=input.platform==='telegram-k'&&operation.mediaList?.length>1&&!operation.mediaList.some(ref=>ref.type==='image/gif'),albumCommit=input.action==='commit-album';
+  if(albumCommit&&!album)return denied('invalid-media-operation');
+  if(!Array.isArray(operation.mediaList)||!operation.mediaList.length||operation.mediaList.length>50||!Number.isSafeInteger(input.index)||input.index<0||input.index>=operation.mediaList.length||(operation.mediaCursor??0)!==(albumCommit?input.index+1:input.index))return denied('media-order-unconfirmed');
   const ref=operation.mediaList[input.index];
   if(!validMedia(ref))return denied('media-format-unavailable');
   if(input.action==='allocate'){
-    if(operation.transfer||operation.mediaActive)return denied('media-transfer-pending');
+    if(operation.transfer||operation.mediaActive||album&&operation.mediaBatch?.length>=10)return denied('media-transfer-pending');
     if(input.identity!==undefined&&(typeof input.identity!=='string'||!/^[0-9a-f]{64}$/.test(input.identity)||!identifier(input.jobId)))return denied('invalid-media-identity');
     if(state.mediaFileOwner!==operation.ownerId||state.mediaFileEpoch!==state.epoch||state.mediaFileAccount!==operation.accountNumber){
       state.mediaFiles=new Map();state.mediaFileOwner=operation.ownerId;state.mediaFileEpoch=state.epoch;state.mediaFileAccount=operation.accountNumber;
@@ -64,7 +68,7 @@ async function runTaskMediaPlatform(input) {
     operation.transfer={index:input.index,ref,cache,bytes:cached?ref.size:0,chunks:[],file:cached?.file??null,metadata:cached?.metadata??null};
     return{ready:true,allocated:true,submitted:false,cachedFile:!!cached};
   }
-  const transfer=operation.transfer;
+  const transfer=albumCommit?operation.mediaBatch?.at(-1)?.transfer:operation.transfer;
   if(operation.mediaActive)return{ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
   if(!transfer||transfer.index!==input.index||transfer.ref!==ref)return denied('media-transfer-unavailable');
   if(transfer.called)return{ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
@@ -95,7 +99,25 @@ async function runTaskMediaPlatform(input) {
       }else if(typeof operation.manager!=='function'||!operation.inputPeer)return denied('native-media-contract-unavailable');
       let metadata=transfer.metadata;
       if(input.platform==='telegram-k'&&!metadata){
-        if(ref.type.startsWith('image/')){const bitmap=await createImageBitmap(file);try{metadata={width:bitmap.width,height:bitmap.height};}finally{bitmap.close();}}
+        if(ref.type.startsWith('image/')){
+          const bitmap=await createImageBitmap(file);try{metadata={width:bitmap.width,height:bitmap.height};}finally{bitmap.close();}
+          if(ref.type==='image/gif'){
+            // GIF89a delays are hundredths of a second. Walk container blocks
+            // rather than decoding every animation frame or matching payload
+            // bytes that happen to resemble a Graphic Control Extension.
+            const data=new Uint8Array(await file.arrayBuffer());let at=13,duration=0,delay=0,frames=0;
+            const need=count=>{if(at+count>data.length)throw Error('gif-metadata-unavailable');};
+            need(0);if(!['GIF87a','GIF89a'].includes(String.fromCharCode(...data.subarray(0,6))))throw Error('gif-metadata-unavailable');
+            if(data[10]&128)at+=3*(1<<((data[10]&7)+1));
+            const blocks=()=>{while(true){need(1);const size=data[at++];if(!size)return;need(size);at+=size;}};
+            while(true){need(1);const tag=data[at++];if(tag===0x3b)break;
+              if(tag===0x21){need(1);const label=data[at++];if(label===0xf9){need(6);if(data[at]!==4||data[at+5]!==0)throw Error('gif-metadata-unavailable');delay=data[at+2]|data[at+3]<<8;at+=6;}else blocks();}
+              else if(tag===0x2c){need(9);const packed=data[at+8];at+=9;if(packed&128)at+=3*(1<<((packed&7)+1));need(1);at++;blocks();duration+=delay<2?10:delay;delay=0;frames++;}
+              else throw Error('gif-metadata-unavailable');
+            }
+            if(!frames||!current())return denied('media-metadata-unconfirmed');metadata.duration=Math.ceil(duration/100);metadata.isAnimated=true;
+          }
+        }
         else{
           const video=document.createElement('video'),url=URL.createObjectURL(file);
           try{metadata=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('metadata-timeout')),30000);transfer.cancelDecode=()=>{clearTimeout(timer);reject(Error('metadata-cancelled'));};video.onloadedmetadata=()=>{clearTimeout(timer);resolve({width:video.videoWidth,height:video.videoHeight,duration:Math.ceil(video.duration)});};video.onerror=()=>{clearTimeout(timer);reject(Error('metadata-unavailable'));};video.preload='metadata';video.src=url;});}
@@ -109,11 +131,17 @@ async function runTaskMediaPlatform(input) {
     }catch{return denied('media-decode-unavailable');}
   }
   if(!transfer.file||!current())return denied('media-transfer-unavailable');
-  if(input.action==='commit-item'&&!transfer.native)return denied('media-preparation-required');
-  const captionIndex=input.platform==='whatsapp'&&operation.kind==='broadcast'?0:operation.mediaList.length-1;
+  if((input.action==='commit-item'||albumCommit)&&!transfer.native)return denied('media-preparation-required');
+  if(album&&input.action==='commit-item')return denied('media-album-commit-required');
+  const captionIndex=input.platform==='telegram-k'||input.platform==='whatsapp'&&operation.kind==='broadcast'?0:operation.mediaList.length-1;
   const caption=input.index===captionIndex?operation.text:'';
   const receipt=(messageId,extra={})=>({ready:true,ownerId:operation.ownerId,submitted:true,state:'submitted',mediaSubmitted:1,receipts:[{index:input.index,assetId:ref.assetId,messageId,status:'submitted',...extra}],...extra});
-  const unknown=code=>({ready:false,ownerId:operation.ownerId,submitted:false,uncertain:true,code,mediaSubmitted:0,receipts:[{index:input.index,assetId:ref.assetId,status:'uncertain'}]});
+  const batch=albumCommit?operation.mediaBatch:[{index:input.index,ref,transfer}];
+  const unknown=code=>({ready:false,ownerId:operation.ownerId,submitted:false,uncertain:true,code,mediaSubmitted:0,receipts:batch.map(item=>({index:item.index,assetId:item.ref.assetId,status:'uncertain'}))});
+  if(albumCommit){
+    const start=Math.floor(input.index/10)*10,end=Math.min(start+9,operation.mediaList.length-1);
+    if(input.index!==end||!Array.isArray(batch)||batch.length!==end-start+1||batch.some((item,offset)=>item.index!==start+offset||item.ref!==operation.mediaList[item.index]||!item.transfer?.native||item.transfer.called))return denied('media-album-order-unconfirmed');
+  }
   operation.mediaActive=true;let handedOff=false;
   try{
     if(input.platform==='whatsapp'){
@@ -167,9 +195,9 @@ async function runTaskMediaPlatform(input) {
       const uploaded=await manager('appMessagesManager','uploadRichMessageMedia',[{peerId:Number(operation.uid),sendFileDetails:{file:transfer.file,...transfer.metadata},uploadingFileName:uploadKey,asFile:false}]);
       delete operation.cancelNativeUpload;
       if(!targetCurrent())return denied('native-media-interrupted');
-      const photo=ref.type.startsWith('image/'),mediaObject=read(uploaded,photo?'photo':'document'),mediaId=read(mediaObject,'id'),hash=read(mediaObject,'access_hash'),reference=read(mediaObject,'file_reference');
+      const photo=read(uploaded,'type')==='photo',video=read(uploaded,'type')==='video',mediaObject=read(uploaded,photo?'photo':'document'),mediaId=read(mediaObject,'id'),hash=read(mediaObject,'access_hash'),reference=read(mediaObject,'file_reference'),attributes=read(mediaObject,'attributes'),animated=Array.isArray(attributes)&&attributes.some(value=>read(value,'_')==='documentAttributeAnimated');
       const number=value=>typeof value==='string'&&/^-?\d{1,30}$/.test(value)||Number.isSafeInteger(value);
-      if(read(uploaded,'type')!==(photo?'photo':'video')||read(mediaObject,'_')!==(photo?'photo':'document')||!number(mediaId)||!number(hash)||!(reference instanceof Uint8Array)||reference.length>65536)return denied('native-media-upload-unconfirmed');
+      if(!photo&&!video||photo!==(ref.type.startsWith('image/')&&ref.type!=='image/gif')||read(mediaObject,'_')!==(photo?'photo':'document')||!number(mediaId)||!number(hash)||!(reference instanceof Uint8Array)||reference.length>65536||album&&animated)return denied('native-media-upload-unconfirmed');
       if(!await confirmTarget())return denied('native-media-owner-unconfirmed');
       // Pinned tweb isAnonymousSending uses this native group admin flag. Only
       // this proven group identity may replace the logged-in user's author ID.
@@ -177,40 +205,48 @@ async function runTaskMediaPlatform(input) {
       const randomWords=crypto.getRandomValues(new Uint32Array(2)),randomId=((BigInt(randomWords[0]&0x7fffffff)<<32n)|BigInt(randomWords[1])).toString();
       if(randomId==='0'||!current())return denied('native-media-interrupted');
       const inputMedia={_:photo?'inputMediaPhoto':'inputMediaDocument',id:{_:photo?'inputPhoto':'inputDocument',id:mediaId,access_hash:hash,file_reference:reference},ttl_seconds:0,pFlags:{}};
-      transfer.native={photo,mediaId,anonymousGroup,randomId,inputMedia};return{ready:true,finished:true,itemPrepared:true,submitted:false};
+      transfer.native={photo,mediaId,anonymousGroup,randomId,inputMedia};
+      if(album){operation.mediaBatch??=[];operation.mediaBatch.push({index:input.index,ref,transfer});operation.mediaCursor=input.index+1;operation.transfer=null;}
+      return{ready:true,finished:true,itemPrepared:true,submitted:false};
     }
     if(!targetCurrent())return denied('login-session-changed');
-    const {photo,mediaId,anonymousGroup,randomId,inputMedia}=transfer.native;
-    // This RPC's actual outer Promise is the server Updates result. sendFile's
-    // nested upload Promise is intentionally not treated as a send receipt.
-    operation.called=true;transfer.called=true;handedOff=true;
-    const updates=await manager('apiManager','invokeApi',['messages.sendMedia',{peer:operation.inputPeer,media:inputMedia,random_id:randomId,message:caption,entities:[],clear_draft:false,update_stickersets_order:false}]);
+    const randomIds=new Set(batch.map(item=>item.transfer.native.randomId));if(randomIds.size!==batch.length)return denied('media-random-id-unconfirmed');
+    // Match tweb sendGrouped's underlying native RPC. Its void outer result
+    // hides the per-item server IDs required by our durable progress contract.
+    const singles=batch.map(item=>({_: 'inputSingleMedia',media:item.transfer.native.inputMedia,random_id:item.transfer.native.randomId,message:item.index===captionIndex?operation.text:'',entities:[]}));
+    const grouped=albumCommit&&batch.length>1,params={peer:operation.inputPeer,clear_draft:false,update_stickersets_order:false,...(grouped?{multi_media:singles}:{media:singles[0].media,random_id:singles[0].random_id,message:singles[0].message,entities:[]})};
+    operation.called=true;for(const item of batch)item.transfer.called=true;handedOff=true;
+    const updates=await manager('apiManager','invokeApi',[grouped?'messages.sendMultiMedia':'messages.sendMedia',params]);
     if(!current(true)||!['updates','updatesCombined'].includes(read(updates,'_'))||!Array.isArray(read(updates,'updates')))return unknown('native-media-result-unconfirmed');
-    const list=read(updates,'updates'),mapping=list.filter(value=>read(value,'_')==='updateMessageID'&&String(read(value,'random_id'))===randomId),peerId=peer=>{const kind=read(peer,'_');return kind==='peerUser'?String(read(peer,'user_id')):kind==='peerChat'?'-'+read(peer,'chat_id'):kind==='peerChannel'?'-'+read(peer,'channel_id'):'';};
-    if(mapping.length!==1||!Number.isSafeInteger(read(mapping[0],'id'))||read(mapping[0],'id')<1)return unknown('native-media-result-unconfirmed');
-    const messageId=read(mapping[0],'id'),matches=list.filter(value=>['updateNewMessage','updateNewChannelMessage'].includes(read(value,'_'))&&read(read(value,'message'),'id')===messageId),message=read(matches[0],'message'),returnedMedia=read(message,'media');
-    const from=read(message,'from_id'),authorConfirmed=peerId(from)===operation.ownerId||anonymousGroup&&(from===undefined||peerId(from)===operation.uid);
-    if(matches.length!==1||read(read(message,'pFlags'),'out')!==true||!authorConfirmed||peerId(read(message,'peer_id'))!==operation.uid||String(read(read(returnedMedia,photo?'photo':'document'),'id'))!==String(mediaId))return unknown('native-media-result-unconfirmed');
+    const list=read(updates,'updates'),peerId=peer=>{const kind=read(peer,'_');return kind==='peerUser'?String(read(peer,'user_id')):kind==='peerChat'?'-'+read(peer,'chat_id'):kind==='peerChannel'?'-'+read(peer,'channel_id'):'';},verified=[],messageIds=new Set();
+    for(const item of batch){
+      const {photo,mediaId,anonymousGroup,randomId}=item.transfer.native,mapping=list.filter(value=>read(value,'_')==='updateMessageID'&&String(read(value,'random_id'))===randomId);
+      if(mapping.length!==1||!Number.isSafeInteger(read(mapping[0],'id'))||read(mapping[0],'id')<1||messageIds.has(read(mapping[0],'id')))continue;
+      const messageId=read(mapping[0],'id'),matches=list.filter(value=>['updateNewMessage','updateNewChannelMessage'].includes(read(value,'_'))&&read(read(value,'message'),'id')===messageId),message=read(matches[0],'message'),returnedMedia=read(message,'media');
+      const from=read(message,'from_id'),authorConfirmed=peerId(from)===operation.ownerId||anonymousGroup&&(from===undefined||peerId(from)===operation.uid);
+      if(matches.length!==1||read(read(message,'pFlags'),'out')!==true||!authorConfirmed||peerId(read(message,'peer_id'))!==operation.uid||String(read(read(returnedMedia,photo?'photo':'document'),'id'))!==String(mediaId))continue;
+      messageIds.add(messageId);verified.push({item,messageId:String(messageId),groupedId:String(read(message,'grouped_id')??'')});
+    }
+    if(!verified.length)return unknown('native-media-result-unconfirmed');
+    const groupConfirmed=!grouped||verified.every(value=>/^-?[1-9]\d{0,29}$/.test(value.groupedId)&&value.groupedId===verified[0].groupedId);
     // The server receipt is already known. Local UI synchronization is a
     // separate owned operation: it must not delay/erase that receipt or turn
     // a hung local RPC into a reason to send the media again.
     state.localUpdates??=new Map();
     for(const [key,value]of state.localUpdates)if(state.localUpdates.size>=128&&value.state!=='pending')state.localUpdates.delete(key);
-    const localUpdateId=input.operationId+':'+input.index;
-    let localUpdateState='blocked';
-    if(state.localUpdates.size<128){
-      const update={id:localUpdateId,operationId:input.operationId,index:input.index,ownerId:operation.ownerId,state:'pending',promise:null};state.localUpdates.set(localUpdateId,update);
-      try{update.promise=Promise.resolve(manager('apiUpdatesManager','processUpdateMessage',[updates]));update.promise.then(()=>{update.state='applied';update.promise=null;},()=>{update.state='failed';update.promise=null;});}
-      catch{update.state='failed';}
-      localUpdateState=update.state;
-    }
-    operation.mediaCursor=input.index+1;operation.transfer=null;return receipt(String(messageId),{localUpdateState,localUpdateId});
+    const localRecords=verified.map(value=>{const localUpdateId=input.operationId+':'+value.item.index,entry={id:localUpdateId,operationId:input.operationId,index:value.item.index,ownerId:operation.ownerId,state:state.localUpdates.size<128?'pending':'blocked',promise:null};if(entry.state==='pending')state.localUpdates.set(localUpdateId,entry);return{value,entry};});
+    const pending=localRecords.map(value=>value.entry).filter(entry=>entry.state==='pending');
+    if(pending.length)try{const promise=Promise.resolve(manager('apiUpdatesManager','processUpdateMessage',[updates]));for(const entry of pending)entry.promise=promise;promise.then(()=>{for(const entry of pending){entry.state='applied';entry.promise=null;}},()=>{for(const entry of pending){entry.state='failed';entry.promise=null;}});}catch{for(const entry of pending)entry.state='failed';}
+    const received=new Map(localRecords.map(({value,entry})=>[value.item.index,{index:value.item.index,assetId:value.item.ref.assetId,messageId:value.messageId,status:'submitted',...(grouped&&/^-?[1-9]\d{0,29}$/.test(value.groupedId)?{groupedId:value.groupedId}:{}),localUpdateState:entry.state,localUpdateId:entry.id}]));
+    const receipts=batch.map(item=>received.get(item.index)||{index:item.index,assetId:item.ref.assetId,status:'uncertain'}),confirmed=verified.length===batch.length&&groupConfirmed;
+    operation.mediaCursor=input.index+1;operation.transfer=null;if(albumCommit)operation.mediaBatch=[];
+    return{ready:confirmed,ownerId:operation.ownerId,submitted:confirmed,...(confirmed?{state:'submitted'}:{uncertain:true,code:groupConfirmed?'native-media-result-unconfirmed':'native-media-group-unconfirmed'}),mediaSubmitted:verified.length,receipts};
   }catch{return handedOff?unknown('native-media-result-uncertain'):denied('native-media-preparation-failed');}
   finally{delete operation.cancelNativeUpload;operation.mediaActive=false;}
 }
 
 async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProgress,current=()=>true,onTiming,now=()=>performance.now()}={}) {
-  const receipts=[];let entered=false,submitted=0,iterator,exhausted=false,feedback,readVerifyMs=0,transferMs=0,cacheHit=false,bytes=0;
+  const receipts=[],album=input.platform==='telegram-k'&&input.mediaList?.length>1&&!input.mediaList.some(ref=>ref.type==='image/gif');let entered=false,submitted=0,iterator,exhausted=false,feedback,readVerifyMs=0,transferMs=0,cacheHit=false,bytes=0;
   const stopped=code=>({submitted:false,...(entered?{uncertain:true}:{state:'not-submitted'}),code,mediaSubmitted:submitted,receipts});
   const active=()=>!input.signal?.aborted&&current();
   const report=(phase,index,durationMs,extra={})=>{
@@ -243,19 +279,24 @@ async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProg
           report('media-transfer',event.index,transferMs,{cacheHit,bytes});
           result=await timed('native-prepare',event.index,()=>invoke({...base,action:'finish'}));
           if(result?.ready!==true||result.itemPrepared!==true||!active())return stopped(result?.code||'native-media-preparation-unconfirmed');
+          // Telegram's native album RPC accepts at most ten already-uploaded
+          // items. A single trailing item remains a normal media submission.
+          if(album&&event.index%10!==9&&event.index!==input.mediaList.length-1)continue;
+          const indexes=album?Array.from({length:event.index%10+1},(_,offset)=>event.index-event.index%10+offset):[event.index];
           const intentStarted=now();
           if(!entered&&(typeof beginSubmit!=='function'||await beginSubmit()!==true))return stopped('cancelled-before-submit');
           if(!active())return stopped('cancelled-before-submit');
-          const durable=await recordMediaProgress({index:event.index,assetId:input.mediaList[event.index].assetId,status:'uncertain'});
+          let durable=true;for(const index of indexes)if(await recordMediaProgress({index,assetId:input.mediaList[index].assetId,status:'uncertain'})!==true){durable=false;break;}
           timing('durable-intent',event.index,intentStarted);
           if(durable!==true)return stopped('media-progress-storage-unavailable');
           if(!active())return stopped('cancelled-before-submit');
           entered=true;
-          result=await timed('native-submit',event.index,()=>invoke({...base,action:'commit-item'}));
+          result=await timed('native-submit',event.index,()=>invoke({...base,action:album?'commit-album':'commit-item'}));
           if(Array.isArray(result?.receipts))receipts.push(...result.receipts);
-          if(result?.submitted===true&&result.mediaSubmitted===1)submitted++;
+          const acknowledged=album?new Set((result?.receipts||[]).filter(value=>value.status==='submitted'&&indexes.includes(value.index)&&value.assetId===input.mediaList[value.index].assetId).map(value=>value.index)).size:result?.submitted===true&&result.mediaSubmitted===1?1:0;
+          submitted+=acknowledged;
           if(Array.isArray(result?.receipts))for(const receipt of result.receipts)if(await timed('durable-ack',event.index,()=>recordMediaProgress(receipt))!==true)return stopped('media-progress-storage-unavailable');
-          if(result?.submitted!==true||result.uncertain||result.mediaSubmitted!==1)return stopped(result?.code||'native-media-result-unconfirmed');
+          if(result?.submitted!==true||result.uncertain||result.mediaSubmitted!==indexes.length||acknowledged!==indexes.length)return stopped(result?.code||'native-media-result-unconfirmed');
         }else return stopped('media-transfer-unconfirmed');
         if(result?.ready!==true)return stopped(result?.code||'media-transfer-unconfirmed');
       }

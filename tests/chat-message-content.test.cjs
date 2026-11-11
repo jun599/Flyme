@@ -36,8 +36,21 @@ function guest(platform='whatsapp'){
   if(platform.startsWith('telegram-'))run("if(typeof telegramIncomingFrontier!=='undefined')telegramIncomingFrontier=99;telegramBaselineSecond=Math.floor(Date.now()/1000)-1;");
   function sync(){if(!context)return;context.meta=rows.map(row=>({id:row.id,timestamp:row.timestamp,star:false,fromMe:row.self,remoteId:'90001@lid'}));run('whatsappMessageDirections=new Map(meta.map(value=>[value.id,value]));telegramMessageMetadata=new Map(meta.filter(value=>/^[1-9]\\d*$/.test(value.id)).map(value=>[value.id,{messageId:value.id,timestamp:value.timestamp,self:value.fromMe}]));');}
   const records=()=>run('[...messages.values()]');
-  return {body,add,rows,requests,pending,shown,sent,native,run,context,sync,scan:()=>run('scan()'),records,resolve:async(index,result)=>{pending[index].resolve(result);await settle();},reject:async(index)=>{pending[index].reject(Error('public fixture rejection'));await settle();}};
+  return {body,add,rows,requests,pending,shown,sent,native,run,context,sync,scan:()=>run('scan()'),records,resolve:async(index,result)=>{pending[index].resolve(result);await settle();},reject:async(index,error=Error('public fixture rejection'))=>{pending[index].reject(error);await settle();}};
 }
+
+test('来信失败只显示固定分类与HTTP状态，不展示服务原文、地址或凭据',()=>{
+  const g=guest();
+  const cases=[['Google 网页翻译返回 HTTP 429，public-private-value','HTTP 429'],['Google 网页翻译返回 HTTP 403','HTTP 403'],['Google 网页翻译返回 HTTP 503','HTTP 503'],['The operation was aborted due to timeout','超时'],['无法连接 Google 网页翻译','无法连接'],['翻译等待队列已满','队列已满'],['Google 网页翻译没有返回译文','有效译文'],['public-private-value https://private.invalid?token=hidden','翻译请求未完成']];
+  for(const [message,expected]of cases){g.context.publicFailure=Error(message);const reason=g.run('incomingFailureReason(publicFailure)');assert.ok(reason.includes(expected),reason);assert.doesNotMatch(reason,/public-private|private.invalid|hidden/);}
+  g.context.publicFailure=Error('EACCES: public-private-cache-file');assert.match(g.run('incomingFailureReason(publicFailure)'),/本地读写失败（EACCES）/);assert.doesNotMatch(g.run('incomingFailureReason(publicFailure)'),/public-private/);
+});
+
+for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])test(platform+' Google失败原因随原操作保留，显式重试成功后清除，不自动重发',async()=>{
+  const g=guest(platform);g.add([g.body('Public translation failure classification')]);g.scan();await g.reject(0,Error('Google 网页翻译返回 HTTP 429，public-private-response'));
+  for(let i=0;i<4;i++)g.scan();const record=g.records()[0];assert.equal(record.state,'failed');assert.match(record.failureReason,/HTTP 429/);assert.doesNotMatch(record.failureReason,/public-private-response/);assert.equal(g.requests.length,1);
+  record.retry=true;record.state='queued';g.run('pump()');assert.equal(record.failureReason,'');assert.equal(g.requests.length,2);assert.equal(g.requests[1].retry,true);await g.resolve(1,{text:'Public recovered translation'});g.scan();assert.equal(record.state,'done');assert.equal(record.failureReason,'');assert.equal(g.requests.length,2);
+});
 
 
 test('WA已识别原生消息独立处理时状态不误报全部自动翻译暂停，TG未知仍保持暂停',()=>{
@@ -124,12 +137,15 @@ test('手动重译300项容量到限只拒绝新操作，不淘汰在途或已�
   g.run('messages.delete(messages.keys().next().value);');assert.equal(g.run('incomingRetryCapacity({retry:false})'),true);assert.equal(g.records().length,299);
 });
 
+// This DOM/body fixture deliberately has no native event source. TG arrival
+// positives/dedup live in telegram-context-preload + telegram-arrivals-bridge
+// and production sandbox integration telegram-unread.cjs; DOM cannot notify.
 for(const platform of ['telegram-k','telegram-z']){
-  test(platform+' 尾锚点卸载、删除、空列表恢复后的首条稳定新ID通知和翻译各一次',()=>{
+  test(platform+' 尾锚点卸载、删除、空列表恢复后的首条稳定新ID翻译一次，DOM不重复发提醒',()=>{
     for(const emptyScan of [false,true]){
       const g=guest(platform),tail=g.add([g.body('Public baseline tail')],{old:true,id:'100'});g.run('captureBaseline()');tail.connected=false;if(emptyScan)g.scan();
       g.add([g.body('Public first new after lost tail')],{id:'101'});g.scan();g.scan();
-      assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public first new after lost tail');assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,1);
+      assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public first new after lost tail');assert.equal(g.sent.filter(x=>x.channel==='free:chat:new-message').length,0,'TG reminders must use the independent native arrival source');
     }
   });
   test(platform+' 旧history重挂和删除末条不降低ID前沿，不冒充新来信',async()=>{
@@ -137,13 +153,13 @@ for(const platform of ['telegram-k','telegram-z']){
     g.add([g.body('Public unseen older history')],{old:true,id:'150'});g.add([g.body('Public remounted tail')],{old:true,id:'200'});g.scan();
     assert.equal(g.requests.length,0);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,0);
     for(const row of g.rows)row.connected=false;g.scan();g.add([g.body('Public lower history after empty')],{old:true,id:'175'});g.scan();assert.equal(g.requests.length,0);
-    await settle();g.add([g.body('Public genuine next message')],{id:'201'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,1);
+    await settle();g.add([g.body('Public genuine next message')],{id:'201'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel==='free:chat:new-message').length,0);
   });
   test(platform+' 无已知基线或非服务端消息ID时只建基线，不能认作新来信',()=>{
     const g=guest(platform);g.run("if(typeof telegramIncomingFrontier!=='undefined')telegramIncomingFrontier=null;");
     g.add([g.body('Public unknown initial history')],{old:true,id:'500'});g.scan();assert.equal(g.requests.length,0);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,0);
     for(const id of ['pending-id','501.0001','-1'])g.add([g.body('Public unknown non-server message')],{id});g.scan();assert.equal(g.requests.length,0);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,0);
-    g.add([g.body('Public first reliable post-baseline message')],{id:'501'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,1);
+    g.add([g.body('Public first reliable post-baseline message')],{id:'501'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel==='free:chat:new-message').length,0);
   });
   test(platform+' 己方ID纳入基线，隐藏的其他页面ID不能污染当前前沿',async()=>{
     const g=guest(platform);g.add([g.body('Public baseline incoming')],{old:true,id:'100'});g.add([g.body('Public later own')],{old:true,id:'110',self:true});
@@ -156,7 +172,7 @@ for(const platform of ['telegram-k','telegram-z']){
     first.connected=false;g.add([g.body('Public next peer initial history')],{old:true,id:'50'});
     g.run(`unitNextContext={conversationId:'90002@lid',conversationKey:'${platform}:90002@lid',conversationType:'private'};detectContext=()=>unitNextContext;config.conversationKey=unitNextContext.conversationKey;unitRefreshContext();`);
     g.scan();assert.equal(g.requests.length,0);assert.equal(g.run('telegramIncomingFrontier'),50);
-    g.add([g.body('Public next peer first incoming')],{id:'51'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel===(platform.startsWith('telegram-')?'free:chat:new-message':'fixture:arrival')).length,1);
+    g.add([g.body('Public next peer first incoming')],{id:'51'});g.scan();assert.equal(g.requests.length,1);assert.equal(g.sent.filter(x=>x.channel==='free:chat:new-message').length,0);
   });
 }
 for(const platform of ['whatsapp','whatsapp-pure']){
@@ -234,13 +250,13 @@ test('300候选发现边界不能截断同一物理消息，展示/回包/两种
   const anchored=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey,'boundary-reply'))"));assert.equal(anchored.messages.length,1);assert.equal(anchored.messages[0].text,'Whole 305-part translation');g.scan();assert.equal(g.requests.length,1);
 });
 
-for(const platform of ['telegram-k','telegram-z'])test(platform+' 空基线首条今日消息翻译与提醒独立于历史开关，同秒无前沿不捏造提醒',async()=>{
+for(const platform of ['telegram-k','telegram-z'])test(platform+' 空基线首条今日消息翻译独立于历史开关，DOM不捏造native提醒',async()=>{
   for(const age of ['later','same-second','yesterday','unknown']){
     const g=guest(platform);g.run('telegramIncomingFrontier=null;captureBaseline();');
     const baseline=g.run('telegramBaselineSecond'),row=g.add([g.body('Public first '+age)],{id:'501'});
     row.timestamp=age==='unknown'?null:age==='yesterday'?Math.floor(new Date().setHours(0,0,0,0)/1000)-1:baseline+(age==='later'?1:0);g.sync();g.scan();
     assert.equal(g.requests.length,['later','same-second'].includes(age)?1:0,age);
-    assert.equal(g.sent.filter(value=>value.channel==='free:chat:new-message').length,age==='later'?1:0,age);
+    assert.equal(g.sent.filter(value=>value.channel==='free:chat:new-message').length,0,age+' DOM must not duplicate native arrival notifications');
     if(g.requests.length){await g.resolve(0,{text:'Public translated first'});assert.equal(g.shown.length,0,'settlement queues the render scan');g.scan();assert.equal(g.shown.at(-1).result,'Public translated first');}
     else if(age==='yesterday'){await settle();g.scan();assert.equal(g.records()[0].state,'manual');assert.equal(g.records()[0].manual,'old');}
     else assert.equal(g.records()[0].historyUnknown,true);

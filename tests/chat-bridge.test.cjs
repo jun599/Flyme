@@ -12,7 +12,7 @@ const deferred = () => {
 function harness(t, translator = async ({ text }) => ({ text: '译文：' + text }), options={}) {
   const ipcMain = new EventEmitter(), handlers = new Map();
   ipcMain.handle = (channel, handler) => handlers.set(channel, handler);
-  const guest = [], host = [], calls = [], reports = [], nativeWrites = [];
+  const guest = [], host = [], calls = [], reports = [], nativeWrites = [],cacheStates=[];
   const account = {
     id: 'account-a', name: '测试账号', platform: 'demo',
     translation: { incoming: true, outgoing: true, from: 'auto', to: 'zh', outgoingTo: 'en', fontSize: 16, fontColor: '#18a058' },
@@ -37,7 +37,7 @@ function harness(t, translator = async ({ text }) => ({ text: '译文：' + text
     getService: () => service, getSelectedId: () => selectedId,
     translate: input => { calls.push(structuredClone(input)); return translator(input); },
     getSettings:()=>settings,cacheFile:options.cacheFile,getCacheIdentity:options.getCacheIdentity,translateOverride:options.translateOverride,
-    send: payload => host.push(structuredClone(payload)), report: value => reports.push(value)
+    send: payload => host.push(structuredClone(payload)), report: value => reports.push(value),onCacheState:error=>cacheStates.push(error)
   });
   const event = { sender: webContents, senderFrame: webContents.mainFrame };
   t.after(async () => {
@@ -46,7 +46,7 @@ function harness(t, translator = async ({ text }) => ({ text: '译文：' + text
     bridge.commands.clear();
   });
   return {
-    ipcMain, account, service, settings,webContents, record, views, bridge, event, guest, host, calls, reports, nativeWrites,
+    ipcMain, account, service, settings,webContents, record, views, bridge, event, guest, host, calls, reports, nativeWrites,cacheStates,
     select(id) { selectedId = id; },
     invoke(payload, sender = event) { return Promise.resolve().then(() => handlers.get('free:chat:translate')(sender, payload)); },
     insert(payload, sender = event) { return Promise.resolve().then(() => handlers.get('free:chat:insert-text')(sender, payload)); },
@@ -136,7 +136,7 @@ for(const platform of ['telegram-k','telegram-z'])test(platform+' 本人展示�
   h.settings.historyTranslation=true;assert.equal((await h.invoke({...payload,text:'Public enabled own history',timestamp:Math.floor(h.record.historyBoundary/1000)-1})).text,'译文：Public enabled own history');
 });
 
-test('WA原生检测因容量暂停时DOM路径不能绕过去重继续发提醒，其他平台保持原路径',t=>{
+test('WA/TG原生检测独立于DOM路径，容量暂停不能绕过去重，其他平台仍保留原路径',t=>{
   const h=harness(t),arrivals=[];h.bridge.onMessage=record=>arrivals.push(record.id);h.emit('ready',{pageToken:'fixture-page-token'});
   const payload={conversationId:'peer-a',conversationKey:'conversation-a',preview:'Public fixture text'};
   for(const platform of ['whatsapp','whatsapp-pure']){h.account.platform=platform;
@@ -145,7 +145,8 @@ test('WA原生检测因容量暂停时DOM路径不能绕过去重继续发提醒
   }
   assert.deepEqual(arrivals,[]);
   h.record.waActivity={state:'unavailable',reason:'module-unavailable',messagesReady:false};h.emit('new-message',payload);assert.equal(arrivals.length,0,'WA direct DOM IPC cannot bypass the unified native ledger');
-  h.account.platform='telegram-k';h.record.waActivity={state:'unavailable',reason:'dedup-capacity-reached',messagesReady:false};h.emit('new-message',payload);assert.equal(arrivals.length,1);
+  for(const platform of ['telegram-k','telegram-z']){h.account.platform=platform;h.record.waActivity={state:'unavailable',reason:'dedup-capacity-reached',messagesReady:false};h.emit('new-message',payload);assert.equal(arrivals.length,0,'TG DOM also cannot bypass its native arrival sequence');}
+  h.account.platform='demo';h.emit('new-message',payload);assert.equal(arrivals.length,1,'Non-native fixture platform retains its existing DOM path');
 });
 
 const nativePayload=(command,text=command.text)=>({commandId:command.commandId,pageToken:command.pageToken,conversationKey:command.conversationKey,text});
@@ -590,6 +591,7 @@ test('有效接收关闭先返回禁用状态：自动或旧手译retry均不读
 test('关闭不清持久缓存，重新开启后相同消息零额外API复用；己方也服从有效接收开关',async t=>{
   const fs=require('node:fs'),h=diskCacheHarness(t),payload=h.message('Have you eaten?');
   assert.equal((await h.invoke(payload)).text,'译文：Have you eaten?');assert.equal(h.calls.length,1);
+  await h.bridge.flushCaches();
   const before=fs.readFileSync(h.cacheFile,'utf8');h.account.translation.incoming=false;
   for(const direction of ['incoming','self'])assert.deepEqual(await h.invoke({...payload,direction}),{code:-777,manual:'received',text:''});
   assert.equal(fs.readFileSync(h.cacheFile,'utf8'),before);assert.equal(h.bridge.translationCache.get('en','zh',payload.text),'译文：Have you eaten?');assert.equal(h.calls.length,1);
@@ -611,18 +613,17 @@ test('有效接收关闭拒绝旧手译retry但保留页面/来源/选择校验�
   });
 });
 
-test('关闭有效接收后旧自动API和缓存写入迟到结果均丢弃，不复显译文或清已有缓存',async t=>{
+test('关闭有效接收后丢弃迟到API，已显示结果的缓存保存不复显译文或清已有缓存',async t=>{
   for(const stage of ['api','cache'])await t.test(stage,async t=>{
     const operation=deferred(),h=stage==='cache'?diskCacheHarness(t):whatsappHarness(t,'whatsapp',()=>operation.promise);
     h.bridge.translationCache.set('en','zh','Earlier public cache','保留旧缓存');
-    const hold=stage==='cache'?holdCacheWrite(h):null,pending=h.invoke(h.message('Late after disabled')),rejected=assert.rejects(pending,/变化|丢弃/);
-    if(hold)await hold.entered;else await new Promise(setImmediate);
+    const hold=stage==='cache'?holdCacheWrite(h):null,pending=h.invoke(h.message('Late after disabled'));
+    let saving,rejected;if(hold){assert.equal((await pending).text,'译文：Late after disabled');saving=h.bridge.flushCaches();await hold.entered;}else{rejected=assert.rejects(pending,/变化|丢弃/);await new Promise(setImmediate);}
     h.account.translation.incoming=false;
     if(hold)hold.release();else operation.resolve({text:'不得展示迟到译文'});
-    await rejected;
+    if(hold)await saving;else await rejected;
     if(stage==='api')assert.equal(h.bridge.translationCache.get('en','zh','Late after disabled'),undefined);
-    // An atomic cache write already in progress may finish; it must never become
-    // a display result while the effective switch remains off.
+    // Persistence of a result accepted before disabling does not re-run display.
     assert.deepEqual(await h.invoke(h.message('Late after disabled')),{code:-777,manual:'received',text:''});
     assert.equal(h.bridge.translationCache.get('en','zh','Earlier public cache'),'保留旧缓存');assert.equal(h.commands('send').length,0);
   });
@@ -979,8 +980,8 @@ test('提示词缓存按稳定身份侧文件隔离，默认/自定义/恢复默
   const cacheFile=path.join(directory,'translation-cache.json');let identity='';
   const h=harness(t,async({text})=>({text:(identity?'custom:':'default:')+text}),{cacheFile,getCacheIdentity:()=>identity,settings:{historyTranslation:true}});h.account.platform='whatsapp';h.emit('ready',{pageToken:'wa-unit-page-token'});
   const payload={...incoming('Public text'),pageToken:'wa-unit-page-token',timestamp:Date.now()/1000,star:false};
-  assert.equal((await h.invoke(payload)).text,'default:Public text');const defaultBytes=fs.readFileSync(cacheFile,'utf8');
-  identity='a'.repeat(64);h.bridge.update();assert.equal((await h.invoke(payload)).text,'custom:Public text');assert.equal(fs.readFileSync(cacheFile,'utf8'),defaultBytes);
+  assert.equal((await h.invoke(payload)).text,'default:Public text');await h.bridge.flushCaches();const defaultBytes=fs.readFileSync(cacheFile,'utf8');
+  identity='a'.repeat(64);h.bridge.update();assert.equal((await h.invoke(payload)).text,'custom:Public text');await h.bridge.flushCaches();assert.equal(fs.readFileSync(cacheFile,'utf8'),defaultBytes);
   const sidecar=path.join(directory,'translation-cache.prompt-'+identity+'.json');assert.ok(fs.existsSync(sidecar));
   await h.prepare({text:'公开反向原文'});assert.equal(h.bridge.cacheFor(h.record).get('en','zh','custom:公开反向原文'),'公开反向原文');
   identity='';h.bridge.update();assert.equal((await h.invoke(payload)).text,'default:Public text');assert.equal(h.calls.length,3);
@@ -1131,26 +1132,26 @@ test('Bridge全部提示词命名空间共享一个写入器，prepare预热且f
  await h.invoke(h.message('Default namespace'));h.bridge.getCacheIdentity=()=>identity;await h.invoke(h.message('Prompt namespace'));h.bridge.getCacheIdentity=()=>'b'.repeat(64);await h.invoke(h.message('Second prompt namespace'));await h.bridge.flushCaches();
  assert.equal(h.bridge.translationCaches.size,3);assert.equal(h.bridge.cacheWriter.worker,worker);assert.ok([...h.bridge.translationCaches.values()].every(cache=>cache.writer===h.bridge.cacheWriter));assert.equal(h.bridge.cacheWriter.sequence,3);
 });
-test('incoming缓存写盘期间可切换或更新配置，await后旧结果不能展示',async t=>{
+test('incoming成功立即返回且不等待缓存写盘，随后切换或配置变化不触发第二次显示',async t=>{
  for(const mutation of ['page','config','readonly'])await t.test(mutation,async t=>{
-  const h=diskCacheHarness(t),hold=holdCacheWrite(h),pending=h.invoke(h.message('Late cached result')),rejected=assert.rejects(pending,/变化|丢弃/);await hold.entered;
-  assert.equal(h.bridge.translationCache.get('en','zh','Late cached result'),undefined);
+  const h=diskCacheHarness(t),hold=holdCacheWrite(h),result=await h.invoke(h.message('Late cached result'));assert.equal(result.text,'译文：Late cached result');
+  assert.equal(h.bridge.translationCache.get('en','zh','Late cached result'),result.text);const saving=h.bridge.flushCaches();await hold.entered;
   if(mutation==='page')h.record.chatRevision++;else if(mutation==='config')h.bridge.update();else h.settings.readOnlyInspection=true;
-  hold.release();await rejected;assert.equal(h.commands('send').length,0);
+  hold.release();await saving;assert.equal(h.calls.length,1);assert.equal(h.commands('send').length,0);assert.equal(h.host.length,0);
  });
 });
 test('清空与在途缓存写串行，新请求等待清空而不复活旧结果',async t=>{
- const fs=require('node:fs'),h=diskCacheHarness(t),hold=holdCacheWrite(h),old=h.invoke(h.message('Old before clear')),rejected=assert.rejects(old,/缓存|丢弃/);await hold.entered;
+ const fs=require('node:fs'),h=diskCacheHarness(t),hold=holdCacheWrite(h);await h.invoke(h.message('Old before clear'));const saving=h.bridge.flushCaches();await hold.entered;
  const generation=h.bridge.cacheGeneration,clearing=h.bridge.clearCache();assert.equal(h.bridge.cacheGeneration,generation+1);
  const fresh=h.invoke(h.message('Fresh after clear'));await new Promise(setImmediate);assert.equal(h.calls.length,1);
- hold.release();await rejected;await clearing;await fresh;
+ hold.release();await saving;await clearing;await fresh;await h.bridge.flushCaches();
  const onDisk=JSON.parse(fs.readFileSync(h.cacheFile,'utf8'));assert.equal(onDisk['en->zh']['Old before clear'],undefined);assert.equal(onDisk['en->zh']['Fresh after clear'],'译文：Fresh after clear');
 });
-test('显式重译等待磁盘期间旧HTTP不能覆盖新缓存或返回旧译文',async t=>{
+test('显式重译立即显示，随后磁盘保存期间旧HTTP不能覆盖新缓存或返回旧译文',async t=>{
  const operations=[],h=diskCacheHarness(t,()=>{const p=deferred();operations.push(p);return p.promise;}),hold=holdCacheWrite(h),text='Retry disk race';
  const old=h.invoke(h.message(text)),oldRejected=assert.rejects(old,/重译|丢弃/);await new Promise(setImmediate);
- const retry=h.invoke(h.message(text,{retry:true}));await new Promise(setImmediate);operations[1].resolve({text:'Fresh explicit result'});await hold.entered;
- operations[0].resolve({text:'Stale automatic result'});await oldRejected;hold.release();assert.equal((await retry).text,'Fresh explicit result');assert.equal(h.bridge.translationCache.get('en','zh',text),'Fresh explicit result');assert.equal((await h.invoke(h.message(text))).text,'Fresh explicit result');
+ const retry=h.invoke(h.message(text,{retry:true}));await new Promise(setImmediate);operations[1].resolve({text:'Fresh explicit result'});assert.equal((await retry).text,'Fresh explicit result');const saving=h.bridge.flushCaches();await hold.entered;
+ operations[0].resolve({text:'Stale automatic result'});await oldRejected;hold.release();await saving;assert.equal(h.bridge.translationCache.get('en','zh',text),'Fresh explicit result');assert.equal((await h.invoke(h.message(text))).text,'Fresh explicit result');
 });
 test('发送译文反向缓存的await后再次检查草稿、配置、账号和缓存代际，不晚填或发送',async t=>{
  for(const mutation of ['draft','config','selection','clear','service','readonly'])await t.test(mutation,async t=>{
@@ -1164,14 +1165,23 @@ test('附件附言反向缓存等待期间取消不返回译文、不发消息',
  const h=diskCacheHarness(t),payload=captionPayload(h),hold=holdCacheWrite(h),pending=h.caption(payload),rejected=assert.rejects(pending,/未完成|保留/);await hold.entered;
  h.emit('caption-cancel',{pageToken:payload.pageToken,requestId:payload.requestId});hold.release();await rejected;assert.equal(h.commands('send').length,0);assert.equal(h.bridge.captionRequests.size,0);
 });
-test('真实缓存IO失败暴露保存错误，不把HTTP成功当作翻译展示或发送成功',async t=>{
+test('来信缓存IO失败保留已显示译文并单独警告，发送反向缓存仍按ACK保护',async t=>{
  const fs=require('node:fs'),h=diskCacheHarness(t);fs.mkdirSync(h.cacheFile+'.tmp');
- await assert.rejects(h.invoke(h.message('Failed cache write')),/缓存保存失败/);assert.equal(h.bridge.translationCache.get('en','zh','Failed cache write'),undefined);
+ assert.equal((await h.invoke(h.message('Failed cache write'))).text,'译文：Failed cache write');await assert.rejects(h.bridge.flushCaches(),/缓存保存失败/);assert.match(h.cacheStates.at(-1).message,/缓存保存失败/);
+ assert.equal(h.bridge.translationCache.get('en','zh','Failed cache write'),'译文：Failed cache write');assert.equal((await h.invoke(h.message('Failed cache write'))).text,'译文：Failed cache write');assert.equal(h.calls.length,1,'保存失败后同消息不再次请求API');
  await h.prepare();assert.equal(h.host.at(-1).stage,'error');assert.match(h.host.at(-1).error,/缓存保存失败/);assert.equal(h.commands('stage').length,0);assert.equal(h.commands('send').length,0);
- fs.rmdirSync(h.cacheFile+'.tmp');await h.bridge.clearCache();assert.equal((await h.invoke(h.message('Recovered cache write'))).text,'译文：Recovered cache write');
+ fs.rmdirSync(h.cacheFile+'.tmp');await h.bridge.flushCaches();assert.equal(h.cacheStates.at(-1),null);await h.bridge.clearCache();assert.equal((await h.invoke(h.message('Recovered cache write'))).text,'译文：Recovered cache write');
 });
 test('退出停接收后closeCaches等待在途真实写盘并关闭唯一线程',async t=>{
- const fs=require('node:fs'),h=diskCacheHarness(t),hold=holdCacheWrite(h),pending=h.invoke(h.message('Closing persistence')),rejected=assert.rejects(pending,/变化|丢弃|退出/);await hold.entered;
- h.bridge.close();let done=false;const close=h.bridge.closeCaches().then(()=>{done=true;});await new Promise(setImmediate);assert.equal(done,false);hold.release();await rejected;await close;
+ const fs=require('node:fs'),h=diskCacheHarness(t),hold=holdCacheWrite(h);assert.equal((await h.invoke(h.message('Closing persistence'))).text,'译文：Closing persistence');
+ h.bridge.close();let done=false;const close=h.bridge.closeCaches().then(()=>{done=true;});await hold.entered;await new Promise(setImmediate);assert.equal(done,false);hold.release();await close;
  assert.equal(h.bridge.cacheWriter.worker,null);assert.equal(JSON.parse(fs.readFileSync(h.cacheFile,'utf8'))['en->zh']['Closing persistence'],'译文：Closing persistence');await assert.rejects(h.invoke(h.message('After close')),/退出|关闭/);
+});
+
+test('多个提示词缓存分别保存失败时，恢复一个文件不能清掉另一个文件的全局警告',async t=>{
+ const fs=require('node:fs'),path=require('node:path'),h=diskCacheHarness(t),first=h.bridge.translationCache;h.bridge.getCacheIdentity=()=>'a'.repeat(64);const second=h.bridge.cacheFor(h.record);
+ fs.mkdirSync(first.file+'.tmp');fs.mkdirSync(second.file+'.tmp');first.remember('en','zh','One','一');second.remember('en','zh','Two','二');
+ await assert.rejects(first.flush(),/缓存保存失败/);await assert.rejects(second.flush(),/缓存保存失败/);assert.equal(h.bridge.cacheErrors.size,2);
+ fs.rmdirSync(first.file+'.tmp');await first.flush();assert.equal(h.bridge.cacheErrors.size,1);assert.ok(h.cacheStates.at(-1) instanceof Error);
+ fs.rmdirSync(second.file+'.tmp');await second.flush();assert.equal(h.bridge.cacheErrors.size,0);assert.equal(h.cacheStates.at(-1),null);assert.equal(JSON.parse(fs.readFileSync(second.file,'utf8'))['en->zh'].Two,'二');
 });

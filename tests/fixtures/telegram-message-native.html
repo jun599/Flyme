@@ -30,6 +30,8 @@
   function requireContract(ok,message){if(!ok)throw Error('Self-authored fixture contract mismatch: '+message);}
   const proxy={
     mirrors:{peers,messages},
+    getMessageFromStorage(key,mid){if(key.endsWith('history')&&Number.isInteger(mid)&&mid<4294967296)key='0_history';return this.mirrors.messages[key]?.[mid];},
+    getMessageByPeer(peer,mid){return this.getMessageFromStorage(peer+'_history',mid)||this.getMessageFromStorage(peer+'_logs',mid);},
     getTabState(){return tab;},
     async invoke(channel,payload,ack){
       requireContract(channel==='manager'&&ack===false,'manager channel/ack');

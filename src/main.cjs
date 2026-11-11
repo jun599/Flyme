@@ -3,7 +3,7 @@ const {app,BrowserWindow,WebContentsView,ipcMain,session,net,protocol,Menu,dialo
 const fs=require('node:fs');
 const path=require('node:path');
 const {pathToFileURL,fileURLToPath}=require('node:url');
-const {Store,PLATFORMS,assertAccountPlatformAvailable,webURL,validateMessages,translate,parseProxyInput,proxyConfig,settingsConfig,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
+const {Store,PLATFORMS,assertAccountPlatformAvailable,webURL,validateMessages,translate:translateCore,parseProxyInput,proxyConfig,settingsConfig,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
 const {ChatBridge}=require('./chat-bridge.cjs');
 const {resolveAccountStatus}=require('./account-status.cjs');
 const {BackgroundViews}=require('./background-views.cjs');
@@ -68,9 +68,16 @@ const decode=value=>{
   try {return safeStorage.decryptString(Buffer.from(value,'base64'));}
   catch {throw new Error('凭据无法解密，请重新输入并保存');}
 };
+function translate(service,input,decode) {
+  if(service?.provider!=='google')return translateCore(service,input,decode);
+  // Share Chromium's system network route, without any chat account's proxy or cookies.
+  const google=session.fromPartition('flyme-google-translation',{cache:false});
+  return translateCore(service,input,decode,(url,options)=>google.fetch(url,{...options,credentials:'omit'}));
+}
 let win,store,tray,chatBridge,contactBridge,contactExportBridge,quitting=false,shown=false,bounds=null,currentView=null,activationTicket=0,nativeModalDepth=0;
 let windowPresentation={requestedShowType:1,effectiveShowType:1,trayAvailable:false,error:''};
 let notificationFailure=null;
+let translationCacheWarning='',translationCacheFailureCode='';
 const views=new Map();
 const nativeSubmits=new NativeSubmitGuard();
 const viewPromises=new Map();
@@ -133,7 +140,7 @@ function reportBackgroundError(error,{id}) {
   recordDiagnostic('warn','background-view-failed',id||'',diagnosticErrorCode(error));
 }
 function state() {
-  return {...store.public(),runtime:{...process.versions,version:app.getVersion(),dataDir,readOnlyInspection,nativeModalDepth,notificationFailure,windowPresentation:{...windowPresentation,trayAvailable:!!tray&&!tray.isDestroyed()},loginStartup:{...loginStartupStatus},logsDirectory:diagnostics.directory,diagnosticLogHealthy:diagnostics.healthy,newMessages:Object.fromEntries(newMessages),nativeUnread:Object.fromEntries(nativeUnread),accountStates:Object.fromEntries(store.state.accounts.map(account=>[account.id,accountState(account)])),translationAttempts:Object.fromEntries([...translationAttempts].filter(([id])=>store.state.accounts.some(account=>account.id===id))),openAccountIds:[...views.values()].filter(record=>!record.view.webContents.isDestroyed()&&store.state.accounts.some(account=>account.id===record.id&&!account.isOff&&PLATFORMS.find(item=>item.id===account.platform)?.available!==false)).map(record=>record.id)}};
+  return {...store.public(),runtime:{...process.versions,version:app.getVersion(),dataDir,readOnlyInspection,nativeModalDepth,notificationFailure,translationCacheWarning,windowPresentation:{...windowPresentation,trayAvailable:!!tray&&!tray.isDestroyed()},loginStartup:{...loginStartupStatus},logsDirectory:diagnostics.directory,diagnosticLogHealthy:diagnostics.healthy,newMessages:Object.fromEntries(newMessages),nativeUnread:Object.fromEntries(nativeUnread),accountStates:Object.fromEntries(store.state.accounts.map(account=>[account.id,accountState(account)])),translationAttempts:Object.fromEntries([...translationAttempts].filter(([id])=>store.state.accounts.some(account=>account.id===id))),openAccountIds:[...views.values()].filter(record=>!record.view.webContents.isDestroyed()&&store.state.accounts.some(account=>account.id===record.id&&!account.isOff&&PLATFORMS.find(item=>item.id===account.platform)?.available!==false)).map(record=>record.id)}};
 }
 function sendState() {
   const snapshot=state();
@@ -145,7 +152,7 @@ function reportView(record,extra={},force=false) {
   if (!win||win.isDestroyed()||views.get(record.id)!==record||!store.state.accounts.some(account=>account.id===record.id)||record.view.webContents.isDestroyed()) return;
   const contents=record.view.webContents;
   const context=record.context??{conversationId:'',conversationKey:'',conversationType:'unknown',reason:''};
-  const payload={accountId:record.id,viewId:contents.id,url:contents.getURL(),navigationRevision:record.navigationRevision??0,title:contents.getTitle(),loading:contents.isLoading(),error:record.error??'',chatStatus:record.chatStatus??null,waEnhancements:record.waEnhancements??null,waActivity:record.waActivity??null,voiceStatus:record.voiceStatus??null,...context,effectiveTranslation:store.effectiveTranslation(record.id,context.conversationId),zoomLevel:accountById(record.id).zoomLevel,observedNewMessages:newMessages.get(record.id)??0,nativeUnread:nativeUnread.get(record.id)??null,accountState:accountState(accountById(record.id),record),canGoBack:contents.navigationHistory.canGoBack(),canGoForward:contents.navigationHistory.canGoForward(),...extra};
+  const payload={accountId:record.id,viewId:contents.id,url:contents.getURL(),navigationRevision:record.navigationRevision??0,title:contents.getTitle(),loading:contents.isLoading(),error:record.error??'',chatStatus:record.chatStatus??null,waEnhancements:record.waEnhancements??null,waActivity:record.waActivity??null,telegramActivity:record.telegramActivity??null,voiceStatus:record.voiceStatus??null,...context,effectiveTranslation:store.effectiveTranslation(record.id,context.conversationId),zoomLevel:accountById(record.id).zoomLevel,observedNewMessages:newMessages.get(record.id)??0,nativeUnread:nativeUnread.get(record.id)??null,accountState:accountState(accountById(record.id),record),canGoBack:contents.navigationHistory.canGoBack(),canGoForward:contents.navigationHistory.canGoForward(),...extra};
   payload.telegramLocalization=record.telegramLocalization??null;
   const signature=JSON.stringify(payload);if(!force&&!Object.hasOwn(extra,'selection')&&record.lastViewReport===signature)return;
   record.lastViewReport=signature;win.webContents.send('free:view',payload);
@@ -419,6 +426,14 @@ function beginShutdown() {
   for(const id of [...views.keys()])destroyView(id);
 }
 function recordDiagnostic(level,event,id='',code='',scope) {if(!diagnostics.record(level,event,id,code,scope))process.stderr.write(`[Diagnostics] write failed (${diagnostics.lastErrorCode})\n`);}
+function onTranslationCacheState(error) {
+  const code=error?diagnosticErrorCode(error):'';
+  if(code===translationCacheFailureCode)return;
+  translationCacheFailureCode=code;
+  translationCacheWarning=error?`译文已显示，本地缓存保存失败（${code}）；本次会话可继续使用译文。`:'';
+  recordDiagnostic(error?'warn':'info',error?'translation-cache-save-failed':'translation-cache-save-recovered','',code);
+  if(!quitting)sendState();
+}
 function requireTaskMedia(){if(!taskMediaBridge)throw new Error(taskMediaError);return taskMediaBridge;}
 function prepareTaskMediaInput(input,options){return Object.hasOwn(input,'mediaDraftId')?requireTaskMedia().prepare(input,options):input;}
 function scheduleTaskMedia(accountId,signal,run,onTiming=()=>{}) {
@@ -493,8 +508,8 @@ async function messagePlatform(accountId,action,input={}) {
           input,chunks:request=>requireTaskMedia().submissionChunks(request),recordMediaProgress:input.recordMediaProgress,onTiming:value=>messageJobMetrics.record(value),
           invoke:payload=>{
             // finish has completed all native preparation/upload awaits here;
-            // commit-item invokes the sender without an await after this check.
-            if(payload.action==='commit-item'&&chineseProhibited()){mediaProhibited=true;return notSubmitted('chinese-prohibited');}
+            // A single-item or album commit invokes the sender immediately after this check.
+            if(['commit-item','commit-album'].includes(payload.action)&&chineseProhibited()){mediaProhibited=true;return notSubmitted('chinese-prohibited');}
             return record.view.webContents.executeJavaScript('('+runTaskMediaPlatform.toString()+')('+JSON.stringify({...payload,platform:account.platform})+')');
           },
           current:()=>{if(cancelled||signal?.aborted||!current())return false;if(chineseProhibited()){mediaProhibited=true;return false;}return true;},
@@ -572,7 +587,14 @@ async function resolveJobTargets(account,targets,binding,previousReferences={}) 
   if(!current()||confirmed.ready!==true||confirmed.ownerId!==binding.ownerId||confirmed.sessionId!==binding.sessionId)throw new Error('原账号登录会话已变化，未保存任务');
   return {targets:[...result.targets],targetReferences};
 }
-function diagnosticErrorCode(error) {const http=String(error?.message??'').match(/HTTP (\d{3})/);return http?'HTTP_'+http[1]:typeof error?.code==='string'&&/^[A-Z0-9_]{1,30}$/.test(error.code)?error.code:'UNAVAILABLE';}
+function diagnosticErrorCode(error) {
+  const message=String(error?.message??''),http=message.match(/HTTP (\d{3})/);
+  if(http)return 'HTTP_'+http[1];
+  if(error?.name==='TimeoutError')return 'TIMEOUT';
+  if(error?.name==='AbortError')return 'CANCELLED';
+  if(message.startsWith('无法连接 Google 网页翻译'))return 'NETWORK_ERROR';
+  return typeof error?.code==='string'&&/^[A-Z0-9_]{1,30}$/.test(error.code)?error.code:'UNAVAILABLE';
+}
 function showError(error) {
   const operation=viewErrorScopes.get(error),message=typeof error?.message==='string'?error.message:'本地操作失败';
   if(!operation){recordDiagnostic('error','app-operation-failed','',diagnosticErrorCode(error));if(win&&!win.isDestroyed())win.webContents.send('free:notice',{type:'app-error',error:message});return;}
@@ -644,9 +666,10 @@ function clearForegroundMessages() {
 function onNativeUnread(record,snapshot) {
   if(quitting||!win||win.isDestroyed()||!record||views.get(record.id)!==record||record.view.webContents.isDestroyed())return;
   const account=store.state.accounts.find(item=>item.id===record.id);
-  if(!account||account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform)||snapshot?.source!=='whatsapp-native')return;
-  if(snapshot.state==='ready'&&Number.isSafeInteger(snapshot.count)&&snapshot.count>=0)nativeUnread.set(record.id,{source:'whatsapp-native',state:'ready',count:snapshot.count});
-  else if(snapshot.state==='unavailable')nativeUnread.set(record.id,{source:'whatsapp-native',state:'unavailable'});
+  const source=['whatsapp','whatsapp-pure'].includes(account?.platform)?'whatsapp-native':['telegram-k','telegram-z'].includes(account?.platform)?'telegram-native':null;
+  if(!account||account.isOff||!source||snapshot?.source!==source)return;
+  if(snapshot.state==='ready'&&Number.isSafeInteger(snapshot.count)&&snapshot.count>=0&&snapshot.count<=1000000000)nativeUnread.set(record.id,{source,state:'ready',count:snapshot.count});
+  else if(snapshot.state==='unavailable')nativeUnread.set(record.id,{source,state:'unavailable'});
   else return;
   // Platform unread is authoritative even while this account is focused.
   // Initial/history synchronization is not a proven new-message event.
@@ -674,7 +697,8 @@ function onNewMessage(record,event) {
   if(!account||account.isOff)return;
   const count=event&&Object.hasOwn(event,'count')?event.count:1;
   if(!Number.isSafeInteger(count)||count<1)return;
-  if(event?.source==='whatsapp-native'&&['whatsapp','whatsapp-pure'].includes(account.platform)&&typeof record.pageToken==='string'&&/^[\w-]{8,100}$/.test(record.pageToken)) {
+  const nativeArrival=event?.source==='whatsapp-native'&&['whatsapp','whatsapp-pure'].includes(account.platform)||event?.source==='telegram-native'&&['telegram-k','telegram-z'].includes(account.platform);
+  if(nativeArrival&&typeof record.pageToken==='string'&&/^[\w-]{8,100}$/.test(record.pageToken)) {
     try { record.view.webContents.send('free:chat:refresh-unread',{pageToken:record.pageToken}); }
     catch { recordDiagnostic('warn','app-operation-failed',record.id,'UNREAD_REFRESH_FAILED'); }
   }
@@ -685,7 +709,7 @@ function onNewMessage(record,event) {
   // every account's configuration again for each arriving message.
   reportView(record);
   // Host sound and desktop notification are separate settings; never play both sounds for one event.
-  if(!account.muted&&settings.messageSound)win.webContents.send('free:notice',{type:'message-sound',accountId:record.id});
+  if(!account.muted&&settings.messageSound&&event?.silent!==true)win.webContents.send('free:notice',{type:'message-sound',accountId:record.id});
   if (!account.muted&&settings.messageNotice!=='off'&&(settings.messageNotice==='always'||!foreground)&&!process.env.FREE_REBUILD_DEBUG_PORT) {
     try {
       if(!Notification.isSupported()){reportNotificationFailure(record,null,'NOT_SUPPORTED');return;}
@@ -1146,7 +1170,7 @@ app.whenReady().then(async()=>{
     verifyContext:(record,payload)=>{const translation=chatBridge.contextPolicy(record,{...payload,conversationType:record.context?.conversationType});if(!chatBridge.serviceReady(record))throw new Error('请先配置可用的文字翻译服务');return translation;},
     transcribe:(input,signal)=>transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000}),
     translate:(text,from,to,{signal,record})=>{const input={text,from,to};Object.defineProperty(input,'signal',{value:signal,enumerable:false});return translateFor(input,record);},onState:record=>reportView(record)});
-  chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
+  chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onCacheState:error=>onTranslationCacheState(error),onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
   chatBridge.prepareCaches().catch(error=>recordDiagnostic('error','translation-cache-writer-start-failed','',diagnosticErrorCode(error)));
   telegramLocalization=new TelegramLocalizationBridge({views,getAccount:accountById,getEnabled:()=>store.state.settings.tgChinese,getIntent:()=>store.getTelegramLocalizationIntent(),claimAccount:id=>store.claimTelegramLocalizationAccount(id),isReadOnly:()=>readOnlyInspection,onState:record=>reportView(record),run:(record,input)=>record.view.webContents.executeJavaScript('('+runTelegramLocalization.toString()+')('+JSON.stringify(input)+')')});
   contactBridge=new ContactBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,getSelectedId:()=>store.state.selectedId,store:new ContactStore(path.join(dataDir,'contact-notes.json'))});

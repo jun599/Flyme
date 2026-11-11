@@ -73,3 +73,100 @@ test('真实替换后丢ACK明确标记结果未确定，内存不伪成功且�
  assert.equal(cache.get('en','zh','Uncertain'),undefined);assert.equal(new TranslationCache(file).get('en','zh','Uncertain'),'磁盘已写');
  await assert.rejects(cache.setAsync('en','zh','No retry','不重试'),error=>error.code==='ATOMIC_IO_UNKNOWN');
 });
+
+test('展示缓存立即可读，同一批多条及重译只保存一个最新完整快照',async t=>{
+ const file=location(t),cache=new TranslationCache(file),{AtomicWriter}=require('../src/atomic-writer.cjs');cache.writer=new AtomicWriter(path.dirname(file));cache.ownsWriter=true;t.after(()=>cache.close());
+ const original=cache.writer.replaceJSON.bind(cache.writer);let writes=0;cache.writer.replaceJSON=(...args)=>{writes++;return original(...args);};
+ cache.remember('en','zh','First','第一');cache.remember('en','zh','Second','第二');cache.remember('en','zh','First','第一重译');
+ assert.equal(cache.get('en','zh','First'),'第一重译');assert.equal(fs.existsSync(file),false);assert.equal(writes,0);
+ await cache.flush();assert.equal(writes,1);assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),{'en->zh':{First:'第一重译',Second:'第二'}});
+});
+
+test('慢存储期间展示与新译文不等待，旧快照ACK不覆盖最新内存，严格写入仍等待ACK',async t=>{
+ const file=location(t),cache=new TranslationCache(file),entered=deferred(),release=deferred(),{AtomicWriter}=require('../src/atomic-writer.cjs');cache.writer=new AtomicWriter(path.dirname(file));cache.ownsWriter=true;t.after(()=>cache.close());
+ const original=cache.writer.replaceJSON.bind(cache.writer);let writes=0;cache.writer.replaceJSON=async(...args)=>{if(++writes===1){entered.resolve();await release.promise;}return original(...args);};
+ cache.remember('en','zh','Same','旧译文');const saving=cache.flush();await entered.promise;
+ cache.remember('en','zh','Same','新译文');cache.remember('en','zh','Other','另一条');let strictDone=false;
+ const strict=cache.setAsync('zh','en','严格保存','Strict').then(()=>{strictDone=true;});
+ assert.equal(cache.get('en','zh','Same'),'新译文');await new Promise(setImmediate);assert.equal(strictDone,false);
+ release.resolve();await Promise.all([saving,strict]);assert.equal(cache.get('en','zh','Same'),'新译文');assert.equal(cache.get('en','zh','Other'),'另一条');
+ const loaded=new TranslationCache(file);assert.equal(loaded.get('en','zh','Same'),'新译文');assert.equal(loaded.get('zh','en','严格保存'),'Strict');
+});
+
+test('展示缓存写入失败保留可读结果并报告错误，恢复flush后保存且清除警告',async t=>{
+ const file=location(t),states=[],cache=new TranslationCache(file,null,{onState:error=>states.push(error)});t.after(()=>cache.close());cache.set('en','zh','Before','之前');fs.mkdirSync(file+'.tmp');
+ cache.remember('en','zh','Accepted','已显示');await assert.rejects(cache.flush(),/缓存保存失败/);
+ assert.equal(cache.get('en','zh','Accepted'),'已显示');assert.equal(new TranslationCache(file).get('en','zh','Accepted'),undefined);assert.equal(states.length,1);assert.ok(states[0] instanceof Error);
+ fs.rmdirSync(file+'.tmp');await cache.flush();assert.equal(states.at(-1),null);assert.equal(new TranslationCache(file).get('en','zh','Accepted'),'已显示');
+});
+
+test('正常后台定时保存失败会主动报告，不需要用户先调用flush或重新请求翻译',async t=>{
+ const file=location(t);let received;const notification=new Promise(resolve=>{received=resolve;});const cache=new TranslationCache(file,null,{onState:error=>{if(error)received(error);}});t.after(()=>cache.close());fs.mkdirSync(file+'.tmp');
+ let deadline;const timeout=new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('后台缓存保存没有报告错误')),5000);});
+ cache.remember('en','zh','Background accepted','已显示后台结果');let error;try{error=await Promise.race([notification,timeout]);}finally{clearTimeout(deadline);}
+ assert.match(error.message,/缓存保存失败/);assert.equal(cache.get('en','zh','Background accepted'),'已显示后台结果');await new Promise(setImmediate);fs.rmdirSync(file+'.tmp');await cache.flush();assert.equal(new TranslationCache(file).get('en','zh','Background accepted'),'已显示后台结果');
+});
+
+test('明确清除丢弃尚未保存展示条目，后续新条目和退出flush不复活旧缓存',async t=>{
+ const file=location(t),cache=new TranslationCache(file);cache.remember('en','zh','Old','已删除');await cache.clearAsync();assert.equal(cache.get('en','zh','Old'),undefined);
+ cache.remember('en','zh','Fresh','退出保存');await cache.close();assert.equal(cache.writer.worker,null);const loaded=new TranslationCache(file);assert.equal(loaded.get('en','zh','Old'),undefined);assert.equal(loaded.get('en','zh','Fresh'),'退出保存');
+ assert.throws(()=>cache.remember('en','zh','Late','关闭后'),error=>error.code==='CACHE_CLOSED');
+});
+
+test('清除排在在途展示快照后，新结果零旧内容持久化',async t=>{
+ const file=location(t),cache=new TranslationCache(file),entered=deferred(),release=deferred(),{AtomicWriter}=require('../src/atomic-writer.cjs');cache.writer=new AtomicWriter(path.dirname(file));cache.ownsWriter=true;t.after(()=>cache.close());
+ const original=cache.writer.replaceJSON.bind(cache.writer);let writes=0;cache.writer.replaceJSON=async(...args)=>{if(++writes===1){entered.resolve();await release.promise;}return original(...args);};
+ cache.remember('en','zh','Old','旧');const saving=cache.flush();await entered.promise;const clearing=cache.clearAsync();cache.remember('en','zh','Fresh','新');release.resolve();await Promise.all([saving,clearing]);await cache.flush();
+ const loaded=new TranslationCache(file);assert.equal(loaded.get('en','zh','Old'),undefined);assert.equal(loaded.get('en','zh','Fresh'),'新');
+});
+
+test('严格写入与展示缓存按调用接受顺序保留同key最新值，内存与磁盘模式一致',async t=>{
+ for(const mode of ['disk','memory'])await t.test(mode,async t=>{
+  const cases=[
+   ['strict-then-display',async cache=>{const strict=cache.setAsync('en','zh','Same','较早严格结果');cache.remember('en','zh','Same','最新展示结果');await strict;}],
+   ['display-then-strict',async cache=>{cache.remember('en','zh','Same','较早展示结果');await cache.setAsync('en','zh','Same','最新展示结果');}],
+   ['strict-clear-display',async cache=>{const strict=cache.setAsync('en','zh','Old','必须清除'),clear=cache.clearAsync();cache.remember('en','zh','Same','最新展示结果');await Promise.all([strict,clear]);}],
+   ['display-flush-clear-display',async cache=>{cache.remember('en','zh','Old','必须清除');const saving=cache.flushBuffered(),clear=cache.clearAsync();cache.remember('en','zh','Same','最新展示结果');await Promise.all([saving,clear]);}],
+   ['clear-strict-display',async cache=>{const clear=cache.clearAsync(),strict=cache.setAsync('en','zh','Same','较早严格结果');cache.remember('en','zh','Same','最新展示结果');await Promise.all([clear,strict]);}],
+   ['strict-display-clear-strict-display',async cache=>{const old=cache.setAsync('en','zh','Old','必须清除');cache.remember('en','zh','Old','仍须清除');const clear=cache.clearAsync(),fresh=cache.setAsync('en','zh','Same','较早严格结果');cache.remember('en','zh','Same','最新展示结果');await Promise.all([old,clear,fresh]);}]
+  ];
+  for(const [name,run]of cases)await t.test(name,async t=>{
+   const file=mode==='disk'?location(t):null,cache=new TranslationCache(file);t.after(()=>cache.close());
+   await run(cache);assert.equal(cache.get('en','zh','Same'),'最新展示结果');assert.equal(cache.get('en','zh','Old'),undefined);await cache.close();
+   if(file){const loaded=new TranslationCache(file);assert.equal(loaded.get('en','zh','Same'),'最新展示结果');assert.equal(loaded.get('en','zh','Old'),undefined);}
+  });
+ });
+});
+
+test('同key严格写入已经开始但未ACK时，更晚展示值不被其完成覆盖',async t=>{
+ const file=location(t),cache=new TranslationCache(file),entered=deferred(),release=deferred(),{AtomicWriter}=require('../src/atomic-writer.cjs');cache.writer=new AtomicWriter(path.dirname(file));cache.ownsWriter=true;t.after(()=>cache.close());
+ const original=cache.writer.replaceJSON.bind(cache.writer);let writes=0;cache.writer.replaceJSON=async(...args)=>{if(++writes===1){entered.resolve();await release.promise;}return original(...args);};
+ const strict=cache.setAsync('en','zh','Same','较早严格结果');await entered.promise;cache.remember('en','zh','Same','最新展示结果');assert.equal(cache.get('en','zh','Same'),'最新展示结果');
+ release.resolve();await strict;assert.equal(cache.get('en','zh','Same'),'最新展示结果');await cache.close();assert.equal(new TranslationCache(file).get('en','zh','Same'),'最新展示结果');
+});
+
+test('多条严格任务、展示、flush和clear混排按接受顺序保留最终值，不提前消费更新覆盖层',async t=>{
+ for(const mode of ['disk','memory'])await t.test(mode,async t=>{
+  for(const strictCount of [1,2,3])await t.test('strict='+strictCount,async t=>{
+   const prefix=Array(strictCount).fill('S'),sequences=[
+    [...prefix,'R'],[...prefix,'R','S'],[...prefix,'R','F','S','R'],['R','F',...prefix,'R'],
+    [...prefix,'R','C','R'],[...prefix,'R','F','C','S','R'],[...prefix,'R','C','S','F','R'],
+    [...prefix,'R','F','S'],[...prefix,'R','C']
+   ];
+   for(const sequence of sequences)await t.test(sequence.join('→'),async t=>{
+    const file=mode==='disk'?location(t):null,cache=new TranslationCache(file),pending=[],expected=new Map([['Untouched','Keep unless cleared']]);t.after(()=>cache.close());cache.set('en','zh','Untouched','Keep unless cleared');
+    for(const [index,operation]of sequence.entries()){
+     const value=(operation==='S'?'Strict ':'Display ')+index;
+     if(operation==='S'){pending.push(cache.setAsync('en','zh','Same',value));expected.set('Same',value);}
+     else if(operation==='R'){cache.remember('en','zh','Same',value);expected.set('Same',value);}
+     else if(operation==='C'){pending.push(cache.clearAsync());expected.clear();}
+     else pending.push(cache.flushBuffered());
+    }
+    await Promise.all(pending);await cache.close();
+    const final=expected.size?{'en->zh':Object.fromEntries(expected)}:{};
+    assert.deepEqual(JSON.parse(JSON.stringify(cache.snapshot())),final);
+    if(file)assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),final);
+   });
+  });
+ });
+});

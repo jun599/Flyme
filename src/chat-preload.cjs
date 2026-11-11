@@ -78,6 +78,7 @@ let whatsappStarredDirections = new Map();
 let whatsappIncomingBaseline = null;
 let telegramIncomingFrontier = null, telegramBaselineSecond = null, telegramMessageMetadata = new Map();
 let unreadSignature = '', nextUnreadReadAt = 0, lastUnreadReadAt = 0, unreadReadTimer = null, unreadReadDue = 0;
+let telegramArrivalSignature = '', telegramArrivalTimer = null, telegramArrivalLast = {sequence:0,audibleSequence:0};
 let lineZoomSnapshot = { state: 'unavailable' }, lineZoomMessages = new WeakMap(), zoomEditorSelection = null, composerRevision = 0;
 const observedMessages = new WeakSet(), observedMessageIds = new Set();
 const messages = new Map(), completedCommands = new Map(), completedCommits = new Map();
@@ -406,8 +407,38 @@ function readWhatsAppUnreadInMainWorld() {
     return { state: 'ready', count };
   } catch { return unavailable('models-unconfirmed'); }
 }
+function readTelegramUnreadInMainWorld(platform) {
+  if (window.top !== window || location.origin !== 'https://web.telegram.org') return { state: 'unavailable', reason: 'origin-unconfirmed' };
+  const reader = Object.getOwnPropertyDescriptor(window, Symbol.for('flyme.telegram.context.v1'))?.value;
+  if (typeof reader?.unread !== 'function') return { state: 'unavailable', reason: 'module-unavailable' };
+  return reader.unread(platform);
+}
+function readTelegramArrivalsInMainWorld(platform, enabled) {
+  const reader=Object.getOwnPropertyDescriptor(window,Symbol.for('flyme.telegram.context.v1'))?.value;
+  return typeof reader?.arrivals==='function'?reader.arrivals(platform,enabled):{state:'unavailable',reason:'event-contract-unavailable',sequence:0,audibleSequence:0};
+}
+function publishTelegramArrivals() {
+  if(stopped||!telegramAdapter()||!Number.isSafeInteger(config.configRevision))return;
+  let snapshot={state:'unavailable',reason:'event-contract-unavailable',...telegramArrivalLast};
+  try{snapshot=contextBridge.executeInMainWorld({func:readTelegramArrivalsInMainWorld,args:[adapterName,!inspectionOnly()]});}catch{snapshot.reason='native-metadata-unavailable';}
+  if(Number.isSafeInteger(snapshot.sequence)&&Number.isSafeInteger(snapshot.audibleSequence)){telegramArrivalLast={sequence:snapshot.sequence,audibleSequence:snapshot.audibleSequence};}
+  const signature=JSON.stringify([config.configRevision,snapshot]);if(signature===telegramArrivalSignature)return;
+  telegramArrivalSignature=signature;
+  send('free:chat:telegram-arrival',{pageToken,configRevision:config.configRevision,source:'telegram-native',...snapshot});
+}
+function scheduleTelegramArrivals() {
+  if(!stopped&&telegramArrivalTimer===null)telegramArrivalTimer=setTimeout(()=>{telegramArrivalTimer=null;publishTelegramArrivals();},40);
+}
 function publishWhatsAppUnread(fast = false) {
-  if (stopped || !['whatsapp', 'whatsapp-pure'].includes(adapterName)) return;
+  if (['whatsapp', 'whatsapp-pure'].includes(adapterName)) publishNativeUnread(fast);
+}
+function publishTelegramUnread() {
+  if (telegramAdapter()) publishNativeUnread();
+}
+function publishNativeUnread(fast = false) {
+  const wa = ['whatsapp', 'whatsapp-pure'].includes(adapterName);
+  if (stopped || !wa && !telegramAdapter()) return;
+  const source = wa ? 'whatsapp-native' : 'telegram-native';
   const now = Date.now();
   // Native arrivals already passed the host's page/account checks. Refresh the
   // actual aggregate promptly; never manufacture unread from arrival counts.
@@ -417,7 +448,7 @@ function publishWhatsAppUnread(fast = false) {
     // existing fast refresh behind another one-second polling interval.
     if (unreadReadTimer === null || due < unreadReadDue) {
       clearTimeout(unreadReadTimer); unreadReadDue = due;
-      unreadReadTimer = setTimeout(() => { unreadReadTimer = null; publishWhatsAppUnread(fast); }, due - now);
+      unreadReadTimer = setTimeout(() => { unreadReadTimer = null; publishNativeUnread(fast); }, due - now);
     }
     return;
   }
@@ -425,16 +456,16 @@ function publishWhatsAppUnread(fast = false) {
   lastUnreadReadAt = now; nextUnreadReadAt = now + 1000;
   let snapshot = { state: 'unavailable', reason: metadataAllowed() ? 'module-unavailable' : 'inspection-paused' };
   if (metadataAllowed() && typeof contextBridge?.executeInMainWorld === 'function') {
-    try { snapshot = contextBridge.executeInMainWorld({ func: readWhatsAppUnreadInMainWorld }); } catch { /* unavailable, never pretend zero */ }
+    try { snapshot = contextBridge.executeInMainWorld({ func: wa ? readWhatsAppUnreadInMainWorld : readTelegramUnreadInMainWorld, args: [adapterName] }); } catch { /* unavailable, never pretend zero */ }
   }
-  const signature = JSON.stringify(snapshot);
+  const signature = JSON.stringify([source,snapshot]);
   if (signature === unreadSignature) return;
   unreadSignature = signature;
-  send('free:chat:unread', { pageToken, source: 'whatsapp-native', ...snapshot });
+  send('free:chat:unread', { pageToken, source, ...snapshot });
 }
 ipcRenderer.on('free:chat:refresh-unread', (_event, payload) => {
-  if (stopped || !metadataAllowed() || !['whatsapp', 'whatsapp-pure'].includes(adapterName) || !payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).length !== 1 || payload.pageToken !== pageToken) return;
-  publishWhatsAppUnread(true);
+  if (stopped || !metadataAllowed() || !['whatsapp', 'whatsapp-pure','telegram-k','telegram-z'].includes(adapterName) || !payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).length !== 1 || payload.pageToken !== pageToken) return;
+  publishNativeUnread(true);
 });
 // Read native message objects independently of the writable conversation. A stale
 // sidebar or a partial history collection must not hide an otherwise valid row.
@@ -1162,10 +1193,26 @@ function selectedTranslationText(event) {
   const range=selection.getRangeAt(0),text=translationTextElement(range.startContainer);
   return text?.isConnected&&text===translationTextElement(range.endContainer)?selection.toString():'';
 }
+function incomingFailureReason(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  const status = message.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+  if (status === '429') return '翻译服务限流（HTTP 429），请稍后点击重试';
+  if (status === '401' || status === '403') return `翻译服务拒绝访问（HTTP ${status}），请检查服务设置或网络`;
+  if (status) return `翻译服务返回 HTTP ${status}，请稍后点击重试`;
+  if (/timeout|timed out|超时/i.test(message) || error?.name === 'TimeoutError') return '翻译请求超时，请检查网络后重试';
+  if (/无法连接|fetch failed|failed to fetch|ERR_(?:NETWORK|CONNECTION|NAME_NOT_RESOLVED)/i.test(message)) return '无法连接翻译服务，请检查网络或代理';
+  if (/翻译等待队列已满/.test(message)) return '翻译等待队列已满，请稍后点击重试';
+  const storage = message.match(/\b(ENOSPC|EACCES|EPERM|EROFS|EEXIST|ENOENT)\b/)?.[1];
+  if (storage) return `本地读写失败（${storage}），请检查磁盘空间或目录权限`;
+  if (/配置翻译服务|配置翻译模型/.test(message)) return '翻译服务尚未配置完成，请检查设置';
+  if (/页面|聊天对象|翻译配置|取消/.test(message)) return '页面或翻译设置已变化，请确认当前聊天后重试';
+  if (/格式已变化|没有返回译文|响应无效|无效.*JSON|响应过大/.test(message)) return '翻译服务没有返回有效译文，请稍后重试或更换服务';
+  return '翻译请求未完成，请点击重试';
+}
 function showTranslation(element, record) {
   if(!incomingDisplayEnabled(record)){record.node?.remove();record.node=null;record.renderState=null;return;}
-  const state={state:record.state,result:record.result,manual:record.manual,provider:record.provider,reply:messageReplyAllowed(element,record)},previous=record.renderState;
-  if(record.node?.isConnected&&previous?.state===state.state&&previous.result===state.result&&previous.manual===state.manual&&previous.provider===state.provider&&previous.reply===state.reply)return;
+  const state={state:record.state,result:record.result,manual:record.manual,provider:record.provider,failureReason:record.failureReason,reply:messageReplyAllowed(element,record)},previous=record.renderState;
+  if(record.node?.isConnected&&previous?.state===state.state&&previous.result===state.result&&previous.manual===state.manual&&previous.provider===state.provider&&previous.failureReason===state.failureReason&&previous.reply===state.reply)return;
   record.node?.remove();
   const node=document.createElement('div');node.className='hg-translate';
   node.setAttribute('data-free-translation','');node.setAttribute('role','status');
@@ -1177,7 +1224,7 @@ function showTranslation(element, record) {
     if(inspectionOnly()||!incomingDisplayEnabled(record))return;
     event.preventDefault();event.stopImmediatePropagation();
     if(!event.isTrusted||record.historyUnknown&&!telegramAdapter()||record.state==='loading'||record.state==='queued'||!currentIncomingMessage(element,record)||!incomingAllowed(record)||!incomingRetryCapacity(record))return;
-    closeTranslationMenu();record.node?.remove();record.node=null;record.result='';record.retry=true;record.actionSwitchType=type;record.state='queued';pump();
+    closeTranslationMenu();record.node?.remove();record.node=null;record.result='';record.failureReason='';record.retry=true;record.actionSwitchType=type;record.state='queued';pump();
   };
   const button=(label,handler)=>{const b=document.createElement('button');b.type='button';b.textContent=guestButtonText(label);b.className='hg-translate-btn';b.style.cssText='font:inherit;margin-left:8px;user-select:none;display:inline-block;color:#333;background:#fff;padding:4px 10px;border:0;border-radius:4px;cursor:pointer;';b.addEventListener('click',handler);return b;};
   if(state.result) {
@@ -1211,35 +1258,45 @@ function showTranslation(element, record) {
     if(failed)control.style.color='red';
     control.classList.add(failed?'hg-translate-error':record.manual==='old'?'hg-old-history-btn':record.manual==='received'?'hg-munual-receive-btn':'hg-manual-trans-btn');node.append(control);
   }
+  if(record.state==='failed'&&record.failureReason){
+    const reason=document.createElement('div');reason.className='hg-translate-error-detail';reason.textContent=record.failureReason;reason.style.cssText='font-size:12px;line-height:1.5;color:#b42318;margin-top:4px;white-space:normal;';node.append(reason);node.title=record.failureReason;
+  }
   node.setAttribute('aria-label',state.result?'消息译文':record.historyUnknown?lineZoomAdapter()?'消息来源或时间未知，翻译已暂停':'消息时间未知，翻译已暂停':record.state==='failed'?'消息翻译失败':'手动翻译');
   styleTranslation(node);element.insertAdjacentElement('afterend',node);record.node=node;record.renderState=state;
 }
 function applyIncomingResult(element,record,snapshot) {
   if(!currentIncomingMessage(element,record,true,snapshot)||!incomingAllowed(record)||whatsappIncomingPauseReason()&&!record.sourceConversationId)return;
   const result=record.settledResult;delete record.settledResult;
+  record.failureReason='';
   if(['manual','received','old'].includes(result.manual)){record.manual=result.manual;record.retry=false;record.actionSwitchType=undefined;record.state='manual';showTranslation(element,record);return;}
   const same=!record.retry&&result.text.trim()===record.text;
   record.result=same?'':result.text;record.provider=result.provider||config.serviceProvider;record.manual=undefined;record.retry=false;record.actionSwitchType=undefined;record.state=same?'same':'done';showTranslation(element,record);
 }
 function pump() {
   if (!adapter || inspectionOnly() || stopped) return;
-  for (const [element, record] of messages) {
+  if (activeTranslations >= 2) { status(); return; }
+  // Prioritize waiting user actions and confirmed arrivals without replacing
+  // either already-running request. Equal priorities retain scan order.
+  const priority=record=>record.retry===true?0:record.newArrival===true?1:2;
+  const queued=[...messages].filter(([,record])=>record.state==='queued').sort(([,left],[,right])=>priority(left)-priority(right));
+  for (const [element, record] of queued) {
     if (activeTranslations >= 2) break;
     if (record.state !== 'queued') continue;
     if(!incomingAllowed(record))continue;
     if(config.translation?.incoming!==true){record.state='manual';record.manual='received';record.retry=false;record.actionSwitchType=undefined;showTranslation(element,record);continue;}
     if(record.retry&&!currentIncomingMessage(element,record,false))continue;
-    record.state = 'loading'; activeTranslations++;
+    record.failureReason='';record.state = 'loading'; activeTranslations++;
     ipcRenderer.invoke('free:chat:translate', { pageToken,text:record.text,direction:record.self?'self':'incoming',timestamp:record.timestamp,star:record.star,isOld:record.isOld,retry:record.retry===true,...(record.sourceConversationId?{sourceConversationId:record.sourceConversationId,sourceConversationKey:record.sourceConversationKey,sourceConversationType:record.sourceConversationType,...(record.sourceKind?{sourceKind:record.sourceKind}:{})}:{}),...(record.actionSwitchType?{actionSwitchType:record.actionSwitchType}:{}),conversationId:context.conversationId,conversationKey:context.conversationKey,conversationType:context.conversationType }).then(result => {
       if(record.generation!==incomingGeneration||messages.get(element)!==record)return;
       if (!result || !['manual','received','old'].includes(result.manual)&&(typeof result.text !== 'string'||!result.text.trim()||result.text.length>100000))throw new Error('翻译服务响应无效');
       // A completed manual retry must not become another paid retry just because
       // its DOM row or native metadata is temporarily unavailable at settlement.
       record.settledResult=result;record.state='settled';scheduleScan();
-    }).catch(() => {
+    }).catch(error => {
       if(record.generation!==incomingGeneration||messages.get(element)!==record)return;
       // A service failure stays manual even if the row is briefly unmounted.
       record.state = 'failed';
+      record.failureReason = incomingFailureReason(error);
       recordDiagnostic('incoming-error', 'translation-failed');
       scheduleScan();
     }).finally(() => {
@@ -1254,6 +1311,7 @@ function pump() {
 function scan() {
   scanTimer = null;
   publishWhatsAppUnread();
+  publishTelegramUnread();
   const snapshot=refreshContext();
   renderDoubleInput();
   checkPending();
@@ -1342,9 +1400,9 @@ function scan() {
       if (modernWhatsApp() && whatsappIncomingPauseReason()&&!currentPolicy.sourceConversationId) continue;
       const policy=messagePolicy(element,isNew);
       remember(element);
-      if (!wa && adapter.arrivalReliable !== false && isNew && !policy.self && !baseline && context.conversationKey) { observedNewMessages++; send('free:chat:new-message', { conversationId: context.conversationId, conversationKey: context.conversationKey, preview: text.slice(0, 200) }); }
+      if (!wa && !telegramAdapter() && adapter.arrivalReliable !== false && isNew && !policy.self && !baseline && context.conversationKey) { observedNewMessages++; send('free:chat:new-message', { conversationId: context.conversationId, conversationKey: context.conversationKey, preview: text.slice(0, 200) }); }
       if ((['whatsapp','whatsapp-pure'].includes(adapterName)||telegramAdapter()||googleAdapter()||lineZoomAdapter()||isNew||previous?.id===id||config.settings?.historyTranslation)&&incomingAllowed(policy)&&text&&text.length<=12000&&!skipMessageTranslation(text)) {
-        const record = {id,text,...(body?{bodyRow:body.row}:{}),...(imageSignature?{imageSignature}:{}),...policy,state:policy.historyUnknown?'unavailable':'queued',generation:incomingGeneration};messages.set(element,record);
+        const record = {id,text,...(body?{bodyRow:body.row}:{}),...(imageSignature?{imageSignature}:{}),...policy,newArrival:isNew,state:policy.historyUnknown?'unavailable':'queued',generation:incomingGeneration};messages.set(element,record);
         if(holdsIncomingOperation(record)){
           if(operationCount>=INCOMING_OPERATION_LIMIT){record.state='manual';record.manual='capacity';}
           else operationCount++;
@@ -1870,7 +1928,7 @@ ipcRenderer.on('free:chat:config', (_event, payload) => {
   // with the same effective policy must not turn messages arriving after readiness into history.
   if (baselineNeeded || !wasIncomingAllowed && incomingAllowed()) captureBaseline();
   for (const [element,record] of messages) if(record.node){showTranslation(element,record);if(record.node)styleTranslation(record.node);}
-  scheduleScan(); status();
+  scheduleScan(); scheduleTelegramArrivals(); status();
 });
 function start() {
   const observer = new MutationObserver(records => {
@@ -1882,11 +1940,13 @@ function start() {
   const fallback = setInterval(scheduleScan, 3000);
   // Metadata-only polling also sees background/non-open chats whose messages
   // never mount under #main. It does not classify a count increase as arrival.
-  const unreadFallback = setInterval(()=>{publishWhatsAppUnread();publishPageState();}, 1000);
+  const unreadFallback = setInterval(()=>{publishWhatsAppUnread();publishTelegramUnread();publishTelegramArrivals();publishPageState();}, 1000);
   window.addEventListener('online',publishPageState);
   window.addEventListener('offline',publishPageState);
   window.addEventListener('flyme:telegram-context-ready',scheduleScan);
-  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();messageReplyRequest=null; stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
+  window.addEventListener('flyme:telegram-context-ready',scheduleTelegramArrivals);
+  window.addEventListener('flyme:telegram-arrival',scheduleTelegramArrivals);
+  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();messageReplyRequest=null; stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(telegramArrivalTimer);telegramArrivalTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
   scheduleScan();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true }); else start();

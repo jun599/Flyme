@@ -6,6 +6,18 @@ const vm=require('node:vm');
 const {getProxyCredentials}=require('../src/proxy-auth.cjs');
 const {SessionProxyRouter}=require('../src/session-proxy.cjs');
 const {notificationFailureCode}=require('../src/notification-identity.cjs');
+
+test('翻译诊断保留HTTP、内部超时和网络分类，不落盘自由错误文本',()=>{
+  const input=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8'),start=input.indexOf('function diagnosticErrorCode('),end=input.indexOf('\n}',start)+2;
+  assert.ok(start>0&&end>start);
+  const code=failure=>vm.runInNewContext(input.slice(start,end)+'\ndiagnosticErrorCode(failure)',{failure});
+  assert.equal(code(new DOMException('public-private-timeout-message','TimeoutError')),'TIMEOUT');
+  assert.equal(code(new DOMException('public-private-cancel-message','AbortError')),'CANCELLED');
+  assert.equal(code(Error('无法连接 Google 网页翻译，请检查网络或改用其他翻译服务')),'NETWORK_ERROR');
+  assert.equal(code(Error('Google 网页翻译返回 HTTP 429，public-private-value')),'HTTP_429');
+  assert.equal(code(Object.assign(Error('public-private-value'),{code:'ECONNREFUSED'})),'ECONNREFUSED');
+  assert.equal(code(Error('public-private-value https://private.invalid?key=private-key')),'UNAVAILABLE');
+});
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 
 function clipboardPermissionHarness(){
@@ -92,6 +104,16 @@ function messageHarness({foreground=false,messageNotice='off',messageSound=false
   return {scope,record,account,flags,events,notices,guestEvents};
 }
 
+test('真实view报告带出TG提醒状态，状态变化可到达界面、同值不重复广播',()=>{
+  const events=[],account={id:'public-tg',zoomLevel:100},contents={id:8,isDestroyed:()=>false,getURL:()=> 'https://web.telegram.org/k/',getTitle:()=> 'Public fixture',isLoading:()=>false,navigationHistory:{canGoBack:()=>false,canGoForward:()=>false}};
+  const record={id:account.id,view:{webContents:contents},telegramActivity:{state:'unavailable',reason:'event-contract-unavailable'}};
+  const scope={win:{isDestroyed:()=>false,webContents:{send:(channel,value)=>events.push({channel,value:JSON.parse(JSON.stringify(value))})}},views:new Map([[account.id,record]]),store:{state:{accounts:[account]},effectiveTranslation:()=>({incoming:true,outgoing:true})},newMessages:new Map(),nativeUnread:new Map(),accountById:()=>account,accountState:()=>({state:'running'})};
+  const start=source.indexOf('function reportView('),end=source.indexOf('\nfunction detachView(',start);assert.ok(start>=0&&end>start);vm.runInNewContext(source.slice(start,end)+'\nthis.report=reportView;',scope);
+  scope.report(record);scope.report(record);assert.equal(events.length,1);assert.equal(events[0].channel,'free:view');assert.deepEqual(events[0].value.telegramActivity,record.telegramActivity);
+  record.telegramActivity={state:'ready',reason:''};scope.report(record);assert.equal(events.length,2);assert.deepEqual(events[1].value.telegramActivity,record.telegramActivity);
+  scope.views.clear();record.telegramActivity={state:'unavailable',reason:'native-metadata-unavailable'};scope.report(record);assert.equal(events.length,2);
+});
+
 test('主进程独立声音与系统通知策略覆盖开关、静音和前后台，通知始终静音避免双声',()=>{
   for(const messageNotice of ['off','background','always'])for(const messageSound of [false,true])for(const muted of [false,true])for(const foreground of [false,true]) {
     const h=messageHarness({messageNotice,messageSound,muted,foreground});h.scope.onNewMessage(h.record);
@@ -130,6 +152,19 @@ test('两种WA已验证原生到达只催促所属guest重读未读，批次不�
     assert.equal(h.scope.nativeUnread.get(h.record.id).count,8,'Arrival count is not platform unread');
     assert.equal(h.scope.newMessages.get(h.record.id)??0,foreground?0:6);assert.equal(h.notices.length,1);assert.equal(h.events.filter(e=>e.channel==='free:notice').length,1);
     assert.equal(h.events.filter(e=>e.channel==='state').length,0);assert.equal(h.events.filter(e=>e.channel==='view').length,1);assert.equal(h.events.find(e=>e.channel==='view').nativeUnread.count,8);
+  }
+});
+
+test('两种TG原生到达刷新未读；平台静音消息不响，仍遵守宿主通知与账号静音策略',()=>{
+  for(const platform of ['telegram-k','telegram-z'])for(const silent of [false,true])for(const muted of [false,true])for(const foreground of [false,true])for(const messageNotice of ['off','background','always']){
+    const h=messageHarness({foreground,messageNotice,messageSound:true,muted});h.account.platform=platform;h.record.pageToken='public-current-page-token';
+    h.scope.nativeUnread.set(h.record.id,{source:'telegram-native',state:'ready',count:8});
+    h.scope.onNewMessage(h.record,{source:'telegram-native',count:2,sequence:5,silent});
+    assert.deepEqual(h.guestEvents,[{channel:'free:chat:refresh-unread',payload:{pageToken:'public-current-page-token'}}]);
+    assert.equal(h.scope.nativeUnread.get(h.record.id).count,8);assert.equal(h.scope.newMessages.get(h.record.id)??0,foreground?0:2);
+    assert.equal(h.events.filter(event=>event.channel==='free:notice').length,Number(!silent&&!muted));
+    assert.equal(h.notices.length,Number(!muted&&messageNotice!=='off'&&(messageNotice==='always'||!foreground)));
+    assert.equal(h.events.filter(event=>event.channel==='state').length,0);
   }
 });
 
@@ -215,17 +250,22 @@ test('通知专用action只保存枚举字段并立即应用，非法参数不�
   action({messageNotice:'off'});assert.deepEqual(writes,[{messageNotice:'off'}]);assert.equal(h.scope.store.state.settings.messageSound,false);assert.equal(h.notices[0].closed,1);assert.equal(h.scope.messageNotices.size,0);
 });
 
-test('WhatsApp原生未读与观察计数独立，聚焦不清平台角标，历史/首次同步不制造声响或通知',()=>{
-  for(const platform of ['whatsapp','whatsapp-pure']){
+test('WhatsApp及Telegram原生未读与观察计数独立，聚焦不清平台角标，历史/首次同步不制造声响或通知',()=>{
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
     const h=messageHarness({foreground:true,messageNotice:'always',messageSound:true});h.account.platform=platform;
-    for(const count of [3,5,1,0]){h.scope.onNativeUnread(h.record,{source:'whatsapp-native',state:'ready',count});h.scope.newMessages.set(h.record.id,2);h.scope.clearForegroundMessages();assert.equal(h.scope.nativeUnread.get(h.record.id).count,count);}
+    const source=platform.startsWith('telegram-')?'telegram-native':'whatsapp-native';
+    for(const count of [3,5,1,0]){h.scope.onNativeUnread(h.record,{source,state:'ready',count});h.scope.newMessages.set(h.record.id,2);h.scope.clearForegroundMessages();assert.equal(h.scope.nativeUnread.get(h.record.id).count,count);assert.equal(h.scope.nativeUnread.get(h.record.id).source,source);}
     assert.equal(h.events.filter(e=>e.channel==='free:notice').length,0);assert.equal(h.notices.length,0);assert.equal(h.scope.newMessages.size,0);
-    h.scope.onNativeUnread(h.record,{source:'whatsapp-native',state:'unavailable'});assert.equal(h.scope.nativeUnread.get(h.record.id).state,'unavailable');assert.equal(Object.hasOwn(h.scope.nativeUnread.get(h.record.id),'count'),false);
+    h.scope.onNativeUnread(h.record,{source,state:'unavailable'});assert.equal(h.scope.nativeUnread.get(h.record.id).state,'unavailable');assert.equal(Object.hasOwn(h.scope.nativeUnread.get(h.record.id),'count'),false);
   }
 });
 test('未读汇总拒绝旧view、其他平台及非法计数，不读取或同步聊天正文',()=>{
   for(const change of [h=>h.account.isOff=true,h=>h.account.platform='custom',h=>h.scope.views.clear(),h=>h.scope.store.state.accounts=[],h=>h.flags.contentsDestroyed=true]){const h=messageHarness();h.account.platform='whatsapp';change(h);h.scope.onNativeUnread(h.record,{source:'whatsapp-native',state:'ready',count:1});assert.equal(h.scope.nativeUnread.size,0);assert.deepEqual(h.events,[]);}
-  const h=messageHarness();h.account.platform='whatsapp';for(const count of [-1,NaN,Infinity,1.5,'1'])h.scope.onNativeUnread(h.record,{source:'whatsapp-native',state:'ready',count});assert.equal(h.scope.nativeUnread.size,0);
+  for(const platform of ['whatsapp','telegram-k','telegram-z']){
+    const h=messageHarness();h.account.platform=platform;const source=platform.startsWith('telegram-')?'telegram-native':'whatsapp-native';
+    for(const count of [-1,NaN,Infinity,1.5,'1',1000000001])h.scope.onNativeUnread(h.record,{source,state:'ready',count});
+    h.scope.onNativeUnread(h.record,{source:source==='telegram-native'?'whatsapp-native':'telegram-native',state:'ready',count:1});assert.equal(h.scope.nativeUnread.size,0);
+  }
 });
 
 function loginHarness({enabled=true,host='proxy.example.test',port=8080,current=true,closed=false,deleted=false,changed=false,configurationChanging=false,decryptionFails=false}={}) {

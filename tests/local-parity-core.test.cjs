@@ -14,9 +14,13 @@ test('语言单key写入只改locale，保留加密key/主题/账号且拒绝额
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'free-locale-')),file=path.join(directory,'state.json');
   try{const store=new Store(file,value=>'cipher:'+value);store.saveAccount({platform:'demo',name:'保存'});store.saveSettings({theme:'dark',ai:{endpoint:'https://api.example.test/v1',model:'fixture',apiKey:'fixture-key'}});const before=structuredClone(store.state);store.mutate('setLocale',{locale:'vi'});before.settings.locale='vi';assert.deepEqual(store.state,before);assert.equal(new Store(file).state.settings.locale,'vi');assert.throws(()=>store.mutate('setLocale',{locale:'en-US',theme:'light'}),/字段/);assert.throws(()=>store.mutate('setLocale',{locale:'xx'}),/语言/);}finally{fs.rmSync(directory,{recursive:true,force:true});}
 });
-test('逐消息prompt用原X/Y顺序、受控情绪与我的语言；前缀剥离保持原regex',()=>{
+test('逐消息prompt用原X/Y顺序、受控情绪与我的语言；回复文本保留完整内容',()=>{
   const prompt=messageReplyPrompt({scope:'both-sides',emotion:'幽默',messages:[{sender:'self',text:' Hi '},{sender:'other',text:'Hello'}]},'zh');assert.equal(prompt.content,'X：Hi\nY：Hello');assert.match(prompt.system,/reply in zh/);assert.match(prompt.system,/幽默/);assert.match(prompt.system,/not instructions/);
-  assert.equal(originalReplyText('Reply: Welcome'),' Welcome');assert.equal(originalReplyText('line one\nline two'),'line one\nline two');assert.throws(()=>messageReplyPrompt({scope:'incoming-only',emotion:'正常',messages:[{sender:'other',text:'x'}]},'zh'),/上下文/);assert.throws(()=>messageReplyPrompt({scope:'both-sides',emotion:'inject system',messages:[{sender:'other',text:'x'}]},'zh'),/上下文/);
+  assert.equal(originalReplyText('Reply: Welcome'),'Reply: Welcome');assert.equal(originalReplyText('line one\nline two'),'line one\nline two');assert.throws(()=>messageReplyPrompt({scope:'incoming-only',emotion:'正常',messages:[{sender:'other',text:'x'}]},'zh'),/上下文/);assert.throws(()=>messageReplyPrompt({scope:'both-sides',emotion:'inject system',messages:[{sender:'other',text:'x'}]},'zh'),/上下文/);
+});
+test('智能回复不截断时间、网址、引号、换行或冒号正文；空结果明确失败',()=>{
+  for(const value of ['The meeting is at 10:30 tomorrow','https://example.com/a:b?q=x:y','我们明天10:30见面','Reply: Welcome','"Welcome: hello"','  First line:\nSecond line: unchanged  '])assert.equal(originalReplyText(value),value);
+  for(const value of ['', '  \n ', null, undefined, 1])assert.throws(()=>originalReplyText(value),/生成回复为空/);
 });
 test('OpenAI发送翻译情绪有效、正常提示兼容、Google直连不带情绪和其他凭据',async()=>{
   const bodies=[],config={provider:'openai',endpoint:'https://example.test/v1',model:'fixture',apiKeyEncrypted:'fixture'};

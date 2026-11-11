@@ -204,6 +204,12 @@ function reconcileWhatsAppNativePins(enabled) {
   } catch { return result('unavailable', 'native-pin-storage-unavailable'); }
   state = { owner: 'free-rebuild-native-pins-v1', enabled: true, pins, patches: [], changedPins: new Map(), error: '' };
 
+  const restorePin = (chat, prior) => {
+    try { if (chat.pin === prior.applied) chat.pin = prior.original; }
+    catch { state.error = 'native-pin-restore-unavailable'; return false; }
+    state.changedPins.delete(chat); return true;
+  };
+
   const list = candidates[0], originalList = list.original.value;
   const listWrapper = function (...args) {
     const props = args[0];
@@ -217,7 +223,9 @@ function reconcileWhatsAppNativePins(enabled) {
           const time = state.pins[user] || state.pins[chat.id.user];
           if (time) {
             let prior = state.changedPins.get(chat);
-            if (!prior) { prior = { original: chat.pin, applied: null }; state.changedPins.set(chat, prior); }
+            if (!prior) { prior = { original: chat.pin, applied: null, key: user }; state.changedPins.set(chat, prior); }
+            else if (chat.pin !== prior.applied) prior.original = chat.pin;
+            prior.key = Object.hasOwn(state.pins, user) ? user : chat.id.user;
             chat.pin = time; prior.applied = time; pinned.push(item);
           } else others.push(item);
         } catch { others.push(item); }
@@ -231,18 +239,23 @@ function reconcileWhatsAppNativePins(enabled) {
     if (!state.enabled) return Reflect.apply(pinDescriptor.value, this, args);
     const input = args[0];
     if (!input || !input.chatId || !Number.isFinite(input.newPinTime)) return Promise.reject(new Error('WhatsApp pin arguments are unavailable'));
-    let user;
+    let user, chat;
     try {
-      const chat = collection.get(input.chatId);
+      chat = collection.get(input.chatId);
       user = chat?.contact?.phoneNumber?.user || input.chatId.user;
     } catch { return Promise.reject(new Error('WhatsApp pin identity is unavailable')); }
     if (typeof user !== 'string' || !user || user.length > 200) return Promise.reject(new Error('WhatsApp pin identity is unavailable'));
-    const pin = input.newPinTime !== 0, existed = Object.hasOwn(state.pins, user);
+    const keys = new Set([user, input.chatId.user, chat?.id?.user].filter(key => typeof key === 'string' && key && key.length <= 200));
+    const pin = input.newPinTime !== 0, existed = [...keys].some(key => Object.hasOwn(state.pins, key));
     const next = Object.assign(Object.create(null), state.pins);
-    if (pin) next[user] = Date.now(); else delete next[user];
+    if (pin) next[user] = Date.now(); else for (const key of keys) delete next[key];
     try { localStorage.setItem('hg-pin-chat', JSON.stringify(next)); }
     catch { state.error = 'native-pin-storage-unavailable'; return Promise.reject(new Error('Local WhatsApp pin storage is unavailable')); }
     state.pins = next; state.error = '';
+    if (!pin) {
+      for (const [model, prior] of state.changedPins) if (keys.has(prior.key)) restorePin(model, prior);
+      if (state.error) return Promise.reject(new Error('Local WhatsApp pin state restoration is unavailable'));
+    }
     // Unpinning a pre-existing native pin delegates to the native bridge. Local
     // pins are removed locally and never cause a platform unpin request.
     return pin || existed ? Promise.resolve() : Reflect.apply(pinDescriptor.value, this, args);
