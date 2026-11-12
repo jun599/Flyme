@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const source=fs.readFileSync(require.resolve('../src/telegram-context-preload.cjs'),'utf8'),pageSource=source.slice(0,source.indexOf('(function startTelegramContextAdapter'));
 const SLOT=Symbol.for('flyme.telegram.context.v1'),plain=value=>JSON.parse(JSON.stringify(value)),tick=()=>new Promise(setImmediate);
 function fixture(platform='telegram-k',options={}){
-  const listeners=new Map(),events=[],imports=[],peers={
+  const listeners=new Map(),events=[],loads=[],peers={
     '1001':{_:'user',id:1001,pFlags:{self:true}},'1002':{_:'user',id:1002,pFlags:{bot:true}},
     '-2001':{_:'chat',id:2001,pFlags:{}},'-2002':{_:'channel',id:2002,pFlags:{megagroup:true}},
     '-2003':{_:'channel',id:2003,pFlags:{broadcast:true}},'-2004':{_:'channel',id:2004,pFlags:{megagroup:true,forum:true}},
@@ -12,26 +12,23 @@ function fixture(platform='telegram-k',options={}){
   };
   const global={auth:{state:'authorizationStateReady'},chats:{byId:{}},users:{byId:{'1001':{id:'1001',isSelf:true},'1002':{id:'1002',isBot:true}}}};
   let currentGlobal=global,currentList={chatId:'1001',type:'thread'};
-  const contract=options.currentDeployment?
-    {entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',getGlobal:'hh',getCurrentList:'zo',subscribe:'fh',clock:'wp'}:
-    {entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',getGlobal:'Xp',getCurrentList:'Po',subscribe:'qp',clock:'wf'};
-  const api={[contract.getGlobal]:()=>currentGlobal,[contract.getCurrentList]:value=>{assert.equal(value,currentGlobal);return currentList;}};
+  const api={capabilities:{context:true,arrivals:true,voice:false},getGlobal:()=>currentGlobal,getCurrentList:value=>{assert.equal(value,currentGlobal);return currentList;}};
   const window={apiManagerProxy:{mirrors:{peers}},addEventListener:(name,listener)=>listeners.set(name,listener),dispatchEvent:event=>events.push(event.type)};window.top=window;
   const location={origin:'https://web.telegram.org',pathname:platform==='telegram-k'?'/k/':'/a/',href:'https://web.telegram.org/'+(platform==='telegram-k'?'k':'a')+'/'};
-  const nodes={script:{getAttribute:()=>contract.entry},module:{getAttribute:()=>contract.module}};
-  const document={readyState:'complete',querySelectorAll:selector=>platform==='telegram-k'?(()=>{throw Error('K context must not need DOM/editor');})():selector.startsWith('script')?[nodes.script]:[nodes.module]};
+  const document={readyState:'complete',querySelectorAll:()=>{throw Error('Module discovery belongs to shared native service');}};
+  const service={load:async()=>{loads.push('shared-load');if(options.loadError)throw Object.assign(new Error('Shared native resolution failed'),{code:options.loadError});return api;}};
+  window[Symbol.for('flyme.telegram.native.v1')]=service;
   let now=20000,domComplete=1000;
-  const context=vm.createContext({window,location,document,performance:{now:()=>now,getEntriesByType:type=>{assert.equal(type,'navigation');return[{domComplete}];}},URL,Event:class{constructor(type){this.type=type;}},publicImport:async url=>{imports.push(url);if(options.importError)throw options.importError;return api;}});
-  // Only stub the native ESM loader boundary; the production reader is unchanged.
-  assert.equal((pageSource.match(/await import\(moduleURL\)/g)||[]).length,1);
-  vm.runInContext(pageSource.replace('await import(moduleURL)','await publicImport(moduleURL)'),context);
+  const context=vm.createContext({window,location,document,performance:{now:()=>now,getEntriesByType:type=>{assert.equal(type,'navigation');return[{domComplete}];}},URL,Event:class{constructor(type){this.type=type;}}});
+  // Mock only the shared service boundary; business consumers run unchanged.
+  vm.runInContext(pageSource,context);
   context.installTelegramContextReaderInMainWorld();
-  return {window,location,document,context,peers,global,api,contract,nodes,listeners,events,imports,time:(value,complete=domComplete)=>{now=value;domComplete=complete;},read:(id,which=platform)=>plain(window[SLOT].read(which,id)),list:()=>currentList,listTo:value=>{currentList=value;},globalTo:value=>{currentGlobal=value;}};
+  return {window,location,document,context,peers,global,api,service,loadError:value=>{options.loadError=value;},listeners,events,loads,time:(value,complete=domComplete)=>{now=value;domComplete=complete;},read:(id,which=platform)=>plain(window[SLOT].read(which,id)),list:()=>currentList,listTo:value=>{currentList=value;},globalTo:value=>{currentGlobal=value;}};
 }
 
 test('TGK原生peer分私聊/基本群/超级群/forum/频道，不依赖composer或负号猜类型',()=>{
   const h=fixture();for(const [id,type]of [['1001','private'],['1002','private'],['-2001','group'],['-2002','group'],['-2003','channel'],['-2004','group'],['-2005','channel'],['-2006','channel']])assert.deepEqual(h.read(id),{state:'matched',id,type});
-  assert.deepEqual(h.imports,[]);assert.deepEqual(h.read('-3000'),{state:'matched',id:'-3000',type:'unknown',reason:'native-type-unknown'});
+  assert.deepEqual(h.loads,[]);assert.deepEqual(h.read('-3000'),{state:'matched',id:'-3000',type:'unknown',reason:'native-type-unknown'});
 });
 
 test('TGK当前native peer优先且显式冲突不读错旧peer，模块/账号新对象每次重新取',()=>{
@@ -48,25 +45,25 @@ test('TGK缺peer保留未知，不读正文/名称/凭据，不把非法native�
   h.peers['-2003'].id=2003;Object.defineProperty(h.peers['-2003'].pFlags,'broadcast',{get(){throw Error('Unknown accessor');}});assert.equal(h.read('-2003').type,'unknown');
 });
 
-test('TGZ只import固定页面已声明官方模块一次，无fetch/RPC；就绪通知触发后读取当前metadata',async()=>{
+test('TGZ只加载共享接口一次，无独立fetch/import/RPC；就绪通知后读取当前metadata',async()=>{
   const h=fixture('telegram-z');h.global.chats.byId['1001']={id:'1001',type:'chatTypePrivate'};
   assert.equal(h.read().state,'unavailable');await tick();assert.deepEqual(h.read(),{state:'matched',id:'1001',type:'private'});h.read();
-  assert.deepEqual(h.imports,['https://web.telegram.org/a/assets/InputText-uDC29-rO.js']);assert.deepEqual(h.events,['flyme:telegram-context-ready']);
+  assert.deepEqual(h.loads,['shared-load']);assert.deepEqual(h.events,['flyme:telegram-context-ready']);
 });
 
-test('TGZ现站2026-11-12配对使用已证明的新getter和来信alias，旧alias不会误调用',async()=>{
-  const h=arrivalsFixture('telegram-z',{currentDeployment:true});
+test('TGZ消费语义接口，不访问混淆别名，语音缺能力不影响对象和来信',async()=>{
+  const h=arrivalsFixture('telegram-z');
   for(const key of ['Xp','Po','qp','wf'])Object.defineProperty(h.api,key,{get(){throw Error('Old deployment alias must not be read');}});
   h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   assert.equal(h.read().reason,'native-module-loading');assert.equal(h.arrivals().reason,'module-loading');await tick();
   assert.deepEqual(h.read(),{state:'matched',id:'1001',type:'private'});assert.equal(h.arrivals().state,'ready');
   h.emit(101);assert.equal(h.arrivals().sequence,1);assert.equal(h.handlers.size,1);
   h.arrivals(false);h.arrivals();assert.equal(h.handlers.size,1);h.emit(102);assert.equal(h.arrivals().sequence,2);
-  assert.deepEqual(h.imports,['https://web.telegram.org/a/assets/InputText-Tenhrs74.js']);assert.deepEqual(h.events.filter(value=>value==='flyme:telegram-context-ready'),['flyme:telegram-context-ready']);
+  assert.deepEqual(h.loads,['shared-load']);assert.deepEqual(h.events.filter(value=>value==='flyme:telegram-context-ready'),['flyme:telegram-context-ready']);
 });
 
-test('TGZ现站对象与原生消息metadata同源，附言/历史正文不由getter读取',async()=>{
-  const h=fixture('telegram-z',{currentDeployment:true});h.read();await tick();
+test('TGZ共享接口对象与原生消息metadata同源，附言/历史正文不由getter读取',async()=>{
+  const h=fixture('telegram-z');h.read();await tick();
   const peer='-2003',message={id:41,chatId:peer,date:1001,isOutgoing:true};
   for(const key of ['content','text','caption'])Object.defineProperty(message,key,{get(){throw Error('Body must not be read by native metadata reader');}});
   h.global.chats.byId[peer]={id:peer,type:'chatTypeChannel'};h.global.chats.lastMessageIds={all:{[peer]:41}};
@@ -75,32 +72,34 @@ test('TGZ现站对象与原生消息metadata同源，附言/历史正文不由ge
   h.document.querySelectorAll=selector=>selector==='.MessageList [data-message-id]'?[{isConnected:true,getClientRects:()=>[{}],closest:()=>null,getAttribute:name=>name==='data-message-id'?'41':null}]:declared(selector);
   assert.deepEqual(h.read(),{state:'matched',id:peer,type:'channel'});
   assert.deepEqual(plain(h.window[SLOT].messages('telegram-z',peer,true)),{state:'ready',messages:[{messageId:'41',self:true,timestamp:1001}],frontier:41});
-  assert.equal(h.window[SLOT].messages('telegram-z','1001').state,'unavailable');assert.equal(h.imports.length,1);
+  assert.equal(h.window[SLOT].messages('telegram-z','1001').state,'unavailable');assert.equal(h.loads.length,1);
 });
 
-test('TGZ两个部署不能混配entry/module、未知或多个完整部署不导入，不猜别名',async()=>{
-  for(const current of [false,true]){
-    const h=fixture('telegram-z',{currentDeployment:current}),other=fixture('telegram-z',{currentDeployment:!current});
-    h.nodes.module.getAttribute=()=>other.contract.module;
-    assert.equal(h.read().reason,'native-module-not-declared');await tick();assert.equal(h.imports.length,0);
+test('TGZ共享解析拒绝时保留具体原因，不猜别名或重复启动',async()=>{
+  for(const code of ['native-module-not-declared','native-module-load-failed','native-contract-unavailable']){
+    const h=fixture('telegram-z',{loadError:code});assert.equal(h.read().reason,'native-module-loading');await tick();
+    for(let n=0;n<3;n++)assert.equal(h.read().reason,code);assert.equal(h.loads.length,code==='native-module-not-declared'?2:1);
   }
-  const unknown=fixture('telegram-z',{currentDeployment:true});unknown.nodes.script.getAttribute=()=>'/a/assets/index-unknown.js';
-  assert.equal(unknown.read().reason,'native-module-not-declared');assert.equal(unknown.imports.length,0);
-  const both=fixture('telegram-z'),modern=fixture('telegram-z',{currentDeployment:true});
-  both.document.querySelectorAll=selector=>selector.startsWith('script')?[both.nodes.script,modern.nodes.script]:[both.nodes.module,modern.nodes.module];
-  assert.equal(both.read().reason,'native-module-not-declared');assert.equal(both.imports.length,0);
-  const aliases=arrivalsFixture('telegram-z',{currentDeployment:true});aliases.api.Xp=aliases.api.hh;aliases.api.Po=aliases.api.zo;delete aliases.api.zo;
-  aliases.read();await tick();assert.equal(aliases.read().reason,'native-contract-unavailable');assert.equal(aliases.imports.length,1);
-  const events=arrivalsFixture('telegram-z',{currentDeployment:true});events.api.qp=events.api.fh;delete events.api.fh;
+  const invalid=fixture('telegram-z');delete invalid.api.getCurrentList;invalid.read();await tick();assert.equal(invalid.read().reason,'native-contract-unavailable');
+  const events=arrivalsFixture('telegram-z');delete events.api.addActionHandler;
   events.arrivals();await tick();assert.equal(events.arrivals().reason,'event-contract-unavailable');assert.equal(events.handlers.size,0);
 });
 
-test('TGZ现站失败import同文档不重试，显式新文档能恢复，pagehide后观察器失效',async()=>{
-  const failed=fixture('telegram-z',{currentDeployment:true,importError:Error('Known public module failure')});failed.read();await tick();
-  for(let n=0;n<5;n++)assert.equal(failed.read().reason,'native-module-load-failed');assert.equal(failed.imports.length,1);
-  const refreshed=arrivalsFixture('telegram-z',{currentDeployment:true});refreshed.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
+test('TGZ冷启动声明晚到可恢复，未声明不触发ready自循环或重复并发请求',async()=>{
+  const h=arrivalsFixture('telegram-z',{loadError:'native-module-not-declared'});h.time(1000,0);
+  assert.equal(h.arrivals().reason,'module-loading');await tick();assert.deepEqual(h.events,[]);
+  assert.equal(h.arrivals().reason,'native-initializing');assert.equal(h.arrivals().reason,'native-initializing');assert.equal(h.loads.length,2);await tick();
+  h.time(20000,0);assert.equal(h.arrivals().reason,'module-not-declared');await tick();assert.deepEqual(h.events,[]);
+  h.loadError('');h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');assert.equal(h.read().type,'private');
+  assert.deepEqual(h.events,['flyme:telegram-context-ready']);assert.equal(h.handlers.size,1);
+});
+
+test('TGZ共享接口加载失败同文档不重试，显式新文档能恢复，pagehide后观察器失效',async()=>{
+  const failed=fixture('telegram-z',{loadError:'native-module-load-failed'});failed.read();await tick();
+  for(let n=0;n<5;n++)assert.equal(failed.read().reason,'native-module-load-failed');assert.equal(failed.loads.length,1);
+  const refreshed=arrivalsFixture('telegram-z');refreshed.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');refreshed.listeners.get('pagehide')();refreshed.emit(101);
-  assert.equal(refreshed.arrivals().sequence,0);assert.equal(refreshed.read().reason,'page-disposed');assert.equal(refreshed.imports.length,1);
+  assert.equal(refreshed.arrivals().sequence,0);assert.equal(refreshed.read().reason,'page-disposed');assert.equal(refreshed.loads.length,1);
 });
 
 test('TGZ原生chat.type覆盖三类含只读频道，最新global/list不依赖voice或输入框',async()=>{
@@ -121,16 +120,16 @@ test('TGZ不读取全局正文/联系人/凭据，也不把原型属性名称当
 });
 
 test('来源/构建未声明不import，pagehide废弃旧reader及迟到模块，不暴露Node或发送能力',async()=>{
-  const h=fixture('telegram-z');h.nodes.module.getAttribute=()=>'/a/assets/InputText-unknown.js';assert.equal(h.read().reason,'native-module-not-declared');await tick();assert.deepEqual(h.imports,[]);
+  const h=fixture('telegram-z');delete h.window[Symbol.for('flyme.telegram.native.v1')];assert.equal(h.read().reason,'native-module-not-declared');await tick();assert.deepEqual(h.loads,[]);
   h.location.origin='https://untrusted.invalid';assert.equal(h.read().reason,'unsupported-origin');
   const next=fixture('telegram-z');next.read();next.listeners.get('pagehide')();await tick();assert.equal(next.read().reason,'page-disposed');assert.deepEqual(next.events,[]);assert.deepEqual(Object.keys(next.window[SLOT]),['read','messages','unread','arrivals']);
 });
 
 test('TG模块加载中、加载失败与getter版本不匹配均有固定诊断原因，不吞错或重复import',async()=>{
-  const pending=fixture('telegram-z');assert.equal(pending.read().reason,'native-module-loading');assert.equal(pending.read().reason,'native-module-loading');assert.equal(pending.imports.length,1);await tick();assert.equal(pending.read().type,'private');
-  const failed=fixture('telegram-z',{importError:Error('fixture module load rejected')});failed.read();await tick();assert.deepEqual(failed.read(),{state:'unavailable',id:'',type:'unknown',reason:'native-module-load-failed'});assert.equal(failed.imports.length,1);assert.deepEqual(failed.events,['flyme:telegram-context-ready']);
-  const contract=fixture('telegram-z');delete contract.api.Po;contract.read();await tick();assert.equal(contract.read().reason,'native-contract-unavailable');assert.equal(contract.imports.length,1);
-  const getters=fixture('telegram-z');getters.api.Xp=()=>{throw Error('native getter rejected');};getters.read();await tick();assert.equal(getters.read().reason,'native-metadata-unavailable');
+  const pending=fixture('telegram-z');assert.equal(pending.read().reason,'native-module-loading');assert.equal(pending.read().reason,'native-module-loading');assert.equal(pending.loads.length,1);await tick();assert.equal(pending.read().type,'private');
+  const failed=fixture('telegram-z',{loadError:'native-module-load-failed'});failed.read();await tick();assert.deepEqual(failed.read(),{state:'unavailable',id:'',type:'unknown',reason:'native-module-load-failed'});assert.equal(failed.loads.length,1);assert.deepEqual(failed.events,['flyme:telegram-context-ready']);
+  const contract=fixture('telegram-z');delete contract.api.getCurrentList;contract.read();await tick();assert.equal(contract.read().reason,'native-contract-unavailable');assert.equal(contract.loads.length,1);
+  const getters=fixture('telegram-z');getters.api.getGlobal=()=>{throw Error('native getter rejected');};getters.read();await tick();assert.equal(getters.read().reason,'native-metadata-unavailable');
 });
 
 test('原生peer缺失、冲突、未知类型与登出分开提示，成功契约不增加字段',async()=>{
@@ -221,7 +220,7 @@ function arrivalsFixture(platform='telegram-k',options={}){
     throw Error('Any other manager/RPC is forbidden');
   };
   Object.assign(h.global,{isInited:true,currentUserId:'1001',connectionState:'connectionStateReady',settings:{notifyDefaults:{users:{hasSound:true},groups:{hasSound:true},channels:{hasSound:true}}}});h.global.chats.listIds={active:[]};h.global.chats.notifyExceptionById={};
-  h.api[h.contract.subscribe]=(name,listener)=>{assert.equal(name,'apiUpdate');handlers.add(listener);};h.api[h.contract.clock]=()=>serverTime;
+  h.api.addActionHandler=(name,listener)=>{assert.equal(name,'apiUpdate');handlers.add(listener);};h.api.clock=()=>serverTime;
   const arrivals=(enabled=true)=>plain(h.window[SLOT].arrivals(platform,enabled));
   const emit=(mid=101,patch={})=>{
     const message=platform==='telegram-k'?{_:'message',mid,peerId:1002,date:serverTime-timeOffset+1,pFlags:{unread:true},...patch}:{id:mid,chatId:'1002',date:serverTime+1,content:{},...patch};
@@ -284,7 +283,7 @@ test('TGK同步起点立即关门、旧异步静音结果不能过新epoch；重
 test('TGZ只旁听真实server新update，历史加载/本地newMessage/编辑/己方/首次回放不发通知',async()=>{
   const h=arrivalsFixture('telegram-z');h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');assert.equal(h.handlers.size,1);
   h.emit(100,{date:999});h.emit(101,{isOutgoing:true});h.raw({'@type':'newMessage',id:102,chatId:'1002',message:{id:102,chatId:'1002',date:1001}});h.raw({'@type':'updateMessage',isFromNew:false,isFull:true,id:103,chatId:'1002',message:{id:103,chatId:'1002',date:1001}});assert.equal(h.arrivals().sequence,0);
-  h.emit(104,{date:1000});h.emit(104,{date:1000});assert.equal(h.arrivals().sequence,1);assert.equal(h.arrivals().audibleSequence,1);assert.equal(h.imports.length,1);
+  h.emit(104,{date:1000});h.emit(104,{date:1000});assert.equal(h.arrivals().sequence,1);assert.equal(h.arrivals().audibleSequence,1);assert.equal(h.loads.length,1);
   h.global.connectionState='connectionStateConnecting';h.raw({'@type':'updateConnectionState',connectionState:'connectionStateConnecting'});h.emit(105);assert.equal(h.arrivals().sequence,1);
   h.clock(1100);h.global.connectionState='connectionStateReady';h.raw({'@type':'updateConnectionState',connectionState:'connectionStateReady'});h.emit(106,{date:1001});h.emit(107);assert.equal(h.arrivals().sequence,2);
 });
@@ -310,7 +309,7 @@ test('TGK只读worker待处理有界，超载明确不可用，不继续为每�
 test('TG到达只传固定计数/状态，不泄漏peer或正文；缺合同明确不可用',async()=>{
   const h=arrivalsFixture();h.arrivals();await tick();h.arrivals();h.emit(101);await tick();assert.deepEqual(Object.keys(h.arrivals()).sort(),['audibleSequence','reason','sequence','state']);
   delete h.window.apiManagerProxy.getTabState;assert.equal(h.arrivals().state,'unavailable');assert.equal(h.arrivals().reason,'event-contract-unavailable');
-  const z=arrivalsFixture('telegram-z');z.arrivals();await tick();delete z.api.qp;assert.equal(z.arrivals().reason,'event-contract-unavailable');
+  const z=arrivalsFixture('telegram-z');z.arrivals();await tick();delete z.api.addActionHandler;assert.equal(z.arrivals().reason,'event-contract-unavailable');
 });
 
 test('TGK载入后异步原生初始化有15秒宽限，ready即接入；超时明确故障且后续就绪能恢复',async()=>{
@@ -324,18 +323,18 @@ test('TGK载入后异步原生初始化有15秒宽限，ready即接入；超时�
 });
 
 test('TGZ区分启动等待、固定构建未声明、模块加载失败与导出不匹配，不用无效同URL重试',async()=>{
-  const loading=arrivalsFixture('telegram-z'),nativePath=loading.nodes.module.getAttribute;loading.nodes.module.getAttribute=()=>'/a/assets/InputText-other.js';loading.document.readyState='loading';loading.time(40000,0);assert.equal(loading.arrivals().reason,'native-initializing');
-  loading.document.readyState='complete';loading.time(54999,40000);assert.equal(loading.arrivals().state,'waiting');loading.time(55000);assert.equal(loading.arrivals().reason,'module-not-declared');assert.equal(loading.imports.length,0);
-  loading.nodes.module.getAttribute=nativePath;assert.deepEqual(loading.arrivals(),{state:'waiting',reason:'module-loading',sequence:0,audibleSequence:0});await tick();assert.equal(loading.arrivals().state,'ready');assert.equal(loading.imports.length,1);
-  const failed=fixture('telegram-z',{importError:Error('Public fetch failure')}),snap=()=>plain(failed.window[SLOT].arrivals('telegram-z'));assert.equal(snap().reason,'module-loading');await tick();assert.equal(snap().reason,'module-load-failed');for(let n=0;n<5;n++)snap();assert.equal(failed.imports.length,1,'Chromium caches failed imports; require explicit new document recovery');
-  const mismatch=arrivalsFixture('telegram-z');delete mismatch.api.Po;mismatch.arrivals();await tick();assert.equal(mismatch.arrivals().reason,'context-contract-unavailable');assert.equal(mismatch.imports.length,1);
-  const eventMismatch=arrivalsFixture('telegram-z');delete eventMismatch.api.qp;eventMismatch.arrivals();await tick();assert.equal(eventMismatch.arrivals().reason,'event-contract-unavailable');
-  const refreshed=arrivalsFixture('telegram-z');refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');assert.equal(refreshed.imports.length,1);
+  const loading=arrivalsFixture('telegram-z');delete loading.window[Symbol.for('flyme.telegram.native.v1')];loading.document.readyState='loading';loading.time(40000,0);assert.equal(loading.arrivals().reason,'native-initializing');
+  loading.document.readyState='complete';loading.time(54999,40000);assert.equal(loading.arrivals().state,'waiting');loading.time(55000);assert.equal(loading.arrivals().reason,'module-not-declared');assert.equal(loading.loads.length,0);
+  loading.window[Symbol.for('flyme.telegram.native.v1')]=loading.service;assert.deepEqual(loading.arrivals(),{state:'waiting',reason:'module-loading',sequence:0,audibleSequence:0});await tick();assert.equal(loading.arrivals().state,'ready');assert.equal(loading.loads.length,1);
+  const failed=fixture('telegram-z',{loadError:'native-module-load-failed'}),snap=()=>plain(failed.window[SLOT].arrivals('telegram-z'));assert.equal(snap().reason,'module-loading');await tick();assert.equal(snap().reason,'module-load-failed');for(let n=0;n<5;n++)snap();assert.equal(failed.loads.length,1,'Chromium caches failed loads; require explicit new document recovery');
+  const mismatch=arrivalsFixture('telegram-z');delete mismatch.api.getCurrentList;mismatch.arrivals();await tick();assert.equal(mismatch.arrivals().reason,'context-contract-unavailable');assert.equal(mismatch.loads.length,1);
+  const eventMismatch=arrivalsFixture('telegram-z');delete eventMismatch.api.addActionHandler;eventMismatch.arrivals();await tick();assert.equal(eventMismatch.arrivals().reason,'event-contract-unavailable');
+  const refreshed=arrivalsFixture('telegram-z');refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');assert.equal(refreshed.loads.length,1);
 });
 
 test('TG首次getter/worker metadata未就绪也受启动宽限，曾ready后故障不伪装为重新初始化',async()=>{
   const k=arrivalsFixture(),invoke=k.window.apiManagerProxy.invoke;k.time(40000,40000);k.window.apiManagerProxy.invoke=()=>Promise.reject(Error('Public worker not ready'));k.arrivals();await tick();assert.equal(k.arrivals().reason,'native-initializing');await tick();k.time(55000);k.arrivals();await tick();assert.equal(k.arrivals().reason,'native-metadata-unavailable');await tick();k.window.apiManagerProxy.invoke=invoke;k.arrivals();await tick();assert.equal(k.arrivals().state,'ready');
-  const z=arrivalsFixture('telegram-z');let getterReady=false;z.time(40000,40000);z.api.Xp=()=>{if(!getterReady)throw Error('Public getter not ready');return z.global;};z.arrivals();await tick();assert.equal(z.arrivals().reason,'native-initializing');getterReady=true;assert.equal(z.arrivals().state,'ready');getterReady=false;assert.equal(z.arrivals().reason,'native-metadata-unavailable');
+  const z=arrivalsFixture('telegram-z');let getterReady=false;z.time(40000,40000);z.api.getGlobal=()=>{if(!getterReady)throw Error('Public getter not ready');return z.global;};z.arrivals();await tick();assert.equal(z.arrivals().reason,'native-initializing');getterReady=true;assert.equal(z.arrivals().state,'ready');getterReady=false;assert.equal(z.arrivals().reason,'native-metadata-unavailable');
 });
 
 // Minimal authored folder DOM. Text outside the native numeric badge throws,
@@ -360,7 +359,7 @@ function unreadFixture(platform='telegram-k',options={}){
   h.global.chatFolders={orderedIds:[2,0,7]};h.global.chats.listIds={active:['1001']};
   for(const key of ['messages','contacts','authKey','sessionData'])Object.defineProperty(h.global,key,{get(){throw Error('Private global read');}});
   Object.defineProperty(h.global.chats,'byId',{get(){throw Error('Chat collection read');}});
-  h.api[h.contract.getCurrentList]=()=>{throw Error('Unread must not require a selected chat');};
+  h.api.getCurrentList=()=>{throw Error('Unread must not require a selected chat');};
   const read=(which=platform)=>plain(h.window[SLOT].unread(which));
   return {...h,roots,queries,unread:read};
 }
@@ -390,15 +389,15 @@ test('TGK两个布局都只读All原生聚合，不要求打开聊天；有数�
   for(const layout of ['side','top']){
     const h=unreadFixture();kFolder(h,layout,1);assert.deepEqual(h.unread(),{state:'ready',count:1});
     kFolder(h,layout,17);assert.equal(h.unread().count,17);kFolder(h,layout,null);assert.deepEqual(h.unread(),{state:'ready',count:0});
-    assert.deepEqual(h.imports,[]);assert.ok(h.queries.every(selector=>selector.includes('[data-filter-id="0"]')));
+    assert.deepEqual(h.loads,[]);assert.ok(h.queries.every(selector=>selector.includes('[data-filter-id="0"]')));
   }
 });
 
 test('TGZ现站All聚合复用新global alias，仍不读取当前聊天或遍历正文',async()=>{
   for(const layout of ['side','top']){
-    const h=unreadFixture('telegram-z',{currentDeployment:true});h.unread();await tick();zFolders(h,layout,4);
+    const h=unreadFixture('telegram-z');h.unread();await tick();zFolders(h,layout,4);
     assert.deepEqual(h.unread(),{state:'ready',count:4});zFolders(h,layout,0);assert.deepEqual(h.unread(),{state:'ready',count:0});
-    assert.deepEqual(h.imports,['https://web.telegram.org/a/assets/InputText-Tenhrs74.js']);
+    assert.deepEqual(h.loads,['shared-load']);
   }
 });
 
@@ -431,7 +430,7 @@ test('TGZ两个布局按原生orderedIds找到非首位All，不读当前筛选�
     const h=unreadFixture('telegram-z'),{root}=zFolders(h,layout,1);
     root.children.push(folderNode({attrs:{'aria-hidden':'true'},children:[folderNode({attrs:{'data-file-hover-open':'true'},children:[folderNode({tag:'SPAN',text:'777'})]})]}));
     assert.deepEqual(h.unread(),{state:'unavailable',reason:'module-unavailable'});await tick();
-    assert.deepEqual(h.unread(),{state:'ready',count:1});zFolders(h,layout,null);assert.deepEqual(h.unread(),{state:'ready',count:0});assert.equal(h.imports.length,1);
+    assert.deepEqual(h.unread(),{state:'ready',count:1});zFolders(h,layout,null);assert.deepEqual(h.unread(),{state:'ready',count:0});assert.equal(h.loads.length,1);
   }
 });
 
@@ -453,5 +452,5 @@ test('未读读取只在官方同源正确顶层路径运行，页面离开及�
   const h=unreadFixture();kFolder(h,'side',1);for(const pathname of ['/a/','/other/']){h.location.pathname=pathname;assert.equal(h.unread().reason,'origin-unconfirmed');}h.location.pathname='/k/';
   h.location.origin='https://untrusted.invalid';assert.equal(h.unread().reason,'origin-unconfirmed');h.location.origin='https://web.telegram.org';h.window.top={};assert.equal(h.unread().reason,'origin-unconfirmed');h.window.top=h.window;
   assert.equal(h.unread('custom').reason,'origin-unconfirmed');h.listeners.get('pagehide')();assert.equal(h.unread().reason,'models-unconfirmed');
-  const z=unreadFixture('telegram-z');z.nodes.module.getAttribute=()=>'/a/assets/InputText-unknown.js';assert.equal(z.unread().reason,'module-unavailable');await tick();assert.equal(z.imports.length,0);
+  const z=unreadFixture('telegram-z');delete z.window[Symbol.for('flyme.telegram.native.v1')];assert.equal(z.unread().reason,'module-unavailable');await tick();assert.equal(z.loads.length,0);
 });

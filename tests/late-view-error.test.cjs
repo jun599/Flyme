@@ -328,7 +328,7 @@ test('异步导航失败原样报错且不发布成功或激活；退出时已�
 
 test('退出同时等待导航、文字及语音缓存、任务与代理；任一保存失败留诊断且不提前退出',async()=>{
   for(const fail of['none','navigation','cache']){
-    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),voiceGate=deferred(),events=[],scope={messageJobsShutdownTask:jobsGate.promise,voiceShutdownTask:voiceGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
+    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),voiceGate=deferred(),events=[],scope={telegramModules:{close:()=>events.push('telegram-discovery-close')},messageJobsShutdownTask:jobsGate.promise,voiceShutdownTask:voiceGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
     vm.runInNewContext(section("app.on('before-quit',event=>{","app.on('window-all-closed'"),scope);
     scope.handler({preventDefault:()=>events.push('prevent')});await settle();assert.equal(events.includes('quit'),false);assert.equal(events.filter(x=>x==='navigation').length,1);
     if(fail==='navigation')gate.reject(Error('public pending navigation failure'));else gate.resolve();await settle();assert.equal(events.includes('quit'),false);
@@ -347,3 +347,4 @@ test('清除译文缓存必须等待持久化完成才清网页，失败不回�
     else{gate.resolve();assert.equal((await result).ok,true);assert.deepEqual(calls,['voice','cache','fixture']);}
   }
 });
+

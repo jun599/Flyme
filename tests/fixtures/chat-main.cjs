@@ -3,9 +3,12 @@ const { app, BrowserWindow, ipcMain, session } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { ChatBridge } = require('../../src/chat-bridge.cjs');
+const {TelegramModuleService,registerTelegramModuleIPC}=require('../../src/telegram-module-service.cjs');
+const moduleService=new TelegramModuleService();
 app.setPath('userData', process.env.FREE_CHAT_TEST_PROFILE);
 app.setPath('sessionData', process.env.FREE_CHAT_TEST_PROFILE);
-const events = [], translations = [], guests = new Map();
+const events = [], translations = [], guests = new Map(),moduleRecords=new Map();
+registerTelegramModuleIPC({ipcMain,service:moduleService,recordFor:event=>event.senderFrame===event.sender.mainFrame?moduleRecords.get(event.sender.id):null,getPlatform:record=>record.platform,isClosing:()=>false});
 const configurations = new Map(), incomingPolicies = new Map();
 const nativeCommands = new Map();
 const smartReplies=new Map(),scenePositions=[];
@@ -98,12 +101,14 @@ global.chatFixture = {
   async open(platform) {
     const win = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { preload: testPreload, nodeIntegration: false, contextIsolation: true, sandbox: true } });
     guests.set(win.webContents.id, win);
+    moduleRecords.set(win.webContents.id,{id:win.webContents.id,platform,view:{webContents:win.webContents},navigationRevision:0});
     if(['telegram-k','telegram-z'].includes(platform))await win.loadURL(`https://web.telegram.org/${platform==='telegram-k'?'k':'a'}/?platform=${platform}`);
     else await win.loadFile(path.join(__dirname, platform==='whatsapp-modern'?'wa-current.html':'chat-page.html'), { query: { platform } });
     return win.webContents.id;
   }
 };
 app.whenReady().then(() => {
+  session.defaultSession.registerPreloadScript({type:'frame',id:'fixture-native-tg-module',filePath:path.resolve(__dirname,'../../src/telegram-native-preload.cjs')});
   session.defaultSession.registerPreloadScript({type:'frame',id:'fixture-native-tg-context',filePath:path.resolve(__dirname,'../../src/telegram-context-preload.cjs')});
   session.defaultSession.protocol.handle('https',request=>{
     const url=new URL(request.url);
@@ -120,3 +125,4 @@ app.whenReady().then(() => {
   return global.chatFixture.open('whatsapp');
 });
 app.on('window-all-closed', () => app.quit());
+app.on('will-quit',()=>moduleService.close());

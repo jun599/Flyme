@@ -298,19 +298,21 @@ function reconcileTelegramZCaptionInMainWorld(command) {
     if(state.revision!==command.configRevision)invalidate(true);
     state.revision=command.configRevision;state.enabled=command.enabled===true;state.outgoing=command.outgoing===true;state.prohibitChinese=command.prohibitChinese===true;state.conversationKey=command.conversationKey;
     if(!state.enabled){invalidate();return{state:'paused'};}
-    if(!state.native&&!state.loading&&location.origin==='https://web.telegram.org'&&/^\/(?:a|z)(?:\/|$)/.test(location.pathname)){
-      const declared=(selector,attribute,path)=>[...document.querySelectorAll(selector)].some(node=>{const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+path;});
-      const deployments=[
-        {entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',getGlobal:'Xp',getCurrentList:'Po'},
-        {entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',getGlobal:'hh',getCurrentList:'zo'}
-      ];
-      const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
-      if(matches.length===1){
-        const {module,getGlobal,getCurrentList}=matches[0];
-        state.loading=true;const owner=state;
-        (async()=>{const namespace=await import(location.origin+module),readGlobal=own(namespace,getGlobal),readList=own(namespace,getCurrentList);if(own(window,SLOT)===owner&&typeof readGlobal==='function'&&typeof readList==='function')owner.native={getGlobal:readGlobal,getCurrentList:readList};})().catch(()=>{}).finally(()=>{owner.loading=false;});
+    if(!state.native&&!state.loading&&(!state.loadError||state.loadError==='native-module-not-declared')&&location.origin==='https://web.telegram.org'&&/^\/(?:a|z)(?:\/|$)/.test(location.pathname)){
+      const service=own(window,Symbol.for('flyme.telegram.native.v1')),load=own(service,'load');
+      if(typeof load==='function'){
+        state.loading=true;const owner=state,pageURL=location.href;
+        (async()=>{
+          const api=await Reflect.apply(load,service,[]);
+          if(own(window,SLOT)!==owner||location.href!==pageURL)return;
+          if(own(own(api,'capabilities'),'context')!==true||typeof own(api,'getGlobal')!=='function'||typeof own(api,'getCurrentList')!=='function')throw Object.assign(new Error('Telegram context contract unavailable'),{code:'native-contract-unavailable'});
+          owner.native=api;owner.loadError=null;
+        })().catch(error=>{
+          if(own(window,SLOT)===owner)owner.loadError=['native-module-not-declared','native-module-load-failed','native-contract-unavailable'].includes(error?.code)?error.code:'native-contract-unavailable';
+        }).finally(()=>{owner.loading=false;});
       }
     }
+    if(state.loadError)return{state:'unavailable',reason:state.loadError};
     return{state:state.native?'ready':'waiting'};
   }
   if(!state?.enabled||command.pageToken!==state.pageToken||command.configRevision!==state.revision)return{state:'unavailable'};

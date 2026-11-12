@@ -19,7 +19,7 @@ for(const platform of ['telegram-k','telegram-z']){
   });
   test(platform+'缺接口/加载中/加载失败各有固定原因，外部错误字符串和URL不会透传',()=>{
     const h=fixture(platform);
-    for(const [reason,pattern]of [['native-module-loading',/正在加载/],['native-module-not-declared',/未匹配/],['native-module-load-failed',/加载失败/],['native-contract-unavailable',/尚未适配/],['native-peer-conflict',/正在切换/]]){
+    for(const [reason,pattern]of [['native-module-loading',/正在加载/],['native-module-not-declared',/^当前 Telegram 页面尚未提供会话模块，自动翻译等待页面就绪$/],['native-module-load-failed',/加载失败/],['native-contract-unavailable',/尚未适配/],['native-peer-conflict',/正在切换/]]){
       h.snapshot({state:reason==='native-peer-conflict'?'conflict':'unavailable',reason});const value=h.read();assert.equal(value.conversationKey,'');assert.match(value.reason,pattern);
     }
     h.snapshot({state:'unavailable',reason:'Error https://private.invalid/secret'});assert.doesNotMatch(h.read().reason,/private|secret|https/);

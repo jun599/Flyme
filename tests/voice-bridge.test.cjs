@@ -207,6 +207,9 @@ test('状态只接收固定元数据，新任务撤销同页旧任务，close清
   h.ipcMain.emit('free:voice:status',h.event,status);assert.deepEqual(h.record.voiceStatus,{state:'ready',reason:'',count:2});
   h.ipcMain.emit('free:voice:status',h.event,{...status,state:'unavailable',reason:'voice-history-limit'});assert.deepEqual(h.record.voiceStatus,{state:'unavailable',reason:'voice-history-limit',count:2});
   h.ipcMain.emit('free:voice:status',h.event,{...status,state:'unavailable',reason:'arbitrary-private-body'});assert.equal(h.record.voiceStatus.reason,'voice-history-limit');
+  for(const reason of ['native-module-not-declared','native-module-load-failed','native-contract-unavailable','native-voice-unavailable']) {
+    h.ipcMain.emit('free:voice:status',h.event,{...status,state:'unavailable',reason});assert.equal(h.record.voiceStatus.reason,reason);
+  }
   const first=h.begin();const second=h.begin();await assert.rejects(h.run(first.requestId));await h.run(second.requestId);
   h.bridge.close();assert.equal(h.bridge.requests.size,0);assert.equal(h.bridge.cache.size,0);assert.equal(h.bridge.transcriptCache.size,0);assert.throws(()=>h.begin());
 });

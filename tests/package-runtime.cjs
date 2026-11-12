@@ -36,6 +36,18 @@ async function main(){
     const identity=await app.evaluate(({app},candidate)=>{const path=process.mainModule.require('node:path');return {executable:process.execPath,cwd:process.cwd(),appPath:app.getAppPath(),nodePath:process.env.NODE_PATH||'',nodeOptions:process.env.NODE_OPTIONS||'',runAsNode:process.env.ELECTRON_RUN_AS_NODE||'',freeDebug:process.env.FREE_REBUILD_DEBUG_PORT||'',readOnly:process.env.FREE_REBUILD_READONLY_INSPECTION||'',metadata:process.env.FREE_REBUILD_METADATA_INSPECTION||'',loadedMain:!!process.mainModule.require('node:module')._cache[path.join(candidate,'src/main.cjs')]};},candidate);
     assert.equal(path.resolve(identity.executable),path.join(candidate,'Free-Rebuild.exe'));assert.equal(path.resolve(identity.cwd),cwd);assert.equal(path.resolve(identity.appPath),path.join(candidate,'resources/app'));assert.equal(identity.loadedMain,true);
     for(const name of ['nodePath','nodeOptions','runAsNode','freeDebug','readOnly','metadata'])assert.equal(identity[name],'','运行环境未清除：'+name);report.identity=identity;checks.push('external-copy-executable-cwd-app-entry-isolated-data-and-clean-environment');
+    const nativeFixture=require('./fixtures/telegram-deployment-fixture.cjs')('renamed').nativeModule;
+    report.telegramDiscovery=await app.evaluate(async(_electron,{candidate,source})=>{
+      const path=process.mainModule.require('node:path'),requireLocal=process.mainModule.require('node:module').createRequire(path.join(candidate,'src/telegram-module-service.cjs'));
+      const {TelegramModuleService}=requireLocal('./telegram-module-service.cjs'),service=new TelegramModuleService();
+      try {
+        const contract=await service.resolve('https://web.telegram.org/a/assets/InputText-public-package.js',async()=>new Response(source));
+        return {acornResolved:requireLocal.resolve('acorn'),exports:contract.exports,capabilities:contract.capabilities,workersRemaining:service.workers.size};
+      }finally{service.close();}
+    },{candidate,source:nativeFixture});
+    assert.equal(within(path.join(candidate,'node_modules/acorn'),report.telegramDiscovery.acornResolved),true);
+    assert.equal(report.telegramDiscovery.exports.getGlobal,'getPublicStore');assert.equal(report.telegramDiscovery.capabilities.context,true);assert.equal(report.telegramDiscovery.capabilities.arrivals,true);assert.equal(report.telegramDiscovery.workersRemaining,0);
+    checks.push('packaged-Telegram-worker-loads-local-acorn-and-discovers-renamed-public-module');
     // Observe production configure results, preserving the real Session,
     // authentication callback and default import('proxy-chain') factory.
     const resolution=await app.evaluate((_electron,candidate)=>{

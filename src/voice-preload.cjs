@@ -1,17 +1,8 @@
 'use strict';
 
-// Independently authored adaptation of fixed, cited native media contracts.
-// Only metadata is shipped: the site's already loaded ESM is reused after an
-// exact deployment/hash check. No downloaded website or original plugin ships.
-function telegramVoiceDeployment() {
-  return [
-    {entry:{path:'/a/assets/index-NeLJdjHU.js',bytes:152869,sha256:'96d50f35cb6d219d1858536829c7e8feff031ffd8b15eb419e34f2207ae5b5d8'},module:{path:'/a/assets/InputText-uDC29-rO.js',bytes:278344,sha256:'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e'},exports:{getGlobal:'Xp',getCurrentList:'Po',getMessage:'Eo',getVoice:'Vr',getAudio:'wr',getMediaHash:'br',callApi:'Tu',cancelProgress:'Du',subscribe:'em',unsubscribe:'tm'}},
-    {entry:{path:'/a/assets/index-4r5-hDP6.js',bytes:150951,sha256:'f0e651017f34a9ffdc8ca9484cfc97008ba50b2b8674787beb5de7b3ad296f05'},module:{path:'/a/assets/InputText-Tenhrs74.js',bytes:300808,sha256:'6a28af41d62d5ce6c718854ab06132b8ec41550b4d885df5f20e3522709e2234'},exports:{getGlobal:'hh',getCurrentList:'zo',getMessage:'jo',getVoice:'Pr',getAudio:'vr',getMediaHash:'mr',callApi:'kd',cancelProgress:'jd',subscribe:'yh',unsubscribe:'bh'}}
-  ];
-}
 // No text, global state, peer IDs, media URLs or credentials leave this world.
 // A trusted click or an admitted new native voice may start its bound download.
-function reconcileVoiceInMainWorld(command, deployments) {
+function reconcileVoiceInMainWorld(command) {
   const SLOT=Symbol.for('free.rebuild.voice.v1'),MAX=25_000_000;
   const own=(value,key)=>value&&Object.getOwnPropertyDescriptor(value,key);
   // Accessors must keep their original receiver, including prototype getters.
@@ -28,7 +19,7 @@ function reconcileVoiceInMainWorld(command, deployments) {
   const stopTask=state=>{if(state.task){const task=state.task;task.cancelled=true;task.data=null;state.task=null;try{task.cancelNative?.();}catch{/* Late bytes remain invalid even if native cancellation fails. */}}};
   const clearItems=state=>{stopTask(state);for(const item of state.items.values())if(item.node.getAttribute('data-free-voice-anchor')===item.anchor)item.node.removeAttribute('data-free-voice-anchor');state.items.clear();};
   const stopArrivals=state=>{for(const [object,event,listener]of state.arrivalBindings||[])try{Reflect.apply(field(object,'off'),object,[event,listener]);}catch{}state.arrivalBindings=[];state.arrivalSource=null;state.arrivals?.clear();};
-  const clean=state=>{clearItems(state);stopArrivals(state);state.disposed=true;state.bootstrapAbort?.abort();try{state.native?.dispose?.();}catch{}state.native=null;};
+  const clean=state=>{clearItems(state);stopArrivals(state);state.disposed=true;try{state.native?.dispose?.();}catch{}state.native=null;};
   let state=own(window,SLOT)?.value;
   if(!command||command.action==='disable'){if(state)clean(state);return {state:'paused',reason:'inspection-or-disabled',items:[]};}
   const platform=command.platform,pageToken=command.pageToken,conversationId=command.conversationId;
@@ -40,46 +31,23 @@ function reconcileVoiceInMainWorld(command, deployments) {
     state={pageToken,platform,conversationId,items:new Map(),identities:new Map(),arrivals:new Map(),arrivalBindings:[],arrivalSource:null,telegramFrontier:null,telegramBaseline:false,baselineSecond:Math.floor(Date.now()/1000),task:null,disposed:false,pageURL:location.href};
     Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});
   }
-  // Bootstrap starts no authenticated media request. It verifies public assets
-  // without cookies, then imports exactly the module already used by this page.
+  // Discovery/import is shared with text and captions. Voice capability is
+  // optional; no audio is downloaded until an admitted request starts below.
   if(tgz&&!state.native) {
-    if(!state.bootstrap&&!state.bootstrapError) {
+    if(!state.bootstrap&&(!state.bootstrapError||state.bootstrapError==='native-module-not-declared')) {
       const ownerState=state;
       state.bootstrap=(async()=>{
-        if(!Array.isArray(deployments))throw new Error();
-        const declared=(selector,attribute,asset)=>asset&&[...document.querySelectorAll(selector)].filter(node=>{const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+asset.path;}).length===1;
-        const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
-        if(matches.length!==1)throw new Error();const deployment=matches[0];
-        const exact=(selector,asset)=>{
-          if(!/^\/a\/assets\/[\w-]+\.js$/.test(asset.path)||!Number.isSafeInteger(asset.bytes)||asset.bytes<1||asset.bytes>400000||! /^[a-f0-9]{64}$/.test(asset.sha256))throw new Error();
-          const expected=location.origin+asset.path;
-          const nodes=[...document.querySelectorAll(selector)].filter(node=>node.getAttribute(selector.startsWith('script')?'src':'href')&&new URL(node.getAttribute(selector.startsWith('script')?'src':'href'),location.href).href===expected);
-          if(nodes.length!==1)throw new Error();return expected;
-        };
-        const entryURL=exact('script[type="module"][src]',deployment.entry),moduleURL=exact('link[rel="modulepreload"][href]',deployment.module);
-        const abort=new AbortController();state.bootstrapAbort=abort;
-        const timeout=setTimeout(()=>abort.abort(),10000);
-        try {
-          for(const [asset,url]of [[deployment.entry,entryURL],[deployment.module,moduleURL]]) {
-            const response=await fetch(url,{credentials:'omit',redirect:'error',signal:abort.signal,cache:'force-cache'});
-            if(!response.ok||response.url!==url||!/^application\/(?:javascript|ecmascript)(?:;|$)/i.test(response.headers.get('content-type')??''))throw new Error();
-            const reader=response.body?.getReader();if(!reader)throw new Error();
-            const parts=[];let size=0;
-            try{for(;;){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>asset.bytes){await reader.cancel();throw new Error();}parts.push(part.value);}}finally{reader.releaseLock();}
-            if(size!==asset.bytes)throw new Error();const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.length;}
-            const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(value=>value.toString(16).padStart(2,'0')).join('');if(hash!==asset.sha256)throw new Error();
-          }
-          if(ownerState.disposed||ownerState!==own(window,SLOT)?.value||location.href!==ownerState.pageURL)throw new Error();
-          const namespace=await import(moduleURL);
-          const api={};for(const [name,alias]of Object.entries(deployment.exports)){const value=own(namespace,alias)?.value;if(typeof value!=='function')throw new Error();api[name]=value;}
-          if(ownerState.disposed||ownerState!==own(window,SLOT)?.value||location.href!==ownerState.pageURL)throw new Error();
-          const native={api};
-          const observe=()=>{if(ownerState.disposed)return;let next,now;try{now=api.getGlobal();next=api.getCurrentList(now);}catch{}if(ownerState.task&&(now?.auth?.state!=='authorizationStateReady'||now.currentUserId!==ownerState.task.item.ownerId||next!==ownerState.task.item.list))clearItems(ownerState);};
-          api.subscribe(observe);native.dispose=()=>api.unsubscribe(observe);ownerState.native=native;
-        }finally{clearTimeout(timeout);state.bootstrapAbort=null;}
-      })().catch(()=>{if(!ownerState.disposed)ownerState.bootstrapError=true;});
+        const service=own(window,Symbol.for('flyme.telegram.native.v1'))?.value,load=own(service,'load')?.value;
+        if(typeof load!=='function')throw Object.assign(new Error('Telegram module unavailable'),{code:'native-module-not-declared'});
+        const api=await Reflect.apply(load,service,[]);
+        if(ownerState.disposed||ownerState!==own(window,SLOT)?.value||location.href!==ownerState.pageURL)return;
+        if(api?.capabilities?.voice!==true||['getGlobal','getCurrentList','getMessage','getVoice','getAudio','getMediaHash','callApi','cancelProgress','subscribe','unsubscribe'].some(name=>typeof own(api,name)?.value!=='function'))throw Object.assign(new Error('Telegram voice contract unavailable'),{code:'native-voice-unavailable'});
+        const native={api};
+        const observe=()=>{if(ownerState.disposed)return;let next,now;try{now=api.getGlobal();next=api.getCurrentList(now);}catch{}if(ownerState.task&&(now?.auth?.state!=='authorizationStateReady'||now.currentUserId!==ownerState.task.item.ownerId||next!==ownerState.task.item.list))clearItems(ownerState);};
+        api.subscribe(observe);native.dispose=()=>api.unsubscribe(observe);ownerState.native=native;ownerState.bootstrapError=null;
+      })().catch(error=>{if(!ownerState.disposed)ownerState.bootstrapError=['native-module-not-declared','native-module-load-failed','native-contract-unavailable','native-voice-unavailable'].includes(error?.code)?error.code:'native-contract-unavailable';}).finally(()=>{if(ownerState.bootstrapError==='native-module-not-declared')ownerState.bootstrap=null;});
     }
-    return {state:'unavailable',reason:state.bootstrapError?'unsupported-native-build':'native-module-loading',items:[]};
+    return {state:'unavailable',reason:state.bootstrapError||'native-module-loading',items:[]};
   }
   let messages,loader,manager,nativeSnapshot;
   try {
@@ -236,13 +204,13 @@ function reconcileVoiceInMainWorld(command, deployments) {
 (function startVoiceAdapter(){
   const {ipcRenderer,contextBridge}=require('electron');
   if(process.isMainFrame===false||window.top!==window)return;
-  const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[],deployment=telegramVoiceDeployment();let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
+  const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[];let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
   const context=()=>{const key=config?.conversationKey??'',prefix=(config?.platform??'')+':';return key.startsWith(prefix)?{conversationId:key.slice(prefix.length),conversationKey:key}:null;};
   const voiceEnabled=()=>voiceConfig?voiceConfig.enabled:config?.settings?.voiceEnabled===true;
   const translationAllowed=()=>config?.translation?.incoming===true&&(config?.conversationType==='private'||['group','channel'].includes(config?.conversationType)&&config.accountGroupTranslation!==false&&config.translation.group===true);
   const automaticAllowed=()=>enabled&&translationAllowed()&&(voiceConfig?voiceConfig.automatic:config?.settings?.voiceAuto)===true;
   const capability=(anchor,automatic=false)=>({pageToken,challenge,configRevision:config.configRevision,...context(),anchor,...(automatic?{automatic:true}:{})});
-  const native=(action,anchor,automatic=false)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor,automatic:action==='scan'?automaticAllowed():automatic},deployment]});
+  const native=(action,anchor,automatic=false)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor,automatic:action==='scan'?automaticAllowed():automatic}]});
   function publish(state,reason,count=0){const value={pageToken,challenge,state,reason,count},signature=JSON.stringify(value);if(challenge&&signature!==lastStatus){lastStatus=signature;ipcRenderer.send('free:voice:status',value);}}
   function cancel(showCancelled=false){if(!busy)return;const task=busy;busy=null;try{native('cancel',task.anchor,task.automatic);}catch{}if(task.requestId)ipcRenderer.send('free:voice:cancel',{...task.capability,requestId:task.requestId});if(task.timer)clearInterval(task.timer);task.rejectExtraction?.(new Error('语音翻译已取消'));task.control.operation.state='cancelled';task.control.operation.output='已取消';task.control.button.disabled=false;task.control.cancel.hidden=true;if(showCancelled)task.control.output.textContent=task.control.operation.output;}
   function disable(){enabled=false;generation++;cancel();queue.length=0;clearInterval(timer);timer=null;for(const control of controls.values())control.wrapper.remove();controls.clear();operations.clear();try{native('disable');}catch{}publish('paused','inspection-or-disabled');}

@@ -608,7 +608,7 @@ const TELEGRAM_CONTEXT_REASONS=Object.freeze({
   'no-current-peer':'尚未打开可识别的 Telegram 会话，自动翻译已暂停',
   'native-peer-conflict':'Telegram 原生会话与当前页面正在切换，请稍候',
   'native-type-unknown':'Telegram 原生会话类型尚未识别，自动翻译已暂停',
-  'native-module-not-declared':'当前 Telegram 部署未匹配已适配的原生模块，自动翻译已暂停',
+  'native-module-not-declared':'当前 Telegram 页面尚未提供会话模块，自动翻译等待页面就绪',
   'native-module-loading':'Telegram 原生会话模块正在加载，自动翻译已暂停',
   'native-module-load-failed':'Telegram 原生会话模块加载失败，请刷新账号后重试',
   'native-contract-unavailable':'Telegram 原生会话接口尚未适配当前部署，自动翻译已暂停',

@@ -5,6 +5,8 @@ const path=require('node:path');
 const {pathToFileURL,fileURLToPath}=require('node:url');
 const {Store,PLATFORMS,assertAccountPlatformAvailable,webURL,validateMessages,translate:translateCore,parseProxyInput,proxyConfig,settingsConfig,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
 const {ChatBridge,smartReplyError}=require('./chat-bridge.cjs');
+const {TelegramModuleService,registerTelegramModuleIPC}=require('./telegram-module-service.cjs');
+const telegramModules=new TelegramModuleService();
 const {resolveAccountStatus}=require('./account-status.cjs');
 const {BackgroundViews}=require('./background-views.cjs');
 const {MessageJobs,distributeTargets}=require('./message-jobs.cjs');
@@ -206,6 +208,7 @@ async function createView(id,creationScope) {
     ses.freeWhatsAppPreloads=['whatsapp-contacts-preload.cjs','whatsapp-enhancements-preload.cjs','whatsapp-export-preload.cjs'].map((file,index)=>ses.registerPreloadScript({type:'frame',id:'free-wa-'+index,filePath:path.join(__dirname,file)}));
   }
   if(['whatsapp','whatsapp-pure'].includes(account.platform)&&!ses.freeActivityPreload)ses.freeActivityPreload=ses.registerPreloadScript({type:'frame',id:'free-wa-activity',filePath:path.join(__dirname,'whatsapp-activity-preload.cjs')});
+  if(account.platform==='telegram-z'&&!ses.freeTelegramNativePreload)ses.freeTelegramNativePreload=ses.registerPreloadScript({type:'frame',id:'flyme-telegram-native',filePath:path.join(__dirname,'telegram-native-preload.cjs')});
   if(['telegram-k','telegram-z'].includes(account.platform)&&!ses.freeTelegramContextPreload)ses.freeTelegramContextPreload=ses.registerPreloadScript({type:'frame',id:'flyme-telegram-context',filePath:path.join(__dirname,'telegram-context-preload.cjs')});
   if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(account.platform)&&!ses.freeVoicePreload)ses.freeVoicePreload=ses.registerPreloadScript({type:'frame',id:'free-voice',filePath:path.join(__dirname,'voice-preload.cjs')});
   if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(account.platform)&&!ses.freeCaptionPreload)ses.freeCaptionPreload=ses.registerPreloadScript({type:'frame',id:'free-caption',filePath:path.join(__dirname,'caption-preload.cjs')});
@@ -1121,6 +1124,7 @@ for (const action of ['resumeAccount','openAccount']) actions[action]=input=>{
 };
 app.on('before-quit',event=>{
   beginShutdown();
+  telegramModules.close();
   if(proxyShutdownComplete)return;
   event.preventDefault();
   if(!proxyShutdownTask)proxyShutdownTask=Promise.all([
@@ -1194,6 +1198,7 @@ app.whenReady().then(async()=>{
     transcribe:(input,signal)=>transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000}),
     translate:(text,from,to,{signal,record})=>{const input={text,from,to};Object.defineProperty(input,'signal',{value:signal,enumerable:false});return translateFor(input,record);},onState:record=>reportView(record)});
   chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onCacheState:error=>onTranslationCacheState(error),onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
+  registerTelegramModuleIPC({ipcMain,service:telegramModules,recordFor:event=>chatBridge.record(event),getPlatform:record=>accountById(record.id).platform,isClosing:()=>quitting});
   chatBridge.prepareCaches().catch(error=>recordDiagnostic('error','translation-cache-writer-start-failed','',diagnosticErrorCode(error)));
   telegramLocalization=new TelegramLocalizationBridge({views,getAccount:accountById,getEnabled:()=>store.state.settings.tgChinese,getIntent:()=>store.getTelegramLocalizationIntent(),claimAccount:id=>store.claimTelegramLocalizationAccount(id),isReadOnly:()=>readOnlyInspection,onState:record=>reportView(record),run:(record,input)=>record.view.webContents.executeJavaScript('('+runTelegramLocalization.toString()+')('+JSON.stringify(input)+')')});
   contactBridge=new ContactBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,getSelectedId:()=>store.state.selectedId,store:new ContactStore(path.join(dataDir,'contact-notes.json'))});

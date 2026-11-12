@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),{randomUUID,webcrypto}=require('node:crypto');
 const source=fs.readFileSync(require.resolve('../src/voice-preload.cjs'),'utf8'),pageSource=source.slice(0,source.indexOf('(function startVoiceAdapter'));
 const bytes=Uint8Array.of(79,103,103,83,1),SLOT=Symbol.for('free.rebuild.voice.v1');
-function fixture({bootstrap=false,currentDeployment=false,declaration='valid',corrupt=false}={}) {
+function fixture({bootstrap=false,loadError='',voice=true,deferLoad=false}={}) {
   const attributes={'id':'message-42','data-message-id':'42'},calls=[],listeners=new Set(),blob=new Blob([bytes],{type:'audio/ogg'});
   const row={isConnected:true,getClientRects:()=>[{}],getAttribute:key=>attributes[key]??null,setAttribute:(key,value)=>{attributes[key]=value;},removeAttribute:key=>{delete attributes[key];},closest:()=>root};
   const root={isConnected:true,getClientRects:()=>[{}],querySelectorAll:()=>[row]};
@@ -10,44 +10,60 @@ function fixture({bootstrap=false,currentDeployment=false,declaration='valid',co
   const global={currentUserId:owner.id,auth:{state:'authorizationStateReady'},users:{byId:{[owner.id]:owner}}};let currentList=list,currentMessage=message;
   for(const key of ['text','body','caption','name','contact','sessionData'])Object.defineProperty(global,key,{get(){throw new Error('private/unrelated state read');}});
   for(const key of ['text','body','caption'])Object.defineProperty(message,key,{get(){throw new Error('message text read');}});
-  const api={getGlobal:()=>global,getCurrentList:()=>currentList,getMessage:(_global,peer,id)=>peer==='10001'&&id===currentMessage.id?currentMessage:undefined,getVoice:msg=>msg.content.voice,getAudio:msg=>msg.content.audio,getMediaHash:(doc,target)=>'document'+doc.id+(target==='download'?'?download':''),
+  const api={capabilities:{context:true,arrivals:true,voice},getGlobal:()=>global,getCurrentList:()=>currentList,getMessage:(_global,peer,id)=>peer==='10001'&&id===currentMessage.id?currentMessage:undefined,getVoice:msg=>msg.content.voice,getAudio:msg=>msg.content.audio,getMediaHash:(doc,target)=>'document'+doc.id+(target==='download'?'?download':''),
     callApi:async(...args)=>{calls.push(args);return {dataBlob:blob,mimeType:'audio/ogg',fullSize:bytes.length,arrayBuffer:undefined};},cancelProgress:progress=>{calls.push(['cancel',progress]);progress.isCanceled=true;},subscribe:cb=>listeners.add(cb),unsubscribe:cb=>listeners.delete(cb)};
   const window={},location={origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'};
-  const assets=new Map(),imports=[],assetRequests=[];let builds,selected,namespace;
-  const document={querySelectorAll:selector=>selector==='.MessageList'?[root]:!bootstrap?[]:selector.startsWith('script')?[{getAttribute:()=>declaration==='unknown'?'/a/assets/index-unknown.js':selected.entry.path}]:selector.startsWith('link')?[{getAttribute:()=>declaration==='mixed'?builds[currentDeployment?0:1].module.path:selected.module.path}]:[]};
-  const context=vm.createContext({window,location,document,URL,AbortController,Blob,Uint8Array,crypto:webcrypto,Map,Set,Promise,Date,setTimeout,clearTimeout,publicImport:async url=>{imports.push(url);return namespace;},fetch:async url=>{assetRequests.push(url);const data=assets.get(new URL(url).pathname);if(!bootstrap||!data)throw new Error('unit must not download unknown assets');return{ok:true,url,headers:{get:()=>'application/javascript'},body:new Blob([data]).stream()};}});
-  vm.runInContext(pageSource.replace('await import(moduleURL)','await publicImport(moduleURL)'),context);
-  if(bootstrap){
-    builds=JSON.parse(JSON.stringify(context.telegramVoiceDeployment()));selected=builds[currentDeployment?1:0];
-    for(const value of [selected.entry,selected.module]){const data=Buffer.from('Self-authored public asset '+value.path);assets.set(value.path,data);value.bytes=data.length;value.sha256=require('node:crypto').createHash('sha256').update(data).digest('hex');}
-    if(corrupt)selected.module.sha256='0'.repeat(64);
-    namespace=Object.fromEntries(Object.entries(selected.exports).map(([name,alias])=>[alias,api[name]]));
-    if(currentDeployment)for(const alias of Object.values(builds[0].exports))if(!Object.hasOwn(namespace,alias))Object.defineProperty(namespace,alias,{get(){throw Error('Old alias called');}});
-  }
-  const command=(action,anchor,automatic=false)=>context.reconcileVoiceInMainWorld({action,platform:'telegram-z',pageToken:'public-tgz-page-token',conversationId:'10001',anchor,automatic},builds);
+  const loads=[],assetRequests=[];let resolveLoad,serviceError=loadError;
+  if(bootstrap)window[Symbol.for('flyme.telegram.native.v1')]={load:()=>{
+    loads.push('shared-load');
+    if(serviceError)return Promise.reject(Object.assign(new Error('Shared native resolution failed'),{code:serviceError}));
+    return deferLoad?new Promise(resolve=>{resolveLoad=resolve;}):Promise.resolve(api);
+  }};
+  const document={querySelectorAll:selector=>{if(selector==='.MessageList')return[root];throw Error('Voice must not discover modules');}};
+  const context=vm.createContext({window,location,document,URL,Blob,Uint8Array,crypto:webcrypto,Map,Set,Promise,Date,setTimeout,clearTimeout,fetch:async()=>{assetRequests.push('unexpected');throw Error('Voice must use shared discovery');}});
+  vm.runInContext(pageSource,context);
+  const command=(action,anchor,automatic=false)=>context.reconcileVoiceInMainWorld({action,platform:'telegram-z',pageToken:'public-tgz-page-token',conversationId:'10001',anchor,automatic});
   command('scan');if(!bootstrap)window[SLOT].native={api:api,dispose:()=>listeners.clear()};
   const notify=()=>{for(const listener of listeners)listener();};
-  return {window,location,context,command,calls,row,root,attributes,media,message,global,owner,list,api,blob,listeners,notify,imports,assetRequests,builds,selected,listTo:value=>{currentList=value;},messageTo:value=>{currentMessage=value;}};
+  return {window,location,context,command,calls,row,root,attributes,media,message,global,owner,list,api,blob,listeners,notify,loads,assetRequests,loadError:value=>{serviceError=value;},resolveLoad:()=>resolveLoad(api),listTo:value=>{currentList=value;},messageTo:value=>{currentMessage=value;}};
 }
 async function settle(h,anchor){for(let i=0;i<20;i++){await new Promise(setImmediate);const result=h.command('poll',anchor);if(result.state!=='pending')return result;}throw new Error('native test did not settle');}
 
-test('TGZ新旧配对部署经真实摘要验证及命名映射，仅用户start下载且正常取消订阅',async()=>{
-  for(const currentDeployment of [false,true]){
-    const h=fixture({bootstrap:true,currentDeployment});await h.window[SLOT].bootstrap;
-    const snapshot=h.command('scan');assert.equal(snapshot.state,'ready');assert.equal(snapshot.items.length,1);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,1);
-    assert.deepEqual(h.assetRequests,[h.location.origin+h.selected.entry.path,h.location.origin+h.selected.module.path]);assert.deepEqual(h.imports,[h.location.origin+h.selected.module.path]);
-    const anchor=snapshot.items[0].anchor;h.command('start',anchor);assert.equal((await settle(h,anchor)).state,'ready');assert.equal(h.calls[0][0],'downloadMedia');
-    h.command('disable');assert.equal(h.listeners.size,0);
-  }
+test('TGZ复用共享语音能力，不单独fetch/import，仅start下载并正常取消订阅',async()=>{
+  const h=fixture({bootstrap:true});await h.window[SLOT].bootstrap;
+  const snapshot=h.command('scan');assert.equal(snapshot.state,'ready');assert.equal(snapshot.items.length,1);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,1);
+  assert.deepEqual(h.assetRequests,[]);assert.deepEqual(h.loads,['shared-load']);
+  const anchor=snapshot.items[0].anchor;h.command('start',anchor);assert.equal((await settle(h,anchor)).state,'ready');assert.equal(h.calls[0][0],'downloadMedia');
+  h.command('disable');assert.equal(h.listeners.size,0);
 });
 
-test('TGZ错配未知或摘要不符不会导入namespace、下载语音或建立订阅',async()=>{
-  for(const options of [{declaration:'mixed'},{declaration:'unknown'},{corrupt:true}]){
-    const h=fixture({bootstrap:true,currentDeployment:true,...options});await h.window[SLOT].bootstrap;
-    assert.equal(h.command('scan').reason,'unsupported-native-build');assert.equal(h.imports.length,0);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,0);
-    if(!options.corrupt)assert.equal(h.assetRequests.length,0);
+test('TGZ共享识别失败或语音能力不可用不下载语音或建立订阅',async()=>{
+  for(const loadError of ['native-module-not-declared','native-module-load-failed','native-contract-unavailable']){
+    const h=fixture({bootstrap:true,loadError});await h.window[SLOT].bootstrap;
+    for(let n=0;n<3;n++)assert.equal(h.command('scan').reason,loadError);
+    assert.equal(h.loads.length,loadError==='native-module-not-declared'?2:1);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,0);assert.equal(h.assetRequests.length,0);
   }
+  const h=fixture({bootstrap:true,voice:false});await h.window[SLOT].bootstrap;
+  assert.equal(h.command('scan').reason,'native-voice-unavailable');assert.equal(h.api.capabilities.context,true);assert.equal(h.api.getGlobal(),h.global);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,0);
 });
+
+test('TGZ语音冷启动声明晚到可恢复且等待期间不下载音频',async()=>{
+  const h=fixture({bootstrap:true,loadError:'native-module-not-declared'});await h.window[SLOT].bootstrap;
+  assert.equal(h.command('scan').reason,'native-module-not-declared');await h.window[SLOT].bootstrap;
+  h.loadError('');h.command('scan');await h.window[SLOT].bootstrap;
+  assert.equal(h.command('scan').state,'ready');assert.equal(h.listeners.size,1);assert.deepEqual(h.calls,[]);assert.deepEqual(h.assetRequests,[]);
+  h.command('disable');assert.equal(h.listeners.size,0);
+});
+
+test('TGZ共享加载迟到时已关闭或切换页面不订阅；重新开启重新绑定并释放旧订阅',async()=>{
+  for(const change of [h=>h.command('disable'),h=>h.location.href+='?changed']){
+    const h=fixture({bootstrap:true,deferLoad:true}),pending=h.window[SLOT].bootstrap;change(h);h.resolveLoad();await pending;
+    assert.equal(h.listeners.size,0);assert.equal(h.window[SLOT].native??null,null);assert.equal(h.calls.length,0);
+  }
+  const h=fixture({bootstrap:true});await h.window[SLOT].bootstrap;const old=h.window[SLOT];h.command('disable');h.command('scan');await h.window[SLOT].bootstrap;
+  assert.notEqual(h.window[SLOT],old);assert.equal(h.listeners.size,1);assert.equal(h.command('scan').state,'ready');h.command('disable');assert.equal(h.listeners.size,0);
+});
+
 test('TGZ精确原生owner/list/outer-row/media对象绑定；scan不下载，完整Blob才返回有界字节',async()=>{
   const h=fixture(),snapshot=h.command('scan');assert.equal(snapshot.state,'ready');assert.equal(snapshot.items.length,1);assert.equal(h.calls.length,0);const anchor=snapshot.items[0].anchor;
   h.command('start',anchor);const result=await settle(h,anchor);assert.equal(result.state,'ready');assert.deepEqual(result.data,bytes);assert.equal(result.mimeType,'audio/ogg');
@@ -89,11 +105,10 @@ test('TGZ取消后立即重试，旧下载进度和迟到Blob不取消或覆盖�
   assert.equal(cancellations.length,1);assert.equal(cancellations[0][1],pending[0].args[2]);
   h.command('disable');
 });
-test('TGZ未知构建无import和无音频下载；固定部署元数据只含路径摘要大小',async()=>{
-  const h=fixture();h.command('disable');const snapshot=h.command('scan');assert.equal(snapshot.items.length,0);await new Promise(setImmediate);assert.equal(h.command('scan').reason,'unsupported-native-build');assert.deepEqual(h.calls,[]);
-  const builds=h.context.telegramVoiceDeployment();assert.equal(builds.length,2);const build=builds[0];assert.equal(build.entry.bytes,152869);assert.equal(build.module.bytes,278344);assert.equal(build.module.sha256,'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e');assert.deepEqual(Object.keys(build.entry).sort(),['bytes','path','sha256']);
-  assert.equal(builds[1].entry.path,'/a/assets/index-4r5-hDP6.js');assert.equal(builds[1].module.bytes,300808);assert.equal(builds[1].module.sha256,'6a28af41d62d5ce6c718854ab06132b8ec41550b4d885df5f20e3522709e2234');
-  assert.deepEqual(JSON.parse(JSON.stringify(builds[1].exports)),{getGlobal:'hh',getCurrentList:'zo',getMessage:'jo',getVoice:'Pr',getAudio:'vr',getMediaHash:'mr',callApi:'kd',cancelProgress:'jd',subscribe:'yh',unsubscribe:'bh'});
+test('TGZ共享服务未安装时明确不可用，不独立下载模块或音频',async()=>{
+  const h=fixture();h.command('disable');const snapshot=h.command('scan');assert.equal(snapshot.items.length,0);await new Promise(setImmediate);
+  assert.equal(h.command('scan').reason,'native-module-not-declared');assert.deepEqual(h.calls,[]);assert.deepEqual(h.assetRequests,[]);
+  assert.doesNotMatch(pageSource,/import\(|fetch\(|InputText-|sha256|telegramVoiceDeployment/);
 });
 
 test('TGZ自动语音使用可信原生frontier/date/isOutgoing，历史晚挂与己方不自动下载',()=>{

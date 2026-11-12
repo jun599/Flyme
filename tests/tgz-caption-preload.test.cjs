@@ -8,7 +8,7 @@ const plain=value=>JSON.parse(JSON.stringify(value)),tick=()=>new Promise(setImm
 // Contract fixture from the deployed AttachmentModal, MessageInput and Tiptap
 // source maps recorded in output/rea-fixes-20261105/tgz-caption/contract.md.
 // This exercises native-editor transactions and the preload boundary, not TG
-// network delivery. Only the ESM loader and Electron boundary are substituted.
+// network delivery. Only the shared native service and Electron boundary are substituted.
 class Node {
   constructor(tagName='DIV'){this.tagName=tagName;this.children=[];this.dataset={};this.isConnected=true;this.isContentEditable=false;this.disabled=false;this.textContent='';}
   append(node){this.children.push(node);node.parentElement=this;}
@@ -21,30 +21,31 @@ class Node {
   getAttribute(name){return this.attributes?.[name]??null;}
   setAttribute(name,value){(this.attributes??={})[name]=value;}
 }
-async function fixture(t,{kind='private',text='公开图片附言',outgoing=true,prohibitChinese=true,combo='enter',full=false,currentDeployment=false,declaration='valid'}={}){
+async function fixture(t,{kind='private',text='公开图片附言',outgoing=true,prohibitChinese=true,combo='enter',full=false,loadError='',deferLoad=false}={}){
   const root=new Node(),drop=new Node(),attachments=new Node(),media=new Node(),image=new Node('IMG'),caption=new Node(),input=new Node(),element=new Node(),wrapper=new Node(),button=new Node('BUTTON'),menuItem=new Node();
   root.open=true;input.modal=root;menuItem.menuItem=menuItem;element.isContentEditable=true;image.attributes={src:'blob:public-fixture-image'};media.media=[image];attachments.append(media);root.append(drop);drop.append(attachments);drop.append(caption);caption.append(input);input.append(element);caption.append(wrapper);wrapper.append(button);wrapper.append(menuItem);
   root.queries={'[data-dropzone]':drop,'#caption-input-text':input};drop.queries={':scope > .custom-scroll':attachments};input.queries={'.ProseMirror[contenteditable="true"]':element};wrapper.queries={button};
   let value=text,global={auth:{state:'authorizationStateReady'},currentUserId:'1001',users:{byId:{'1001':{id:'1001',isSelf:true}}},chats:{byId:{}},sharedState:{settings:{messageSendKeyCombo:combo}}},list={chatId:kind==='private'?'1002':'-2001',type:'thread'};
   global.chats.byId[list.chatId]={id:list.chatId,type:kind==='private'?'chatTypePrivate':kind==='group'?'chatTypeSuperGroup':'chatTypeChannel'};
-  const build=currentDeployment?{entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',global:'hh',list:'zo'}:{entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',global:'Xp',list:'Po'};
-  const transactions=[],api={[build.global]:()=>global,[build.list]:()=>list},events=new Map(),listeners=new Map(),requests=[],cancellations=[],imports=[],nativeActions=[];
-  if(currentDeployment)for(const name of ['Xp','Po'])Object.defineProperty(api,name,{get(){throw Error('Old deployment alias must not be read');}});
+  const transactions=[],api={capabilities:{context:true,arrivals:true,voice:false},getGlobal:()=>global,getCurrentList:()=>list},events=new Map(),listeners=new Map(),requests=[],cancellations=[],loads=[],nativeActions=[];
+  for(const name of ['Xp','Po','hh','zo'])Object.defineProperty(api,name,{get(){throw Error('Native aliases must not be read by consumers');}});
   const editor={isDestroyed:false,view:{dom:element},state:{doc:{}},getText(){return value;},commands:{setContent(content,options){transactions.push({content:plain(content),options:plain(options)});value=content.content.map(paragraph=>(paragraph.content||[]).map(part=>part.text).join('')).join('\n');editor.state.doc={};return true;}}};element.editor=editor;
   const window={addEventListener(name,handler){if(!events.has(name))events.set(name,[]);events.get(name).push(handler);},dispatchEvent(){},postMessage(){}};window.top=window;
-  const document={body:new Node('BODY'),getElementById:id=>id==='caption-input-text'?input:null,querySelectorAll:selector=>selector==='#caption-input-text'?[input]:[{getAttribute:()=>selector.startsWith('script')?declaration==='unknown'?'/a/assets/index-unknown.js':build.entry:declaration==='mixed'?(currentDeployment?'/a/assets/InputText-uDC29-rO.js':'/a/assets/InputText-Tenhrs74.js'):build.module}],createElement:()=>{const node=new Node('P');root.queries['[data-flyme-caption-status]']=node;return node;}};
+  let resolveLoad,pendingLoad,serviceError=loadError;
+  window[Symbol.for('flyme.telegram.native.v1')]={load:()=>{loads.push('shared-load');if(serviceError)return Promise.reject(Object.assign(new Error('Shared resolution failed'),{code:serviceError}));return deferLoad?(pendingLoad??=new Promise(resolve=>{resolveLoad=resolve;})):Promise.resolve(api);}};
+  const document={body:new Node('BODY'),getElementById:id=>id==='caption-input-text'?input:null,querySelectorAll:selector=>{if(selector==='#caption-input-text')return[input];throw Error('Caption must not discover modules');},createElement:()=>{const node=new Node('P');root.queries['[data-flyme-caption-status]']=node;return node;}};
   const location={origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'};
   const ipcRenderer={on:(name,handler)=>listeners.set(name,handler),send:(channel,payload)=>cancellations.push({channel,payload:plain(payload)}),invoke(channel,payload){return new Promise((resolve,reject)=>requests.push({channel,payload:plain(payload),resolve,reject}));}};
-  const context=vm.createContext({window,document,location,URL,crypto:{randomUUID},Event:class{constructor(type){this.type=type;}},publicImport:async url=>{imports.push(url);return api;},require:()=>({ipcRenderer,contextBridge:{executeInMainWorld:({func,args})=>{nativeActions.push(args[0]?.action);return Reflect.apply(func,null,args);}}}),process:{isMainFrame:true},setInterval:()=>1,clearInterval(){},setTimeout,clearTimeout});
-  vm.runInContext(contextSource.replace('await import(moduleURL)','await publicImport(moduleURL)'),context);context.installTelegramContextReaderInMainWorld();window[Symbol.for('flyme.telegram.context.v1')].read('telegram-z',list.chatId);
-  vm.runInContext((full?source:pageSource).replace('await import(location.origin+module)','await publicImport(location.origin+module)'),context);
+  const context=vm.createContext({window,document,location,URL,crypto:{randomUUID},Event:class{constructor(type){this.type=type;}},require:()=>({ipcRenderer,contextBridge:{executeInMainWorld:({func,args})=>{nativeActions.push(args[0]?.action);return Reflect.apply(func,null,args);}}}),process:{isMainFrame:true},setInterval:()=>1,clearInterval(){},setTimeout,clearTimeout});
+  vm.runInContext(contextSource,context);context.installTelegramContextReaderInMainWorld();window[Symbol.for('flyme.telegram.context.v1')].read('telegram-z',list.chatId);
+  vm.runInContext((full?source:pageSource),context);
   const config={platform:'telegram-z',pageToken:'tgz-caption-page',configRevision:1,conversationKey:'telegram-z:'+list.chatId,translation:{outgoing,prohibitChinese},settings:{}};
   const command=(action,extra={})=>plain(context.reconcileTelegramZCaptionInMainWorld({action,platform:config.platform,pageToken:config.pageToken,configRevision:config.configRevision,conversationKey:config.conversationKey,enabled:config.translation.outgoing||config.translation.prohibitChinese,outgoing:config.translation.outgoing,prohibitChinese:config.translation.prohibitChinese,...extra}));
   const configure=()=>full?listeners.get('free:chat:config')(null,plain(config)):command('configure');
   configure();await tick();configure();
   t.after(()=>{if(full)for(const handler of events.get('pagehide')||[])handler();else command('disable');});
   const fire=(type,target,extra={})=>{const event={isTrusted:true,type,target,key:type==='keydown'?'Enter':undefined,preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;},...extra};for(const handler of events.get(type)||[]){handler(event);if(event.stopped)break;}return event;};
-  return {root,drop,attachments,media,image,caption,input,element,wrapper,button,menuItem,editor,transactions,window,document,location,api,imports,events,listeners,requests,cancellations,nativeActions,context,config,command,configure,fire,text:()=>value,edit:next=>{value=next;editor.state.doc={};},global:()=>global,list:()=>list,globalTo:next=>global=next,listTo:next=>list=next};
+  return {root,drop,attachments,media,image,caption,input,element,wrapper,button,menuItem,editor,transactions,window,document,location,api,loads,loadError:value=>{serviceError=value;},resolveLoad:()=>resolveLoad(api),events,listeners,requests,cancellations,nativeActions,context,config,command,configure,fire,text:()=>value,edit:next=>{value=next;editor.state.doc={};},global:()=>global,list:()=>list,globalTo:next=>global=next,listTo:next=>list=next};
 }
 
 test('TGZ首手势只取附言并经原生Tiptap事务回填；第二手势放行且未包装原生发送',async t=>{
@@ -57,28 +58,44 @@ test('TGZ首手势只取附言并经原生Tiptap事务回填；第二手势放�
   }
 });
 
-test('TGZ现站配对导出可回填中文附言，英文和空附言不改变原生发送',async t=>{
+test('TGZ共享context无语音能力仍可回填中文附言，英文和空附言不改变原生发送',async t=>{
   for(const kind of ['private','group','channel']){
-    const h=await fixture(t,{kind,currentDeployment:true}),request=h.command('inspect');
+    const h=await fixture(t,{kind}),request=h.command('inspect');
     assert.equal(request.state,'pending');assert.equal(request.conversationType,kind);
     assert.equal(h.command('stage',{requestId:request.requestId,text:'Public current caption'}).state,'staged');
     assert.equal(h.command('inspect').state,'bypass');
-    assert.deepEqual([...new Set(h.imports)],['https://web.telegram.org/a/assets/InputText-Tenhrs74.js']);
+    assert.deepEqual([...new Set(h.loads)],['shared-load']);
     for(const text of ['Public untouched caption','']){h.edit(text);assert.equal(h.command('inspect').state,'bypass');assert.equal(h.text(),text);}
     h.edit('中文不能直接发送');h.config.translation.outgoing=false;h.configure();assert.equal(h.command('inspect').state,'blocked');
   }
 });
 
-test('TGZ附言不混用新旧部署；未知或错配无导入、无回填、无放行',async t=>{
-  for(const currentDeployment of [false,true])for(const declaration of ['unknown','mixed']){
-    const h=await fixture(t,{currentDeployment,declaration});assert.equal(h.command('configure').state,'waiting');
-    assert.equal(h.imports.length,0);assert.equal(h.command('inspect').state,'blocked');assert.equal(h.transactions.length,0);assert.equal(h.requests.length,0);
+test('TGZ共享识别失败保留具体原因，中文附言无回填无放行，配置重复不反复加载',async t=>{
+  for(const loadError of ['native-module-not-declared','native-module-load-failed','native-contract-unavailable']){
+    const h=await fixture(t,{loadError});assert.deepEqual(h.command('configure'),{state:'unavailable',reason:loadError});
+    assert.equal(h.loads.length,loadError==='native-module-not-declared'?3:2);assert.equal(h.command('inspect').state,'blocked');assert.equal(h.transactions.length,0);assert.equal(h.requests.length,0);
+    h.configure();h.configure();assert.equal(h.loads.length,loadError==='native-module-not-declared'?3:2);
   }
+});
+
+test('TGZ附言冷启动声明晚到可恢复，等待时中文不发、英文保留原生手势',async t=>{
+  const h=await fixture(t,{loadError:'native-module-not-declared'});await tick();
+  assert.equal(h.command('inspect').state,'blocked');h.edit('Public caption');assert.equal(h.command('inspect').state,'bypass');assert.equal(h.requests.length,0);
+  await tick();h.loadError('');h.configure();h.window[Symbol.for('flyme.telegram.context.v1')].read('telegram-z',h.list().chatId);await tick();
+  assert.equal(h.command('configure').state,'ready');h.edit('公开附言');assert.equal(h.command('inspect').state,'pending');
+});
+
+test('TGZ共享加载迟到只绑定当前页token，禁用后仍不启动附言请求',async t=>{
+  const h=await fixture(t,{deferLoad:true}),old=h.window[Symbol.for('flyme.telegram.caption.v1')];
+  h.config.pageToken='new-caption-page';h.configure();const current=h.window[Symbol.for('flyme.telegram.caption.v1')];h.resolveLoad();await tick();
+  assert.notEqual(current,old);assert.equal(old.native,null);assert.equal(current.native,h.api);assert.equal(h.command('inspect').state,'pending');
+  const disabled=await fixture(t,{deferLoad:true});disabled.command('disable');disabled.resolveLoad();await tick();
+  assert.equal(disabled.command('inspect').state,'unavailable');assert.equal(disabled.requests.length,0);assert.equal(disabled.transactions.length,0);
 });
 
 test('TGZ可信原生空或非汉字附言无需插件模块/身份接入，保留原生发送手势',async t=>{
   for(const text of ['', '  ', 'Public native caption 😀'])for(const unavailable of ['module-missing','module-loading','owner','peer','configuration']){
-    const h=await fixture(t,{full:true,currentDeployment:true,text,declaration:unavailable==='module-missing'?'unknown':'valid'});
+    const h=await fixture(t,{full:true,text,loadError:unavailable==='module-missing'?'native-module-not-declared':''});
     const state=h.window[Symbol.for('flyme.telegram.caption.v1')];
     if(unavailable==='module-loading'){state.native=null;state.loading=true;}
     if(unavailable==='owner')delete h.global().currentUserId;
@@ -92,15 +109,15 @@ test('TGZ可信原生空或非汉字附言无需插件模块/身份接入，保�
 
 test('TGZ未知模块的汉字附言仍阻止，不把读不到或异常的原生Editor当空附言',async t=>{
   for(const change of [h=>{delete h.element.editor;},h=>{h.editor.isDestroyed=true;},h=>{h.editor.view.dom=new Node();},h=>{h.editor.getText=()=>undefined;},h=>{h.editor.getText=()=>{throw Error('Public read failure');};},h=>{h.element.visible=false;},h=>{h.input.queries['.ProseMirror[contenteditable="true"]']=null;},h=>{h.input.querySelectorAll=()=>[h.element,new Node()];},h=>{const original=h.document.querySelectorAll,other=new Node();other.modal=h.root;h.document.querySelectorAll=selector=>selector==='#caption-input-text'?[h.input,other]:original(selector);},h=>{h.location.origin='https://untrusted.invalid';},h=>{h.location.pathname='/k/';}]){
-    const h=await fixture(t,{full:true,currentDeployment:true,text:'',declaration:'unknown'});change(h);
+    const h=await fixture(t,{full:true,text:'',loadError:'native-module-not-declared'});change(h);
     assert.equal(h.fire('keydown',h.element).prevented,true);assert.equal(h.requests.length,0);assert.equal(h.transactions.length,0);
   }
-  const han=await fixture(t,{full:true,currentDeployment:true,declaration:'unknown'});assert.equal(han.fire('keydown',han.element).prevented,true);assert.equal(han.requests.length,0);assert.equal(han.text(),'公开图片附言');
+  const han=await fixture(t,{full:true,loadError:'native-module-not-declared'});assert.equal(han.fire('keydown',han.element).prevented,true);assert.equal(han.requests.length,0);assert.equal(han.text(),'公开图片附言');
 });
 
 test('TGZ普通正文与关闭后残留caption不被附件Enter保护捕获，只读检查不介入原生手势',async t=>{
   for(const state of ['normal-composer','closed-modal','inspection']){
-    const h=await fixture(t,{full:true,currentDeployment:true,text:'English native draft'}),composer=new Node();composer.isContentEditable=true;
+    const h=await fixture(t,{full:true,text:'English native draft'}),composer=new Node();composer.isContentEditable=true;
     if(state==='normal-composer'){const original=h.document.querySelectorAll;h.document.getElementById=()=>null;h.document.querySelectorAll=selector=>selector==='#caption-input-text'?[]:original(selector);}
     if(state==='closed-modal')h.root.open=false;
     if(state==='inspection'){h.config.settings.readOnlyInspection=true;h.configure();}
@@ -110,7 +127,7 @@ test('TGZ普通正文与关闭后残留caption不被附件Enter保护捕获，�
 
 test('TGZ无媒体或关闭残留Modal的repeat不跨bridge配置或检查，普通非repeat行为保留',async t=>{
   for(const state of ['no-modal','closed-modal']){
-    const h=await fixture(t,{full:true,currentDeployment:true}),composer=new Node();composer.isContentEditable=true;
+    const h=await fixture(t,{full:true}),composer=new Node();composer.isContentEditable=true;
     if(state==='no-modal')h.document.getElementById=()=>null;else h.root.open=false;
     const before=h.nativeActions.length;
     for(let i=0;i<5;i++)assert.equal(h.fire('keydown',composer,{repeat:true}).prevented,undefined);
@@ -189,13 +206,13 @@ test('TGZ原生快捷键设置、可信事件及静默/定时发送菜单走同�
 });
 
 test('TGZ按住Enter不能绕过中文附言等待或充当第二次确认，非发送键保留换行',async t=>{
-  const h=await fixture(t,{full:true,currentDeployment:true});
+  const h=await fixture(t,{full:true});
   assert.equal(h.fire('keydown',h.element).prevented,true);assert.equal(h.requests.length,1);
   assert.equal(h.fire('keydown',h.element,{repeat:true}).prevented,true,'held Enter cannot reach native send while translating');assert.equal(h.requests.length,1);
   h.requests[0].resolve({text:'Approved public caption'});await tick();
   assert.equal(h.fire('keydown',h.element,{repeat:true}).prevented,true,'held Enter is not a second explicit confirmation');
   assert.equal(h.fire('keydown',h.element).prevented,undefined,'a released and pressed Enter is the actual confirmation');assert.equal(h.requests.length,1);
-  const combo=await fixture(t,{full:true,currentDeployment:true,combo:'ctrl-enter'});
+  const combo=await fixture(t,{full:true,combo:'ctrl-enter'});
   assert.equal(combo.fire('keydown',combo.element,{repeat:true}).prevented,undefined,'plain Enter still belongs to native editing in ctrl-enter mode');
   assert.equal(combo.fire('keydown',combo.element,{repeat:true,ctrlKey:true}).prevented,true);assert.equal(combo.requests.length,0,'repeat does not start a new translation request');
 });

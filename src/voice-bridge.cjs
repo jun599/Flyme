@@ -32,7 +32,7 @@ class VoiceBridge {
     });
     ipcMain.on('free:voice:status',(event,payload)=>{
       const record=this.record(event),registration=record&&this.registrations.get(record);
-      if(!registration?.pageToken||!exact(payload,['pageToken','challenge','state','reason','count'])||payload.pageToken!==registration.pageToken||payload.challenge!==registration.challenge||!['ready','unavailable','paused'].includes(payload.state)||!['','module-unavailable','native-binding-unavailable','main-world-unavailable','inspection-or-disabled','native-module-loading','unsupported-native-build','new-voice-unconfirmed','voice-history-limit'].includes(payload.reason)||!Number.isSafeInteger(payload.count)||payload.count<0||payload.count>100)return;
+      if(!registration?.pageToken||!exact(payload,['pageToken','challenge','state','reason','count'])||payload.pageToken!==registration.pageToken||payload.challenge!==registration.challenge||!['ready','unavailable','paused'].includes(payload.state)||!['','module-unavailable','native-binding-unavailable','main-world-unavailable','inspection-or-disabled','native-module-loading','native-module-not-declared','native-module-load-failed','native-contract-unavailable','native-voice-unavailable','new-voice-unconfirmed','voice-history-limit'].includes(payload.reason)||!Number.isSafeInteger(payload.count)||payload.count<0||payload.count>100)return;
       const snapshot={state:payload.state,reason:payload.reason,count:payload.count};
       if(JSON.stringify(record.voiceStatus)!==JSON.stringify(snapshot)){record.voiceStatus=snapshot;this.onState(record,snapshot);}
     });

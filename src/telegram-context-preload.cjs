@@ -9,7 +9,7 @@ function installTelegramContextReaderInMainWorld() {
   const result=(state,value='',type='unknown',reason='')=>({state,id:value,type,...(reason?{reason}:state==='matched'&&type==='unknown'?{reason:'native-type-unknown'}:{})});
   const zTypes={chatTypePrivate:'private',chatTypeBasicGroup:'group',chatTypeSuperGroup:'group',chatTypeChannel:'channel'};
   if(typeof own(window,SLOT)?.read==='function')return {state:'installed'};
-  let disposed=false,nativeZ=null,importedURL='',zReason='native-module-not-declared',arrivalState=null;
+  let disposed=false,nativeZ=null,zStarted=false,zAttempted=false,zReason='native-module-not-declared',arrivalState=null;
   const origin=()=>window.top===window&&location.origin==='https://web.telegram.org';
   // WebK bootstraps asynchronously after document load. A completed document
   // alone is not evidence that its native managers have finished initializing.
@@ -41,31 +41,23 @@ function installTelegramContextReaderInMainWorld() {
     return result('matched',selected);
   };
   function startZ() {
-    // Official deployed export contracts, verified against their source maps.
-    // Keep the entry, module and aliases together: hashed chunks from different
-    // deployments cannot safely share aliases or be imported as a second graph.
-    const deployments=[
-      {entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',getGlobal:'Xp',getCurrentList:'Po',subscribe:'qp',clock:'wf'},
-      {entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',getGlobal:'hh',getCurrentList:'zo',subscribe:'fh',clock:'wp'}
-    ];
-    const declared=(selector,attribute,path)=>[...document.querySelectorAll(selector)].some(node=>{
-      const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+path;
-    });
-    const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
-    if(matches.length!==1){zReason='native-module-not-declared';return;}
-    const contract=matches[0];
-    // Chromium caches both failed module fetches and evaluation failures in the
-    // document module map. Recovery uses an explicit account reload (new page),
-    // not repeat imports or cache-busting copies of the official module.
-    const moduleURL=location.origin+contract.module;if(importedURL===moduleURL)return;importedURL=moduleURL;
-    zReason='native-module-loading';
+    if(zStarted)return;
+    const service=own(window,Symbol.for('flyme.telegram.native.v1')),load=own(service,'load');
+    if(typeof load!=='function'){zReason='native-module-not-declared';return;}
+    zStarted=true;if(!zAttempted)zReason='native-module-loading';zAttempted=true;
     (async()=>{
-      const namespace=await import(moduleURL);
+      const api=await Reflect.apply(load,service,[]);
       if(disposed||!origin()||!/^\/(?:a|z)(?:\/|$)/.test(location.pathname))return;
-      const getGlobal=own(namespace,contract.getGlobal),getCurrentList=own(namespace,contract.getCurrentList);
-      if(typeof getGlobal==='function'&&typeof getCurrentList==='function'){nativeZ={namespace,getGlobal,getCurrentList,contract};zReason='';}
-      else zReason='native-contract-unavailable';
-    })().catch(()=>{zReason='native-module-load-failed';}).finally(()=>{if(!disposed)window.dispatchEvent(new Event('flyme:telegram-context-ready'));});
+      const getGlobal=own(api,'getGlobal'),getCurrentList=own(api,'getCurrentList');
+      if(own(own(api,'capabilities'),'context')===true&&typeof getGlobal==='function'&&typeof getCurrentList==='function'){
+        nativeZ={namespace:api,getGlobal,getCurrentList};zReason='';
+      }else zReason='native-contract-unavailable';
+    })().catch(error=>{
+      zReason=['native-module-not-declared','native-module-load-failed','native-contract-unavailable'].includes(error?.code)?error.code:'native-contract-unavailable';
+      // A cold page may declare its module later. Retry discovery on the next
+      // normal read, without firing a ready event that would make a tight loop.
+      if(zReason==='native-module-not-declared')zStarted=false;
+    }).finally(()=>{if(!disposed&&zReason!=='native-module-not-declared')window.dispatchEvent(new Event('flyme:telegram-context-ready'));});
   }
   const zRead=candidate=>{
     if(!nativeZ){startZ();return result('unavailable','','unknown',zReason);}
@@ -271,7 +263,7 @@ function installTelegramContextReaderInMainWorld() {
           if(zReason==='native-module-not-declared')return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','module-not-declared');
           return snapshot('unavailable',zReason==='native-module-load-failed'?'module-load-failed':'context-contract-unavailable');
         }
-        const api=nativeZ.namespace,subscribe=own(api,nativeZ.contract.subscribe),clock=own(api,nativeZ.contract.clock);
+        const api=nativeZ.namespace,subscribe=own(api,'addActionHandler'),clock=own(api,'clock');
         if(typeof subscribe!=='function'||typeof clock!=='function')return snapshot('unavailable','event-contract-unavailable');
         const global=Reflect.apply(nativeZ.getGlobal,api,[]),owner=id(field(global,'currentUserId'));
         const ready=global=>{const owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);return field(field(global,'auth'),'state')==='authorizationStateReady'&&field(global,'connectionState')==='connectionStateReady'&&field(global,'isInited')===true&&Array.isArray(field(field(field(global,'chats'),'listIds'),'active'))&&!!owner&&!owner.startsWith('-')&&id(field(self,'id'))===owner&&field(self,'isSelf')===true;};

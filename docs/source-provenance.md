@@ -1,5 +1,7 @@
 # 源码组成与来源
 
+2026-11-12 Telegram 接口识别改进：`telegram-module-contract/service/worker` 与 `telegram-native-preload` 为本项目实现，借鉴 Free 已有静态证据中的当前脚本定位方式，以 Acorn 8.15.0（MIT）做结构分析，取代固定 hash/别名表。分析在 Worker 中执行，同一模块跨账号复用结果；只返回接口别名与能力，不执行下载源码。保留沙箱和账号/会话校验，未新提取、安装或运行 Free。详见 [识别改进与验收](telegram-module-discovery-20261112.md)。下方固定构建描述为历史状态。
+
 2026-11-10 对照六项续修新增的 Telegram K 公开静态合同仍固定在 `morethanwords/tweb@b494470fa4ebbd7bb64fa9378f202944dc8158fd`：AppImManager/Chat 原生 getter、Solid history storage、更新/通知 getter，以及 newMedia 的 GIF/相册分类。来源 URL、定位和 SHA 见 [当前会话前沿合同](../output/parity-fixes-20261111/tg-k-sync-frontier-contract.md)、[媒体来源清单](../output/parity-fixes-20261111/media-contract/sources.json)。Z/A 复用官方已声明 ESM、源码映射和已核固定导出；详见 [TG 实现](../output/parity-fixes-20261111/tg-implementation.md)。这些 TS/JS 材料只读分析，不作为运行依赖或载荷执行，不是恢复的 Free 源码；本轮未新增提取或运行 Free。任务栏聚合角标按用户要求取消；[本轮源码状态及验收边界](parity-fixes-20261111.md)优先于下方历史版本描述。
 
 2026-10-28，0.1.7当前源码：范围限定为双WhatsApp、Telegram K/Z及公共本地功能。新增媒体原生提交与逐项回执、本地列表只读同步、附言保护、代理独立会话检测、翻译提示词/缓存代次、页面级到达去重账本、Windows通知身份和TGZ有限原生语音绑定。这些模块是本项目编写的适配与保护，不是原厂恢复源码。当前随包来源说明以 `scripts/package-source-provenance.md` 为准；下方0.1.6“媒体仍阻断”等描述是各版历史状态。源码与交付物最终核对见[0.1.7说明](installer-0.1.7-status.md)。
