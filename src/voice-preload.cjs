@@ -4,11 +4,14 @@
 // Only metadata is shipped: the site's already loaded ESM is reused after an
 // exact deployment/hash check. No downloaded website or original plugin ships.
 function telegramVoiceDeployment() {
-  return {entry:{path:'/a/assets/index-NeLJdjHU.js',bytes:152869,sha256:'96d50f35cb6d219d1858536829c7e8feff031ffd8b15eb419e34f2207ae5b5d8'},module:{path:'/a/assets/InputText-uDC29-rO.js',bytes:278344,sha256:'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e'}};
+  return [
+    {entry:{path:'/a/assets/index-NeLJdjHU.js',bytes:152869,sha256:'96d50f35cb6d219d1858536829c7e8feff031ffd8b15eb419e34f2207ae5b5d8'},module:{path:'/a/assets/InputText-uDC29-rO.js',bytes:278344,sha256:'f6afb8e6bcd531ea04a3efb1e7519261d18619203d350f0479304b0ef554348e'},exports:{getGlobal:'Xp',getCurrentList:'Po',getMessage:'Eo',getVoice:'Vr',getAudio:'wr',getMediaHash:'br',callApi:'Tu',cancelProgress:'Du',subscribe:'em',unsubscribe:'tm'}},
+    {entry:{path:'/a/assets/index-4r5-hDP6.js',bytes:150951,sha256:'f0e651017f34a9ffdc8ca9484cfc97008ba50b2b8674787beb5de7b3ad296f05'},module:{path:'/a/assets/InputText-Tenhrs74.js',bytes:300808,sha256:'6a28af41d62d5ce6c718854ab06132b8ec41550b4d885df5f20e3522709e2234'},exports:{getGlobal:'hh',getCurrentList:'zo',getMessage:'jo',getVoice:'Pr',getAudio:'vr',getMediaHash:'mr',callApi:'kd',cancelProgress:'jd',subscribe:'yh',unsubscribe:'bh'}}
+  ];
 }
 // No text, global state, peer IDs, media URLs or credentials leave this world.
 // A trusted click or an admitted new native voice may start its bound download.
-function reconcileVoiceInMainWorld(command, deployment) {
+function reconcileVoiceInMainWorld(command, deployments) {
   const SLOT=Symbol.for('free.rebuild.voice.v1'),MAX=25_000_000;
   const own=(value,key)=>value&&Object.getOwnPropertyDescriptor(value,key);
   // Accessors must keep their original receiver, including prototype getters.
@@ -43,7 +46,10 @@ function reconcileVoiceInMainWorld(command, deployment) {
     if(!state.bootstrap&&!state.bootstrapError) {
       const ownerState=state;
       state.bootstrap=(async()=>{
-        if(!deployment||!deployment.entry||!deployment.module)throw new Error();
+        if(!Array.isArray(deployments))throw new Error();
+        const declared=(selector,attribute,asset)=>asset&&[...document.querySelectorAll(selector)].filter(node=>{const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+asset.path;}).length===1;
+        const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
+        if(matches.length!==1)throw new Error();const deployment=matches[0];
         const exact=(selector,asset)=>{
           if(!/^\/a\/assets\/[\w-]+\.js$/.test(asset.path)||!Number.isSafeInteger(asset.bytes)||asset.bytes<1||asset.bytes>400000||! /^[a-f0-9]{64}$/.test(asset.sha256))throw new Error();
           const expected=location.origin+asset.path;
@@ -65,11 +71,11 @@ function reconcileVoiceInMainWorld(command, deployment) {
           }
           if(ownerState.disposed||ownerState!==own(window,SLOT)?.value||location.href!==ownerState.pageURL)throw new Error();
           const namespace=await import(moduleURL);
-          for(const name of ['Xp','Po','Eo','Vr','wr','br','Tu','Du','em','tm'])if(typeof namespace[name]!=='function')throw new Error();
+          const api={};for(const [name,alias]of Object.entries(deployment.exports)){const value=own(namespace,alias)?.value;if(typeof value!=='function')throw new Error();api[name]=value;}
           if(ownerState.disposed||ownerState!==own(window,SLOT)?.value||location.href!==ownerState.pageURL)throw new Error();
-          const native={namespace};
-          const observe=()=>{if(ownerState.disposed)return;let next,now;try{now=namespace.Xp();next=namespace.Po(now);}catch{}if(ownerState.task&&(now?.auth?.state!=='authorizationStateReady'||now.currentUserId!==ownerState.task.item.ownerId||next!==ownerState.task.item.list))clearItems(ownerState);};
-          namespace.em(observe);native.dispose=()=>namespace.tm(observe);ownerState.native=native;
+          const native={api};
+          const observe=()=>{if(ownerState.disposed)return;let next,now;try{now=api.getGlobal();next=api.getCurrentList(now);}catch{}if(ownerState.task&&(now?.auth?.state!=='authorizationStateReady'||now.currentUserId!==ownerState.task.item.ownerId||next!==ownerState.task.item.list))clearItems(ownerState);};
+          api.subscribe(observe);native.dispose=()=>api.unsubscribe(observe);ownerState.native=native;
         }finally{clearTimeout(timeout);state.bootstrapAbort=null;}
       })().catch(()=>{if(!ownerState.disposed)ownerState.bootstrapError=true;});
     }
@@ -86,7 +92,7 @@ function reconcileVoiceInMainWorld(command, deployment) {
       manager=own(window,'appDownloadManager')?.value;
       if(typeof field(manager,'downloadMedia')!=='function')throw new Error();
     }else {
-      const api=state.native.namespace,global=api.Xp(),list=api.Po(global),ownerId=primitiveId(field(global,'currentUserId')),owner=field(field(field(global,'users'),'byId'),ownerId);
+      const api=state.native.api,global=api.getGlobal(),list=api.getCurrentList(global),ownerId=primitiveId(field(global,'currentUserId')),owner=field(field(field(global,'users'),'byId'),ownerId);
       if(location.href!==state.pageURL||field(field(global,'auth'),'state')!=='authorizationStateReady'||! /^[1-9]\d{0,19}$/.test(ownerId)||field(owner,'id')!==ownerId||field(owner,'isSelf')!==true||field(list,'chatId')!==conversationId||field(list,'type')!=='thread')throw new Error();
       const lists=[...document.querySelectorAll('.MessageList')].filter(shown);if(lists.length!==1)throw new Error();
       const rows=[...lists[0].querySelectorAll('.Message[id][data-message-id]')].filter(shown);if(rows.length>1000)throw new Error();
@@ -111,11 +117,11 @@ function reconcileVoiceInMainWorld(command, deployment) {
       return {node,message,id,key,remote,type,mimeType:mime.split(';',1)[0].trim().toLowerCase(),size,self:typeof fromMe==='boolean'?fromMe:null,timestamp:Number.isSafeInteger(timestamp)&&timestamp>0?timestamp:null};
     }
     if(tgz) {
-      const {api,ownerId,owner,list,root,byId}=nativeSnapshot,global=api.Xp(),liveList=api.Po(global),mid=node.getAttribute('data-message-id');
-      if(!/^[1-9]\d{0,14}$/.test(mid??'')||byId.get(mid)!==node||node.getAttribute('id')!=='message-'+mid||node.closest('.MessageList')!==root||api.Po(global)!==list||field(global,'currentUserId')!==ownerId||field(field(global,'auth'),'state')!=='authorizationStateReady'||field(field(field(global,'users'),'byId'),ownerId)!==owner||field(liveList,'chatId')!==conversationId)return null;
-      const message=api.Eo(global,conversationId,Number(mid)),doc=api.Vr(message??{content:{}})||api.wr(message??{content:{}}),type=field(doc,'mediaType'),key=primitiveId(field(doc,'id')),size=field(doc,'size'),mime=field(doc,'mimeType');
+      const {api,ownerId,owner,list,root,byId}=nativeSnapshot,global=api.getGlobal(),liveList=api.getCurrentList(global),mid=node.getAttribute('data-message-id');
+      if(!/^[1-9]\d{0,14}$/.test(mid??'')||byId.get(mid)!==node||node.getAttribute('id')!=='message-'+mid||node.closest('.MessageList')!==root||api.getCurrentList(global)!==list||field(global,'currentUserId')!==ownerId||field(field(global,'auth'),'state')!=='authorizationStateReady'||field(field(field(global,'users'),'byId'),ownerId)!==owner||field(liveList,'chatId')!==conversationId)return null;
+      const message=api.getMessage(global,conversationId,Number(mid)),doc=api.getVoice(message??{content:{}})||api.getAudio(message??{content:{}}),type=field(doc,'mediaType'),key=primitiveId(field(doc,'id')),size=field(doc,'size'),mime=field(doc,'mimeType');
       if(!message||field(message,'id')!==Number(mid)||field(message,'chatId')!==conversationId||field(message,'isScheduled')||field(message,'isEphemeral')||field(field(message,'content'),'ttlSeconds')!==undefined||!['voice','audio'].includes(type)||! /^[1-9]\d{0,19}$/.test(key)||!Number.isSafeInteger(size)||size<1||size>MAX||type==='audio'&&!allowedMime(mime))return null;
-      const mediaURL=api.br(doc,'download');if(mediaURL!=='document'+key+'?download')return null;
+      const mediaURL=api.getMediaHash(doc,'download');if(mediaURL!=='document'+key+'?download')return null;
       const outgoing=field(message,'isOutgoing'),timestamp=field(message,'date');
       return {node,message,doc,mid,key,remote:conversationId,type,mimeType:type==='audio'?mime.split(';',1)[0].trim().toLowerCase():'',size,self:outgoing===undefined?false:typeof outgoing==='boolean'?outgoing:null,timestamp:Number.isSafeInteger(timestamp)&&timestamp>0?timestamp:null,api,ownerId,owner,list,root,mediaURL};
     }
@@ -201,8 +207,8 @@ function reconcileVoiceInMainWorld(command, deployment) {
         blob=await Reflect.apply(field(manager,'downloadMedia'),manager,[{media:item.doc}]);
       }else {
         const progress=()=>{if(state.task===task&&!taskValid(task))stopTask(state);};
-        task.cancelNative=()=>item.api.Du(progress);
-        const result=await item.api.Tu('downloadMedia',{url:item.mediaURL,mediaFormat:0,isHtmlAllowed:false},progress);
+        task.cancelNative=()=>item.api.cancelProgress(progress);
+        const result=await item.api.callApi('downloadMedia',{url:item.mediaURL,mediaFormat:0,isHtmlAllowed:false},progress);
         if(!taskValid(task))return;
         blob=field(result,'dataBlob');const mime=field(result,'mimeType'),fullSize=field(result,'fullSize');
         if(field(result,'arrayBuffer')!==undefined||!(blob instanceof Blob)||fullSize!==item.size||blob.size!==item.size||!allowedMime(mime)||!allowedMime(blob.type)||mime.split(';',1)[0].trim().toLowerCase()!==blob.type.split(';',1)[0].trim().toLowerCase()||item.mimeType&&item.mimeType!==mime.split(';',1)[0].trim().toLowerCase())throw new Error();
@@ -233,7 +239,8 @@ function reconcileVoiceInMainWorld(command, deployment) {
   const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[],deployment=telegramVoiceDeployment();let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
   const context=()=>{const key=config?.conversationKey??'',prefix=(config?.platform??'')+':';return key.startsWith(prefix)?{conversationId:key.slice(prefix.length),conversationKey:key}:null;};
   const voiceEnabled=()=>voiceConfig?voiceConfig.enabled:config?.settings?.voiceEnabled===true;
-  const automaticAllowed=()=>enabled&&(voiceConfig?voiceConfig.automatic:config?.settings?.voiceAuto)===true&&config?.translation?.incoming===true&&(['private'].includes(config?.conversationType)||['group','channel'].includes(config?.conversationType)&&config.translation.group===true);
+  const translationAllowed=()=>config?.translation?.incoming===true&&(config?.conversationType==='private'||['group','channel'].includes(config?.conversationType)&&config.accountGroupTranslation!==false&&config.translation.group===true);
+  const automaticAllowed=()=>enabled&&translationAllowed()&&(voiceConfig?voiceConfig.automatic:config?.settings?.voiceAuto)===true;
   const capability=(anchor,automatic=false)=>({pageToken,challenge,configRevision:config.configRevision,...context(),anchor,...(automatic?{automatic:true}:{})});
   const native=(action,anchor,automatic=false)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor,automatic:action==='scan'?automaticAllowed():automatic},deployment]});
   function publish(state,reason,count=0){const value={pageToken,challenge,state,reason,count},signature=JSON.stringify(value);if(challenge&&signature!==lastStatus){lastStatus=signature;ipcRenderer.send('free:voice:status',value);}}
@@ -300,7 +307,7 @@ function reconcileVoiceInMainWorld(command, deployment) {
   }
   function style(control){const size=Number(config?.translation?.fontSize),color=config?.translation?.fontColor;control.output.style.fontSize=`${Number.isFinite(size)?Math.max(10,Math.min(32,size)):16}px`;control.output.style.color=/^#[\da-f]{6}$/i.test(color??'')?color:'#18a058';}
   function semantic(payload){if(!payload||typeof payload!=='object')return '';const {contextOnly,...value}=payload,{fontSize,fontColor,...translation}=payload.translation??{},{voiceEnabled,voiceAuto,...settings}=payload.settings??{};return JSON.stringify({...value,configRevision:0,translation,settings});}
-  function configure(){if(stopped||!voiceEnabled()||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)||config?.settings?.readOnlyInspection!==false)return;enabled=true;if(challenge)ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();timer=setInterval(scan,400);}
+  function configure(){if(stopped||!voiceEnabled()||!translationAllowed()||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)||config?.settings?.readOnlyInspection!==false)return;enabled=true;if(challenge)ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();timer=setInterval(scan,400);}
   ipcRenderer.on('free:voice:challenge',(_event,payload)=>{if(stopped||!payload||Object.keys(payload).length!==1||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;cancel(true);clearQueue();challenge=payload.challenge;lastStatus='';if(enabled){ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();}});
   ipcRenderer.on('free:voice:clear',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||payload.pageToken!==pageToken||payload.challenge!==challenge)return;generation++;cancel();queue.length=0;for(const control of controls.values()){control.operation.claimed=true;control.operation.state='manual';control.operation.output='';control.output.textContent='';control.button.disabled=false;control.cancel.hidden=true;}});
   ipcRenderer.on('free:voice:config',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||typeof payload.enabled!=='boolean'||payload.automatic!==true)return;disable();voiceConfig={enabled:payload.enabled,automatic:payload.automatic};configure();});

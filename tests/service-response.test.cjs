@@ -70,3 +70,23 @@ test('完成状态检查拒绝明确失败，保留stop、缺省/null及既有�
   for(const reason of [undefined,null,'stop','compatible-end']){assert.doesNotThrow(()=>checkCompletionChoice({finish_reason:reason}));assert.equal(completionText({choices:[{finish_reason:reason,message:{content:'Public complete'}}]}),'Public complete');}
   assert.throws(()=>completionText({error:{message:'remote private detail'},choices:[{message:{content:'partial'}}]}),error=>!error.message.includes('remote private detail'));
 });
+
+test('共享OpenAI完成读取显式识别拒答，默认JSON读取保留原错语义且AI调用可指定固定码',async()=>{
+  assert.throws(()=>completionText({choices:[{message:{content:'Public content',refusal:'PRIVATE_PUBLIC_REFUSAL'},finish_reason:'stop'}]}),error=>error.code==='AI_REFUSED'&&!error.message.includes('PRIVATE_PUBLIC_REFUSAL'));
+  assert.throws(()=>completionText({choices:[{message:{content:'partial'},finish_reason:'length'}]}),error=>error.code==='AI_LIMIT');
+  await assert.rejects(readJSONResponse(new Response('{'),{invalidMessage:'Public invalid JSON'}),error=>error.message==='Public invalid JSON'&&!Object.hasOwn(error,'code'));
+  await assert.rejects(readJSONResponse(new Response('{'),{invalidMessage:'Public invalid JSON',invalidCode:'AI_INVALID_RESPONSE'}),error=>error.code==='AI_INVALID_RESPONSE');
+  await assert.rejects(readJSONResponse(new Response('123'),{maxBytes:2,tooLargeCode:'AI_LIMIT'}),error=>error.code==='AI_LIMIT');
+  await assert.rejects(translate({provider:'openai',endpoint:'https://public.invalid/v1',model:'public'},{text:'Public source',from:'en',to:'zh'},String,async()=>Response.json({choices:[{message:{content:null,refusal:'PRIVATE_PUBLIC_REFUSAL'},finish_reason:'stop'}]})),error=>error.code==='AI_REFUSED'&&!error.message.includes('PRIVATE_PUBLIC_REFUSAL'));
+});
+
+test('JSON可选readError只转换实际读取拒绝，默认保持原错误；获取/解析异常不冒充读流故障',async()=>{
+  const original=new Error('PRIVATE_PUBLIC_READ_DETAIL'),failed=()=>new Response(new ReadableStream({pull(controller){controller.error(original);}}));let conversions=0;
+  await assert.rejects(readJSONResponse(failed()),error=>error===original);
+  const readError=()=>{conversions++;return Object.assign(new Error('Public transport read failed'),{code:'AI_NETWORK'});};
+  await assert.rejects(readJSONResponse(failed(),{readError}),error=>error.code==='AI_NETWORK'&&!error.message.includes(original.message));assert.equal(conversions,1);
+  await assert.rejects(readJSONResponse(new Response('{'),{readError,invalidCode:'AI_INVALID_RESPONSE'}),error=>error.code==='AI_INVALID_RESPONSE');assert.equal(conversions,1);
+  const response=Response.json({public:true}),reader=response.body.getReader();
+  try{await assert.rejects(readJSONResponse(response,{readError}),error=>error.code==='ERR_INVALID_STATE');assert.equal(conversions,1);}
+  finally{reader.releaseLock();await response.body.cancel();}
+});

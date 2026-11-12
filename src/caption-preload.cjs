@@ -22,7 +22,7 @@ function reconcileManualCaptionsInMainWorld(command) {
     if(!['whatsapp','whatsapp-pure','telegram-k'].includes(command.platform)||typeof command.pageToken!=='string'||!/^[-\w]{8,100}$/.test(command.pageToken)||!Number.isSafeInteger(command.configRevision)||command.configRevision<1){disable();return {state:'unavailable'};}
     if(!state||state.pageToken!==command.pageToken||state.platform!==command.platform){disable();state={platform:command.platform,pageToken:command.pageToken,configRevision:0,enabled:false,pending:new Map(),hooks:[],listeners:[],socketBindings:[],gestureUntil:0,epoch:0};Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});}
     if(state.configRevision!==command.configRevision){state.wa?.active?.cancel('附件翻译配置已变化');rejectPending('附件翻译配置已变化');state.gestureUntil=0;state.configRevision=command.configRevision;}
-    state.enabled=command.enabled===true;state.outgoing=command.outgoing===true;state.prohibitChinese=command.prohibitChinese===true;state.conversationKey=typeof command.conversationKey==='string'?command.conversationKey:'';
+    state.enabled=command.enabled===true;state.outgoing=command.outgoing===true;state.prohibitChinese=command.prohibitChinese===true;state.accountProhibitChinese=command.accountProhibitChinese;state.conversationKey=typeof command.conversationKey==='string'?command.conversationKey:'';
     if(!state.enabled){disable();return {state:'paused'};}
   }
   if(!state?.enabled||command.pageToken!==state.pageToken||command.configRevision!==state.configRevision)return {state:'unavailable'};
@@ -55,7 +55,7 @@ function reconcileManualCaptionsInMainWorld(command) {
     // Translate before the native Flow can dismiss its preview. Only the two
     // positively identified native manual entry points consume this batch;
     // shared Prep / forwards are never intercepted or delayed.
-    const waState=state.wa&&!state.wa.disposed?state.wa:(state.wa={active:null,batches:new Set(),approvals:new WeakMap(),nativePending:new WeakMap(),nativeAttempts:new WeakMap(),pendingHandoffs:0,disposed:false});
+    const waState=state.wa&&!state.wa.disposed?state.wa:(state.wa={active:null,batches:new Set(),approvals:new WeakMap(),nativePending:new WeakMap(),nativeAttempts:new WeakMap(),statusIntents:new WeakMap(),pendingHandoffs:0,disposed:false});
     const beginAttempt=peer=>{const attemptId=crypto.randomUUID();window.postMessage({type:'free-rebuild-caption-attempt-v1',attemptId,conversationId:peer},location.origin);return attemptId;};
     const notify=(code,tx,reason)=>window.postMessage({type:'free-rebuild-caption-failed-v1',code,attemptId:tx.attemptId,conversationId:tx.peer,...(reason?{reason}:{})},location.origin);
     const notice=(tx,text)=>{const anchor=tx.button?.parentElement;if(!anchor?.isConnected)return;let node=anchor.querySelector?.('[data-flyme-caption-status]');if(!node){node=document.createElement('p');node.dataset.flymeCaptionStatus='';node.setAttribute('role','status');node.setAttribute('style','position:fixed;top:16px;left:50%;transform:translateX(-50%);max-width:min(640px,calc(100vw - 32px));box-sizing:border-box;padding:10px 14px;border:1px solid #d9e1e8;border-radius:6px;background:#fff;color:#263238;font:14px/1.5 sans-serif;z-index:2147483647;pointer-events:none;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 4px 16px rgba(0,0,0,.15)');anchor.append(node);}node.textContent=text;};
@@ -66,15 +66,32 @@ function reconcileManualCaptionsInMainWorld(command) {
         for(let count=0;fiber&&count<100&&!visited.has(fiber);fiber=field(fiber,'return'),count++){
           visited.add(fiber);const props=field(fiber,'memoizedProps');
           if(typeof field(props,'onEnter')==='function'&&typeof field(props,'enterIsNewLine')==='boolean')enter=props;
-          if(field(props,'theme')==='ATTACH'&&typeof field(props,'onSendMedia')==='function'&&typeof field(field(props,'mediaCollection'),'getModelsArray')==='function'&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(wid(field(field(props,'chat'),'id')||field(field(props,'chat'),'__x_id'))))return{props,enter};
+          if(['ATTACH','STATUS'].includes(field(props,'theme'))&&typeof field(props,'onSendMedia')==='function'&&typeof field(field(props,'mediaCollection'),'getModelsArray')==='function'&&(field(props,'theme')==='STATUS'?peerOf(field(props,'chat'))==='status@broadcast':/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(wid(field(field(props,'chat'),'id')||field(field(props,'chat'),'__x_id')))))return{props,enter};
         }
       }
       return null;
     };
-    let loader,prefs,socket,modelPrototype,hdModule,ready=false,modelHook,hdHook;
+    let loader,prefs,socket,modelPrototype,hdModule,statusWid,statusWidPrototype,statusIsStatus,ready=false,modelHook,hdHook;
     const owner=()=>{const get=field(prefs,'getMaybeMePnUser');return typeof get==='function'?wid(Reflect.apply(get,prefs,[])):'';};
     try{loader=own(window,'require')||own(window,'importFn');modelPrototype=field(field(Reflect.apply(loader,window,['WAWebAttachMediaModel']),'AttachMedia'),'prototype');hdModule=Reflect.apply(loader,window,['WAWebSendHdImagePair']);prefs=Reflect.apply(loader,window,['WAWebUserPrefsMeUser']);socket=field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket');ready=!!modelPrototype&&typeof field(hdModule,'sendHdImagePair')==='function'&&typeof field(socket,'on')==='function'&&typeof field(socket,'off')==='function';}catch{}
+    // Personal Status shares AttachMedia.sendToChat with chats, but is not the
+    // last open chat. Recognize only the verified native Wid class and method.
+    try{statusWid=field(Reflect.apply(loader,window,['WAWebWid']),'default');statusWidPrototype=field(statusWid,'prototype');statusIsStatus=field(statusWidPrototype,'isStatus');}catch{}
     const peerOf=chat=>wid(field(chat,'id')||field(chat,'__x_id'));
+    const statusChat=chat=>{const value=field(chat,'id')||field(chat,'__x_id');return peerOf(chat)==='status@broadcast'&&typeof statusIsStatus==='function'&&Object.prototype.isPrototypeOf.call(statusWidPrototype,value)&&Reflect.apply(statusIsStatus,value,[])===true;};
+    const statusSignal=code=>window.postMessage({type:code?'free-rebuild-status-blocked-v1':'free-rebuild-status-attempt-v1',...(code?{code}:{})},location.origin);
+    const statusReason=(model,chat,caption,intent)=>{
+      try{
+        if(!state.enabled||typeof state.accountProhibitChinese!=='boolean'||!statusChat(chat)||!Object.prototype.isPrototypeOf.call(modelPrototype,model)||!field(model,'mediaPrep')||!field(model,'originalAttachment')||caption!=null&&typeof caption!=='string')return'status-context-unavailable';
+        if((own(window,'require')||own(window,'importFn'))!==loader||field(Reflect.apply(loader,window,['WAWebWid']),'default')!==statusWid||field(statusWidPrototype,'isStatus')!==statusIsStatus||!/^\d+@(?:c\.us|s\.whatsapp\.net|lid)$/.test(owner())||state.socket!==socket||field(socket,'state')!=='CONNECTED'||field(socket,'hasSynced')!==true)return'status-context-unavailable';
+        if(intent&&(intent.chat!==chat||intent.owner!==owner()||intent.socket!==socket||intent.sessionEpoch!==state.sessionEpoch||intent.prep!==field(model,'mediaPrep')||intent.attachment!==field(model,'originalAttachment')||intent.caption!==caption||field(model,'caption')!==caption))return'status-context-unavailable';
+        return state.accountProhibitChinese&&/\p{Script=Han}/u.test(caption||'')?'chinese-prohibited':'';
+      }catch{return'status-context-unavailable';}
+    };
+    const blockStatus=(code,button)=>{const text=code==='chinese-prohibited'?'动态附言含汉字，账号已开启“禁止发中文”，未发布；请修改附言或关闭账号总开关':'动态媒体、账号或登录连接未确认，未发布；请重新打开动态编辑器再试';notice({button},text);statusSignal(code);return Object.assign(new Error(text),{code:code==='chinese-prohibited'?'STATUS_CHINESE_PROHIBITED':'STATUS_CONTEXT_UNAVAILABLE'});};
+    // Existing media wrappers survive ordinary configure calls. Read the latest
+    // Status contract so modules arriving after the first call can recover.
+    waState.statusReason=statusReason;waState.blockStatus=blockStatus;
     const nativeAttempt=(chat,gesture=false)=>{let attempt=waState.nativeAttempts.get(chat);if(!attempt||gesture){const peer=peerOf(chat);attempt={attemptId:beginAttempt(peer),peer,translations:new Map(),armed:gesture};waState.nativeAttempts.set(chat,attempt);}if(!gesture){attempt.armed=false;Promise.resolve().then(()=>{if(waState.nativeAttempts.get(chat)===attempt&&!attempt.armed)waState.nativeAttempts.delete(chat);});}return attempt;};
     const enqueueCaption=(tx,text,current)=>{const id=crypto.randomUUID();return new Promise((resolve,reject)=>{const request={id,text,peer:tx.peer,kind:tx.peer.endsWith('@g.us')?'group':tx.peer.endsWith('@newsletter')?'channel':'private',phase:'queued',tx,current,resolve,reject};request.timer=setTimeout(()=>{if(state.pending.get(id)===request){state.pending.delete(id);reject(new Error('附件附言翻译超时'));signalCancel(id);}},45000);state.pending.set(id,request);window.postMessage({type:'free-rebuild-caption-pending-v1'},location.origin);}).finally(()=>{const request=state.pending.get(id);if(request){clearTimeout(request.timer);state.pending.delete(id);}});};
     const trackHandoff=tx=>{tx.phase='handed';waState.batches.add(tx);waState.pendingHandoffs++;tx.observationTimer=setTimeout(()=>{waState.batches.delete(tx);notice(tx,'附件已交原生处理，但发送结果未确认；请先核对聊天记录，不要整批重发');notify('caption-native-uncertain',tx);},45000);};
@@ -102,6 +119,11 @@ function reconcileManualCaptionsInMainWorld(command) {
       const hook={object,key,descriptor,source,original,wrapper:null};
       const wrapper=function(...args){
         const input=args[0],options=field(input,'options');
+        if(state.enabled&&kind==='model'&&peerOf(field(input,'chat'))==='status@broadcast'){
+          const model=this,intent=waState.statusIntents.get(model),reason=waState.statusReason(model,field(input,'chat'),field(options,'caption'),intent);
+          if(reason)return Promise.reject(waState.blockStatus(reason,intent?.button));
+          statusSignal();return Reflect.apply(original,this,args);
+        }
         if(field(options,'forwardedFromWeb')===true)return Reflect.apply(original,this,args);
         const entry=waState.approvals.get(kind==='model'?this:field(input,'childPrep'));
         if(!entry||entry.tx.phase!=='handed'){
@@ -155,6 +177,14 @@ function reconcileManualCaptionsInMainWorld(command) {
         if(!submit)return;
         let models;
         try{models=Reflect.apply(field(field(props,'mediaCollection'),'getModelsArray'),field(props,'mediaCollection'),[]);if(!Array.isArray(models)||!models.length)return;}catch{return;}
+        if(field(props,'theme')==='STATUS'){
+          const chat=field(props,'chat'),collection=field(props,'mediaCollection');
+          let reason=field(chat,'attachMediaContents')===collection?'':'status-context-unavailable';
+          for(const model of models){if(reason)break;reason=statusReason(model,chat,field(model,'caption'));}
+          if(reason){event.preventDefault();event.stopImmediatePropagation();blockStatus(reason,button);return;}
+          for(const model of models)waState.statusIntents.set(model,{chat,owner:owner(),socket,sessionEpoch:state.sessionEpoch,prep:field(model,'mediaPrep'),attachment:field(model,'originalAttachment'),caption:field(model,'caption'),button});
+          statusSignal();return;
+        }
         const peer=wid(field(field(props,'chat'),'id')||field(field(props,'chat'),'__x_id'));
         if(!models.some(model=>{const text=field(model,'caption');return text!=null&&(typeof text!=='string'||state.outgoing&&!!text.trim()||state.prohibitChinese&&/\p{Script=Han}/u.test(text));})){nativeAttempt(field(props,'chat'),true);return;}
         event.preventDefault();event.stopImmediatePropagation();
@@ -270,10 +300,15 @@ function reconcileTelegramZCaptionInMainWorld(command) {
     if(!state.enabled){invalidate();return{state:'paused'};}
     if(!state.native&&!state.loading&&location.origin==='https://web.telegram.org'&&/^\/(?:a|z)(?:\/|$)/.test(location.pathname)){
       const declared=(selector,attribute,path)=>[...document.querySelectorAll(selector)].some(node=>{const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+path;});
-      const entry='/a/assets/index-NeLJdjHU.js',module='/a/assets/InputText-uDC29-rO.js';
-      if(declared('script[type="module"][src]','src',entry)&&declared('link[rel="modulepreload"][href]','href',module)){
+      const deployments=[
+        {entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',getGlobal:'Xp',getCurrentList:'Po'},
+        {entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',getGlobal:'hh',getCurrentList:'zo'}
+      ];
+      const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
+      if(matches.length===1){
+        const {module,getGlobal,getCurrentList}=matches[0];
         state.loading=true;const owner=state;
-        (async()=>{const namespace=await import(location.origin+module);if(own(window,SLOT)===owner&&typeof own(namespace,'Xp')==='function'&&typeof own(namespace,'Po')==='function')owner.native=namespace;})().catch(()=>{}).finally(()=>{owner.loading=false;});
+        (async()=>{const namespace=await import(location.origin+module),readGlobal=own(namespace,getGlobal),readList=own(namespace,getCurrentList);if(own(window,SLOT)===owner&&typeof readGlobal==='function'&&typeof readList==='function')owner.native={getGlobal:readGlobal,getCurrentList:readList};})().catch(()=>{}).finally(()=>{owner.loading=false;});
       }
     }
     return{state:state.native?'ready':'waiting'};
@@ -281,26 +316,43 @@ function reconcileTelegramZCaptionInMainWorld(command) {
   if(!state?.enabled||command.pageToken!==state.pageToken||command.configRevision!==state.revision)return{state:'unavailable'};
   if(command.action==='invalidate'){invalidate();return{state:'cancelled'};}
   const blocked=error=>({state:'blocked',error});
-  const preview=()=>{
-    if(location.origin!=='https://web.telegram.org'||!/^\/(?:a|z)(?:\/|$)/.test(location.pathname)||!state.native)return null;
-    const input=document.getElementById('caption-input-text'),root=input?.closest('.Modal.open'),element=input?.querySelector('.ProseMirror[contenteditable="true"]'),button=input?.nextElementSibling?.querySelector('button'),drop=root?.querySelector('[data-dropzone]'),attachments=drop?.querySelector(':scope > .custom-scroll');
-    if(!root||!element||!button||button.disabled||!attachments?.children.length||!element.getClientRects().length)return null;
-    const editor=own(element,'editor'),view=field(editor,'view'),doc=field(field(editor,'state'),'doc'),getText=field(editor,'getText'),commands=field(editor,'commands');
-    if(!editor||field(editor,'isDestroyed')!==false||field(view,'dom')!==element||!doc||typeof getText!=='function'||typeof field(commands,'setContent')!=='function')return null;
-    const api=state.native,global=api.Xp(),list=api.Po(global),ownerId=field(global,'currentUserId'),owner=field(field(field(global,'users'),'byId'),ownerId),peer=String(field(list,'chatId')??''),reader=own(window,Symbol.for('flyme.telegram.context.v1')),read=field(reader,'read'),context=typeof read==='function'?Reflect.apply(read,reader,['telegram-z',peer]):null;
+  const caption=()=>{
+    if(location.origin!=='https://web.telegram.org'||!/^\/(?:a|z)(?:\/|$)/.test(location.pathname))return null;
+    const shown=node=>node?.isConnected&&node.getClientRects().length>0;
+    const inputs=[...document.querySelectorAll('#caption-input-text')].filter(node=>shown(node)&&shown(node.closest('.Modal.open')));
+    if(inputs.length!==1)return null;
+    const input=inputs[0],root=input.closest('.Modal.open'),elements=[...input.querySelectorAll('.ProseMirror[contenteditable="true"]')].filter(shown);
+    if(elements.length!==1)return null;
+    const element=elements[0],editor=own(element,'editor'),view=field(editor,'view'),getText=field(editor,'getText');
+    if(!editor||field(editor,'isDestroyed')!==false||field(view,'dom')!==element||typeof getText!=='function')return null;
+    const text=Reflect.apply(getText,editor,[{blockSeparator:'\n'}]);if(typeof text!=='string')return null;
+    return{root,input,element,editor,text};
+  };
+  const preview=(draft=caption())=>{
+    if(!state.native||!draft)return null;
+    const {root,input,element,editor,text}=draft,button=input.nextElementSibling?.querySelector('button'),drop=root.querySelector('[data-dropzone]'),attachments=drop?.querySelector(':scope > .custom-scroll');
+    if(!button||button.disabled||!attachments?.children.length)return null;
+    const doc=field(field(editor,'state'),'doc'),commands=field(editor,'commands');
+    if(!doc||typeof field(commands,'setContent')!=='function')return null;
+    const api=state.native,global=api.getGlobal(),list=api.getCurrentList(global),ownerId=field(global,'currentUserId'),owner=field(field(field(global,'users'),'byId'),ownerId),peer=String(field(list,'chatId')??''),reader=own(window,Symbol.for('flyme.telegram.context.v1')),read=field(reader,'read'),context=typeof read==='function'?Reflect.apply(read,reader,['telegram-z',peer]):null;
     if(field(field(global,'auth'),'state')!=='authorizationStateReady'||typeof ownerId!=='string'||! /^[1-9]\d{0,19}$/.test(ownerId)||field(owner,'id')!==ownerId||field(owner,'isSelf')!==true||context?.state!=='matched'||context.id!==peer||!['private','group','channel'].includes(context.type)||state.conversationKey!=='telegram-z:'+peer)return null;
     const media=[...attachments.children].map(node=>({node,items:[...node.querySelectorAll('img[src],video[src],source[src]')].map(item=>({node:item,src:item.getAttribute('src')}))}));
-    return{root,input,element,button,attachments,media,editor,doc,api,list,owner,ownerId,peer,revision:state.revision,kind:context.type,text:Reflect.apply(getText,editor,[{blockSeparator:'\n'}]),sendCombo:field(field(field(global,'sharedState'),'settings'),'messageSendKeyCombo')};
+    return{root,input,element,button,attachments,media,editor,doc,api,list,owner,ownerId,peer,revision:state.revision,kind:context.type,text,sendCombo:field(field(field(global,'sharedState'),'settings'),'messageSendKeyCombo')};
   };
   const same=(left,right)=>left&&right&&left.root===right.root&&left.input===right.input&&left.element===right.element&&left.button===right.button&&left.attachments===right.attachments&&left.editor===right.editor&&left.doc===right.doc&&left.api===right.api&&left.list===right.list&&left.owner===right.owner&&left.ownerId===right.ownerId&&left.peer===right.peer&&left.revision===right.revision&&left.kind===right.kind&&left.text===right.text&&left.media.length===right.media.length&&left.media.every((value,index)=>{const next=right.media[index];return value.node===next.node&&value.items.length===next.items.length&&value.items.every((item,index)=>item.node===next.items[index].node&&item.src===next.items[index].src);});
   try{
     if(command.action==='inspect'){
-      const current=preview();if(!current)return blocked('附件附言编辑器尚未就绪，请等待页面完成后再发送');
+      const draft=caption();
+      // Untouched native text needs no translation identity/module. A pending or
+      // staged Flyme transaction must still pass the complete bound snapshot.
+      if(draft&&!state.pending&&!state.approved&&!command.busy&&!command.repeat&&!/\p{Script=Han}/u.test(draft.text))return{state:'bypass'};
+      const current=preview(draft);if(!current)return blocked('附件附言编辑器尚未就绪，请等待页面完成后再发送');
       if(command.keyboard&&current.sendCombo!=='enter'&&!(current.sendCombo==='ctrl-enter'&&command.modifier))return{state:'bypass'};
+      if(command.repeat)return blocked('请松开按键后再次发送附件，长按不作为发送确认');
+      if(state.pending||command.busy)return blocked('附言正在翻译，请等待译文出现后再次发送');
       if(state.approved){const approved=state.approved;state.approved=null;if(!same(approved,current))return blocked('附言回填后附件、草稿、账号、聊天对象或配置已变化；请核对后重新发送');return state.prohibitChinese&&/\p{Script=Han}/u.test(current.text)?blocked('译文仍含汉字，已阻止发送'):{state:'bypass'};}
       if(!current.text.trim())return{state:'bypass'};
       const chinese=/\p{Script=Han}/u.test(current.text);
-      if(state.pending||command.busy)return blocked('附言正在翻译，请等待译文出现后再次发送');
       if(!chinese){state.approved=null;return{state:'bypass'};}
       if(!state.outgoing)return state.prohibitChinese?blocked('附言含汉字，已阻止发送；关闭翻译不会绕过禁止发中文'):{state:'bypass'};
       const id=crypto.randomUUID();state.pending={...current,id};
@@ -323,8 +375,9 @@ function reconcileTelegramZCaptionInMainWorld(command) {
   const {ipcRenderer,contextBridge}=require('electron');
   if(process.isMainFrame===false||window.top!==window)return;
   let config=null,stopped=false,busy=false,retry=null,activeRequest=null;
-  const native=(action,extra={})=>contextBridge.executeInMainWorld({func:config?.platform==='telegram-z'?reconcileTelegramZCaptionInMainWorld:reconcileManualCaptionsInMainWorld,args:[{action,platform:config?.platform,pageToken:config?.pageToken,configRevision:config?.configRevision,conversationKey:config?.conversationKey,outgoing:config?.translation?.outgoing===true,prohibitChinese:config?.translation?.prohibitChinese===true,enabled:(config?.translation?.outgoing===true||config?.translation?.prohibitChinese===true)&&!config?.settings?.readOnlyInspection,...extra}]});
-  const supported=()=>!stopped&&['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)&&!config.settings?.readOnlyInspection&&(config.translation?.outgoing===true||config.translation?.prohibitChinese===true);
+  const outgoingEnabled=()=>config?.translation?.outgoing===true&&(!['group','channel'].includes(config?.conversationType)||config.accountGroupTranslation!==false&&config.translation.group===true);
+  const native=(action,extra={})=>contextBridge.executeInMainWorld({func:config?.platform==='telegram-z'?reconcileTelegramZCaptionInMainWorld:reconcileManualCaptionsInMainWorld,args:[{action,platform:config?.platform,pageToken:config?.pageToken,configRevision:config?.configRevision,conversationKey:config?.conversationKey,outgoing:outgoingEnabled(),prohibitChinese:config?.translation?.prohibitChinese===true,accountProhibitChinese:config?.accountProhibitChinese,enabled:(outgoingEnabled()||config?.translation?.prohibitChinese===true||config?.accountProhibitChinese===true)&&!config?.settings?.readOnlyInspection,...extra}]});
+  const supported=()=>!stopped&&['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)&&!config.settings?.readOnlyInspection&&(outgoingEnabled()||config.translation?.prohibitChinese===true||config.accountProhibitChinese===true);
   function configure(){if(!supported()){try{native('disable');}catch{}return;}try{native('configure');}catch{}}
   async function pump(){
     if(busy||!supported())return;busy=true;
@@ -342,7 +395,9 @@ function reconcileTelegramZCaptionInMainWorld(command) {
   ipcRenderer.on('free:chat:config',(_event,payload)=>{if(activeRequest&&(payload?.pageToken!==activeRequest.pageToken||payload?.configRevision!==activeRequest.configRevision))cancelActiveRequest();config=payload;configure();clearInterval(retry);retry=supported()?setInterval(configure,3000):null;});
   window.addEventListener('message',event=>{
     if(event.source!==window)return;
-    if(event.data?.type==='free-rebuild-caption-pending-v1')pump();
+    if(['whatsapp','whatsapp-pure'].includes(config?.platform)&&!config.settings?.readOnlyInspection&&event.data?.type==='free-rebuild-status-blocked-v1'&&['chinese-prohibited','status-context-unavailable'].includes(event.data.code))ipcRenderer.send('free:chat:status-blocked',{pageToken:config.pageToken,configRevision:config.configRevision,code:event.data.code});
+    else if(['whatsapp','whatsapp-pure'].includes(config?.platform)&&!config.settings?.readOnlyInspection&&event.data?.type==='free-rebuild-status-attempt-v1')ipcRenderer.send('free:chat:status-attempt',{pageToken:config.pageToken,configRevision:config.configRevision});
+    else if(event.data?.type==='free-rebuild-caption-pending-v1')pump();
     else if(event.data?.type==='free-rebuild-caption-attempt-v1'){const signal=captionSignal(event.data);if(signal?.attemptId)ipcRenderer.send('free:chat:caption-attempt',signal);}
     else if(event.data?.type==='free-rebuild-caption-failed-v1'&&['caption-prepare-failed','caption-native-not-submitted','caption-native-uncertain'].includes(event.data.code)){const signal=captionSignal(event.data);if(signal)ipcRenderer.send('free:chat:blocked-send',{...signal,code:event.data.code});}
     else if(event.data?.type==='free-rebuild-caption-unavailable-v1'&&supported()){const conversationKey=config.conversationKey||'';ipcRenderer.send('free:chat:blocked-send',{pageToken:config.pageToken,conversationKey,conversationId:conversationKey.startsWith(config.platform+':')?conversationKey.slice(config.platform.length+1):'',code:'caption-protection-unavailable'});}
@@ -357,14 +412,15 @@ function reconcileTelegramZCaptionInMainWorld(command) {
     finally{if(activeRequest===capability)activeRequest=null;busy=false;}
   }
   for(const type of ['click','keydown'])window.addEventListener(type,event=>{
-    if(!event.isTrusted||!supported()||type==='keydown'&&(!['Enter',' '].includes(event.key)||event.isComposing||event.keyCode===229||event.repeat||event.shiftKey))return;
+    if(!event.isTrusted||!supported()||type==='keydown'&&(!['Enter',' '].includes(event.key)||event.isComposing||event.keyCode===229||event.repeat&&config.platform!=='telegram-z'||event.shiftKey))return;
+    if(config.platform==='telegram-z'&&type==='keydown'&&event.repeat&&!document.getElementById('caption-input-text')?.closest('.Modal.open'))return;
     configure();
     if(config.platform==='telegram-z'){
       const input=document.getElementById('caption-input-text'),root=input?.closest('.Modal.open'),wrapper=input?.nextElementSibling,button=wrapper?.querySelector('button'),menuItem=event.target?.closest?.('.CustomSendMenu_items .MenuItem'),menuSend=menuItem&&wrapper?.contains(menuItem);
       if(!root)return;
       if(type==='click'){if(!button?.contains(event.target)&&!menuSend)return;}
       else if(!menuSend&&(event.key!=='Enter'||!input.contains(event.target)&&(event.target?.tagName==='INPUT'||event.target?.tagName==='TEXTAREA'||event.target?.isContentEditable)))return;
-      let result;try{result=native('inspect',{keyboard:type==='keydown'&&!menuSend,modifier:event.ctrlKey||event.metaKey,busy});}catch{result={state:'blocked',error:'附件附言检查失败，未发送'};}
+      let result;try{result=native('inspect',{keyboard:type==='keydown'&&!menuSend,modifier:event.ctrlKey||event.metaKey,repeat:type==='keydown'&&event.repeat,busy});}catch{result={state:'blocked',error:'附件附言检查失败，未发送'};}
       if(result?.state==='bypass')return;
       event.preventDefault();event.stopImmediatePropagation();
       if(result?.state==='pending')void stageTelegramCaption(result,root);else captionNotice(root,result?.error||'附件页面尚未就绪，请稍后再发送');return;

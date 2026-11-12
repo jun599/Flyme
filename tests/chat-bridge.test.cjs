@@ -67,6 +67,7 @@ test('生产配置传递已验证的当前会话类型，语音仅附独立布�
   h.emit('ready',{pageToken:'public-contract-page'});
   const latest=()=>h.guest.findLast(item=>item.channel==='free:chat:config').payload;
   assert.equal(latest().conversationType,'private');assert.equal(latest().settings.voiceEnabled,true);assert.equal(latest().settings.voiceAuto,true);
+  assert.equal(latest().accountGroupTranslation,false);h.account.translation.group=true;h.bridge.configure(h.record);assert.equal(latest().accountGroupTranslation,true);h.account.translation.group=false;
   const textSettings=JSON.stringify(h.bridge.getSettings());
   h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'group'});assert.equal(latest().conversationType,'group');assert.equal(latest().contextOnly,true);
   h.emit('context',{conversationId:'peer-a',conversationKey:'conversation-a',conversationType:'unverified-kind'});assert.equal(latest().conversationType,'unknown');
@@ -304,7 +305,7 @@ test('含汉字或非中文源仍走服务，跳过规则不绕过取消与会�
 test('群组关闭、未知类型及不匹配会话都在宿主阻止API，显式私聊覆盖才恢复',async t=>{
   const h=harness(t);
   h.record.context.conversationType='group';
-  await assert.rejects(h.invoke(incoming('private text')),/群组/);
+  assert.deepEqual(await h.invoke(incoming('private text')),{code:-777,manual:'received',text:''});
   h.record.context.conversationType='unknown';
   await assert.rejects(h.invoke(incoming('private text')),/类型/);
   h.record.context.conversationType='private';
@@ -315,7 +316,7 @@ test('群组关闭、未知类型及不匹配会话都在宿主阻止API，显�
   assert.equal(h.calls.length,1);
   for(const kind of ['group','channel']) {
     h.record.context.conversationType=kind;
-    await assert.rejects(h.invoke(incoming('Known group with stale private override')),/群组/);
+    assert.deepEqual(await h.invoke(incoming('Known group with stale private override')),{code:-777,manual:'received',text:''});
     assert.throws(()=>h.bridge.contextPolicy(h.record,incoming('smart reply gate')),/群组/);
   }
   assert.equal(h.calls.length,1);
@@ -329,20 +330,42 @@ test('插入草稿只发fill命令，聊天变化后回执不得假成功',async
   const next=h.commands('fill-draft').at(-1);h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});h.ack(next);
   await assert.rejects(stale,/变化/);
 });
+test('动态提示使用独立账号作用域，不借用上一次聊天；严格验证来源和修订',t=>{
+  const h=harness(t);h.account.platform='whatsapp';h.account.translation.prohibitChinese=false;h.webContents.mainFrame.url='https://web.whatsapp.com/';
+  h.bridge.getTranslation=()=>({...h.account.translation,prohibitChinese:true});h.emit('ready',{pageToken:'public-status-page'});
+  const config=h.guest.filter(value=>value.channel==='free:chat:config').at(-1).payload;assert.equal(config.accountProhibitChinese,false,'聊天单独禁中文不能成为动态的账号总设置');
+  h.account.translation.prohibitChinese=true;h.bridge.configure(h.record);assert.equal(h.guest.filter(value=>value.channel==='free:chat:config').at(-1).payload.accountProhibitChinese,true);
+  h.record.context=null;
+  const payload={pageToken:h.record.pageToken,configRevision:h.record.chatConfigRevision,code:'chinese-prohibited'},before=h.host.length;
+  h.emit('status-blocked',payload);assert.equal(h.host.length,before+1);assert.equal(h.host.at(-1).stage,'status-blocked');assert.match(h.host.at(-1).error,/动态附言含汉字/);assert.equal(h.host.at(-1).conversationKey,undefined);
+  const malformed=[{...payload,code:'private-key'},{...payload,text:'private body'},{...payload,pageToken:'old-page'},{...payload,configRevision:payload.configRevision-1}];
+  for(const candidate of malformed)h.emit('status-blocked',candidate);
+  h.select('other');h.emit('status-blocked',payload);h.select(h.account.id);
+  h.account.isOff=true;h.emit('status-blocked',payload);h.account.isOff=false;
+  h.settings.readOnlyInspection=true;h.emit('status-blocked',payload);h.settings.readOnlyInspection=false;
+  h.emit('status-blocked',payload,{sender:h.webContents,senderFrame:{url:'https://web.whatsapp.com/'}});
+  h.webContents.mainFrame.url='https://private.invalid/';h.emit('status-blocked',payload);h.webContents.mainFrame.url='https://web.whatsapp.com/';
+  h.account.platform='telegram-k';h.emit('status-blocked',payload);h.account.platform='whatsapp';
+  assert.equal(h.host.length,before+1);assert.doesNotMatch(JSON.stringify(h.host),/private-key|private body/);
+  h.emit('status-attempt',{pageToken:payload.pageToken,configRevision:payload.configRevision});assert.equal(h.host.at(-1).stage,'status-attempt');
+  const count=h.host.length;h.emit('status-attempt',payload);assert.equal(h.host.length,count,'新的尝试不接受附带正文或错误码');
+});
+
 test('上下文回执必须明确采集范围、方向和上限，旧对象结果不可用于请求',async t=>{
   const h=harness(t);
   const get=()=>h.bridge.contextCommand(h.account.id,'get-context','','conversation-a');
   const context=get(),command=h.commands('get-context').at(-1);
   h.emit('command-result',{commandId:command.commandId,ok:true,messages:[{sender:'other',text:'public fixture'}],scope:'incoming-only',scopeReason:'Only explicit incoming markers'});
   assert.deepEqual(await context,{ok:true,messages:[{sender:'other',text:'public fixture'}],scope:'incoming-only',scopeReason:'Only explicit incoming markers'});
+  const long=get();h.emit('command-result',{commandId:h.commands('get-context').at(-1).commandId,ok:true,messages:[{sender:'other',text:'public '.repeat(500)}],scope:'both-sides'});assert.equal((await long).messages[0].text.length,3500);
   for(const payload of [
     {messages:[],scope:'guessed'},
     {messages:[{sender:'unknown',text:'x'}],scope:'both-sides'},
     {messages:[{sender:'self',text:'x'}],scope:'incoming-only'},
-    {messages:[{sender:'other',text:'x'.repeat(2001)}],scope:'both-sides'},
+    {messages:[{sender:'other',text:'x'.repeat(30001)}],scope:'both-sides'},
     {messages:Array.from({length:11},()=>({sender:'other',text:'x'})),scope:'both-sides'}
   ]) {
-    const invalid=get(),rejected=assert.rejects(invalid,/格式无效/);
+    const invalid=get(),rejected=assert.rejects(invalid,error=>error.code==='SMART_REPLY_CONTEXT_INVALID');
     h.emit('command-result',{commandId:h.commands('get-context').at(-1).commandId,ok:true,...payload});await rejected;
   }
   const stale=get(),rejected=assert.rejects(stale,/变化|失效/);
@@ -537,12 +560,31 @@ test('WA逐条原生消息跨selected/header元数据变更沿用一次来信请
 
 test('WA逐条原生来源保留群频道、旧消息、未知年龄、接收和己方开关语义',async t=>{
   const h=whatsappHarness(t);h.webContents.mainFrame.url='https://web.whatsapp.com/';h.record.context=null;
-  for(const peer of ['123-456@g.us','77777@newsletter'])await assert.rejects(h.invoke(nativeIncoming(h,'Public gated group '+peer,peer)),/群组/);assert.equal(h.calls.length,0);
+  for(const peer of ['123-456@g.us','77777@newsletter'])assert.deepEqual(await h.invoke(nativeIncoming(h,'Public gated group '+peer,peer)),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,0);
   assert.equal((await h.invoke(nativeIncoming(h,'Public old history',undefined,{timestamp:h.midnight/1000-1}))).manual,'old');
   assert.equal((await h.invoke(nativeIncoming(h,'Public unknown age',undefined,{timestamp:null}))).unknownAge,true);assert.equal(h.calls.length,0);
   h.account.translation.incoming=false;assert.equal((await h.invoke(nativeIncoming(h,'Public receive disabled'))).manual,'received');assert.equal(h.calls.length,0);
   h.account.translation.incoming=true;h.account.translation.outgoing=false;assert.equal((await h.invoke(nativeIncoming(h,'Public own disabled',undefined,{direction:'self'}))).manual,'manual');assert.equal(h.calls.length,0);
   h.account.translation.group=true;assert.equal((await h.invoke(nativeIncoming(h,'Public allowed group','123-456@g.us'))).text,'译文：Public allowed group');assert.equal(h.calls.length,1);
+});
+test('群策略停用沿received隐藏且早于缓存历史retry，私聊source不被当前群上下文阻断',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
+    const h=whatsappHarness(t,platform,async()=>{throw new Error('HTTP 429 public service failure');});h.webContents.mainFrame.url='https://web.whatsapp.com/';
+    h.record.context={conversationId:'123-456@g.us',conversationKey:platform+':123-456@g.us',conversationType:'group'};
+    h.bridge.translateOverride=()=>{throw new Error('A policy-disabled explicit override must not call a service');};
+    await h.bridge.translationCache.setAsync('en','zh','Public policy cached','Public retained cached translation');
+    for(const peer of ['123-456@g.us','77777@newsletter'])for(const history of [false,true])for(const retry of [false,true])for(const direction of ['incoming','self']){
+      h.settings.historyTranslation=history;
+      const payload=nativeIncoming(h,'Public policy cached',peer,{direction,retry,timestamp:h.midnight/1000-1,...(retry?{actionSwitchType:'google'}:{})});
+      assert.deepEqual(await h.invoke(payload),{code:-777,manual:'received',text:''});
+    }
+    assert.equal(h.calls.length,0);assert.equal(h.bridge.translationCache.get('en','zh','Public policy cached'),'Public retained cached translation');
+    await assert.rejects(h.invoke(nativeIncoming(h,'Public private source still reaches service')),/HTTP 429/);assert.equal(h.calls.length,1);
+    h.account.translation.group=true;
+    await assert.rejects(h.invoke(nativeIncoming(h,'Public group real failure','123-456@g.us')),/HTTP 429/);assert.equal(h.calls.length,2);
+    h.account.translation.incoming=false;
+    assert.deepEqual(await h.invoke(nativeIncoming(h,'Public account disabled group','123-456@g.us',{retry:true})),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,2);
+  });
 });
 test('已证PN/LID展示来源在header双向变化时沿用现存对象配置，实际请求语言稳定',async t=>{
   const source=require('node:fs').readFileSync(require.resolve('../src/chat-preload.cjs'),'utf8'),begin=source.indexOf('function whatsappMessageSourceId('),end=source.indexOf('\nfunction detectContext()',begin),selector=source.slice(begin,end),vm=require('node:vm');
@@ -648,7 +690,7 @@ test('己方星标不受关闭发送的暂停，接收关闭隐藏缓存且保�
   assert.deepEqual(await h.invoke({...starred,text:'Receive off starred'}),{code:-777,manual:'received',text:''});
   assert.deepEqual(await h.invoke(starred),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,1,'关闭后不展示已命中缓存');
   h.account.translation.incoming=true;assert.deepEqual(await h.invoke(starred),{text:'译文：Starred self'});assert.equal(h.calls.length,1,'重开复用缓存无需API');h.account.translation.incoming=false;
-  h.record.context.conversationType='group';await assert.rejects(h.invoke(starred),/群组/);
+   h.record.context.conversationType='group';assert.deepEqual(await h.invoke(starred),{code:-777,manual:'received',text:''});
   h.record.context.conversationType='private';h.settings.readOnlyInspection=true;await assert.rejects(h.invoke(starred),/只读/);assert.equal(h.calls.length,1);
   });
 });
@@ -688,7 +730,7 @@ test('真实手动重试不能越过总关闭；开启时可绕过缓存/发送�
 test('手动重译不能绕过页面、群聊、未知类型或只读检查边界',async t=>{
   const h=whatsappHarness(t);
   await assert.rejects(h.invoke(h.message('Stale page',{pageToken:'old-page',retry:true})),/页面/);
-  h.record.context.conversationType='group';await assert.rejects(h.invoke(h.message('Group text',{retry:true})),/群组/);
+  h.record.context.conversationType='group';assert.deepEqual(await h.invoke(h.message('Group text',{retry:true})),{code:-777,manual:'received',text:''});assert.throws(()=>h.bridge.contextPolicy(h.record,h.message('Group send text')),error=>error.code==='GROUP_TRANSLATION_DISABLED');
   h.record.context.conversationType='unknown';await assert.rejects(h.invoke(h.message('Unknown text',{retry:true})),/类型/);
   h.record.context.conversationType='private';h.settings.readOnlyInspection=true;
   for(const retry of [true,false])await assert.rejects(h.invoke(h.message('Readonly text',{retry})),/只读/);
@@ -968,7 +1010,7 @@ test('跨星标来源组策略及进行中配置变化仍阻断，后台展示�
   const wait=deferred(),h=harness(t,()=>wait.promise);h.account.platform='whatsapp-pure';h.webContents.mainFrame.url='https://web.whatsapp.com/';h.emit('ready',{pageToken:'starred-unit-page'});
   const payload={pageToken:'starred-unit-page',direction:'self',text:'Public star',star:true,sourceConversationId:'15550000000@lid',sourceConversationKey:'whatsapp-pure:15550000000@lid',sourceConversationType:'private'};
   h.record.context={conversationId:'',conversationKey:'',conversationType:'unknown'};
-  await assert.rejects(h.invoke({...payload,sourceConversationId:'123-456@g.us',sourceConversationKey:'whatsapp-pure:123-456@g.us',sourceConversationType:'group'}),/群组/);
+  assert.deepEqual(await h.invoke({...payload,sourceConversationId:'123-456@g.us',sourceConversationKey:'whatsapp-pure:123-456@g.us',sourceConversationType:'group'}),{code:-777,manual:'received',text:''});
   const operation=h.invoke(payload),rejection=assert.rejects(operation,/配置|变化|取消/);await new Promise(setImmediate);h.bridge.update();wait.resolve({text:'Late text'});await rejection;
   assert.equal(h.bridge.translationCache.get('en','zh','Public star'),undefined);
   await assert.rejects(h.bridge.prepare(h.record,{pageToken:h.record.pageToken,text:'不能从星标页发送',draftId:'star-send',conversationId:'',conversationKey:''}),/可识别/);assert.equal(h.commands('send').length,0);
@@ -999,6 +1041,20 @@ test('附言服务具体失败同时送达现有桌面错误提示，不吞错�
   const notice=h.host.find(value=>value.stage==='blocked'&&value.code==='caption-failed');
   assert.equal(notice.accountId,h.account.id);assert.match(notice.error,/Public service 429; try later/);
   assert.equal(h.commands('send').length,0);assert.equal(h.bridge.captionRequests.size,0);
+});
+
+test('群频道附言停用翻译按原文返回且独立禁中文，四平台身份仍严格验证',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const kind of ['group','channel'])for(const outgoing of [false,true])for(const prohibitChinese of [false,true])await t.test(`${platform}/${kind}/${outgoing}/${prohibitChinese}`,async t=>{
+    const h=harness(t,async()=>{throw Error('Disabled group captions must not call an API');});captionPayload(h);
+    const wa=platform.startsWith('whatsapp'),peer=wa?(kind==='group'?'123-456@g.us':'77777@newsletter'):'-1001';
+    h.account.platform=platform;Object.assign(h.account.translation,{outgoing,group:false,prohibitChinese});h.webContents.mainFrame.url=wa?'https://web.whatsapp.com/':'https://web.telegram.org/'+(platform==='telegram-k'?'k':'a')+'/';
+    h.record.context={conversationId:peer,conversationKey:platform+':'+peer,conversationType:kind};
+    const payload={pageToken:h.record.pageToken,configRevision:h.record.chatConfigRevision,requestId:'public-group-caption',conversationId:peer,conversationKey:platform+':'+peer,conversationType:kind,text:'公开附言'};
+    if(prohibitChinese)await assert.rejects(h.caption(payload),/汉字/);else assert.deepEqual(await h.caption(payload),{text:payload.text,translated:false,skipped:true});
+    assert.deepEqual(await h.caption({...payload,text:'Public unchanged caption'}),{text:'Public unchanged caption',translated:false,skipped:true});
+    await assert.rejects(h.caption({...payload,pageToken:'wrong-page'}),/页面|配置/);await assert.rejects(h.caption({...payload,conversationType:'unknown'}),/目标/);
+    assert.equal(h.calls.length,0);assert.equal(h.commands('send').length,0);assert.equal(h.bridge.captionRequests.size,0);
+  });
 });
 
 test('附件附言handler固定来源及有限能力，译后返回不向平台发任何send命令',async t=>{

@@ -259,7 +259,7 @@ test('账号基准、对象差异、同平台共享字体依次覆盖并隔离�
 test('账号收发方向是总闸门：对象开启不能越过账号关闭，对象关闭仍独立生效且其他继承不变',()=>isolated(store=>{
   const pairs=[[false,false],[false,true],[true,false],[true,true]];
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
-    const id=add(store,platform,'Public master gate',{translation:{from:'en',to:'zh',outgoingTo:'en',provider:'default',model:'account-model',prohibitChinese:false}});
+    const id=add(store,platform,'Public master gate',{translation:{from:'en',to:'zh',outgoingTo:'en',provider:'default',model:'account-model',prohibitChinese:false,group:true}});
     store.saveSharedStyle({platform,fontSize:22,fontColor:'#123456'});
     for(const [incoming,outgoing]of pairs)for(const [peerIncoming,peerOutgoing]of pairs){
       store.saveAccount({id,translation:{incoming,outgoing}});
@@ -269,6 +269,23 @@ test('账号收发方向是总闸门：对象开启不能越过账号关闭，�
       assert.deepEqual({from:effective.from,to:effective.to,outgoingTo:effective.outgoingTo,provider:effective.provider,model:effective.model,prohibitChinese:effective.prohibitChinese,group:effective.group,fontSize:effective.fontSize,fontColor:effective.fontColor},{from:'fr',to:'es',outgoingTo:'ja',provider:'google',model:'peer-model',prohibitChinese:true,group:true,fontSize:22,fontColor:'#123456'});
       assert.deepEqual([store.effectiveTranslation(id).incoming,store.effectiveTranslation(id).outgoing],[incoming,outgoing]);
       assert.equal(fs.readFileSync(store.file,'utf8'),before,'读取有效配置不迁移或写盘');
+    }
+  }
+}));
+
+test('账号群频道是总闸：对象不能越过账号关闭，私聊方向不受group影响且重开保留偏好',()=>isolated(store=>{
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+    const id=add(store,platform,'Public group gate');
+    for(const enabled of [false,true])for(const group of [false,true])for(const override of [undefined,false,true]){
+      const peer='public-group-'+enabled+'-'+group+'-'+override;
+      store.saveAccount({id,translation:{incoming:enabled,outgoing:enabled,group}});
+      store.saveConversationTranslation({id,conversationId:peer,kind:'group',translation:{incoming:true,outgoing:true,...(override===undefined?{}:{group:override})}});
+      store.saveConversationTranslation({id,conversationId:'public-private',kind:'private',translation:{incoming:true,outgoing:true,group:true}});
+      const before=fs.readFileSync(store.file,'utf8'),preferences=structuredClone(store.state.accounts.find(account=>account.id===id).chatSettings),effective=store.effectiveTranslation(id,peer);
+      assert.equal(effective.group,group&&(override??group));assert.equal(effective.incoming,enabled);assert.equal(effective.outgoing,enabled);
+      assert.equal(store.effectiveTranslation(id,'public-private').incoming,enabled,'群开关不能关闭私聊方向');
+      assert.equal(store.effectiveTranslation(id).group,group);assert.equal(fs.readFileSync(store.file,'utf8'),before);
+      const restored=new Store(store.file);assert.deepEqual(restored.state.accounts.find(account=>account.id===id).chatSettings,preferences);assert.equal(restored.effectiveTranslation(id,peer).group,effective.group);
     }
   }
 }));

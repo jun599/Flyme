@@ -18,6 +18,20 @@ test('翻译诊断保留HTTP、内部超时和网络分类，不落盘自由错�
   assert.equal(code(Object.assign(Error('public-private-value'),{code:'ECONNREFUSED'})),'ECONNREFUSED');
   assert.equal(code(Error('public-private-value https://private.invalid?key=private-key')),'UNAVAILABLE');
 });
+test('智能回复上下文未就绪诊断用固定短码落盘，公开错误码不变且不放宽日志限制',t=>{
+  const input=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8'),start=input.indexOf('function diagnosticErrorCode('),end=input.indexOf('\n}',start)+2;
+  const failure={code:'SMART_REPLY_CONTEXT_UNAVAILABLE',message:'public-private-context https://private.invalid?key=private-key'};
+  const code=vm.runInNewContext(input.slice(start,end)+'\ndiagnosticErrorCode(failure)',{failure});
+  assert.equal(code,'SMART_REPLY_NO_CONTEXT');assert.equal(failure.code,'SMART_REPLY_CONTEXT_UNAVAILABLE');
+  const path=require('node:path'),base=path.resolve(__dirname,'../output/tests');fs.mkdirSync(base,{recursive:true});
+  const dir=fs.mkdtempSync(path.join(base,'smart-reply-log-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const logger=new(require('../src/diagnostics.cjs').LocalDiagnostics)(dir);
+  assert.equal(logger.record('warn','smart-reply-failed','public-account',code),true);
+  assert.equal(logger.recent.at(-1).code,'SMART_REPLY_NO_CONTEXT');
+  assert.equal(logger.record('warn','smart-reply-failed','public-account','X'.repeat(31)),true);
+  assert.equal(logger.recent.at(-1).code,'UNAVAILABLE');
+  assert.doesNotMatch(fs.readFileSync(path.join(logger.directory,'main.log'),'utf8'),/public-private|private.invalid|private-key/);
+});
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 
 function clipboardPermissionHarness(){
@@ -339,7 +353,7 @@ test('代理配置失败销毁半建view而保留错误，不破坏后来替换�
     const views=new Map(),viewPromises=new Map(),closed=[],released=[];
     const replacement={id:'fixture',view:{webContents:{isDestroyed:()=>false,close:()=>closed.push('replacement')}}};
     const account={id:'fixture',proxy:{enabled:false}},ses={setPermissionCheckHandler(){},setPermissionRequestHandler(){}};
-    const scope={PLATFORMS:require('../src/core.cjs').PLATFORMS,quitting:false,win:{isDestroyed:()=>false},views,viewPromises,viewOperations:new Map(),nativeUnread:new Map(),viewCreationErrors:new Map(),backgroundViews:null,reportView(){},dismissMessageNotice(){},currentView:null,chatBridge:{drop(){}},contactBridge:{register(){}},activityBridge:null,voiceBridge:null,mediaLocalSync:null,telegramLocalization:null,contactExportBridge:{register(){}},proxyRouter:{release:async value=>released.push(value)},session:{fromPartition:()=>ses},accountById:()=>account,store:{state:{settings:{spellcheck:false}}},path:require('node:path'),__dirname:'fixture-src',detachView(){},
+    const scope={PLATFORMS:require('../src/core.cjs').PLATFORMS,quitting:false,win:{isDestroyed:()=>false},views,viewPromises,viewOperations:new Map(),nativeUnread:new Map(),viewCreationErrors:new Map(),backgroundViews:null,reportView(){},dismissMessageNotice(){},currentView:null,chatBridge:{drop(){}},contactBridge:{register(){}},activityBridge:null,voiceBridge:null,messageJobs:null,mediaLocalSync:null,telegramLocalization:null,contactExportBridge:{register(){}},proxyRouter:{release:async value=>released.push(value)},session:{fromPartition:()=>ses},accountById:()=>account,store:{state:{settings:{spellcheck:false}}},path:require('node:path'),__dirname:'fixture-src',detachView(){},
       WebContentsView:class{constructor(){this.webContents={once(){},isDestroyed:()=>false,close:()=>closed.push('failed')};}},
       configureProxy:async()=>{if(replaced)views.set(account.id,replacement);throw new Error('fixture proxy configuration failed');}
     };

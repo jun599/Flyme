@@ -189,12 +189,14 @@ test('语音独立配置立即停用、停止轮询；旧文字payload不能复�
   assert.ok(h.controls().button);const fresh=h.addVoice();for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/公开译文/);
 });
 
-test('自动语音失败不循环请求，手动重试保持显式；关闭文字自动翻译只停auto不禁manual',async t=>{
+test('自动语音失败不循环请求，手动重试保持显式；总闸关闭移除语音入口和旧按钮能力',async t=>{
   let fail=true;const h=uiFixture(t,'whatsapp',{invoke:async()=>{if(fail)throw Error('Public ASR unavailable');return{transcript:'Public retry',text:'公开重试',cacheSaved:true};}}),fresh=h.addVoice();
   for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/Public ASR unavailable/);
   for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(x=>x.name==='free:voice:transcribe').length,1);
   fail=false;h.click(h.controls(fresh.row).button);for(let i=0;i<8;i++)await h.tick();assert.match(h.controls(fresh.row).output.textContent,/公开重试/);assert.equal(h.invoked.at(-1).payload.automatic,undefined);
-  h.emit('free:chat:config',{...h.config,configRevision:2,translation:{...h.config.translation,incoming:false}});const next=h.addVoice();for(let i=0;i<5;i++)await h.tick();const before=h.invoked.length;
+  const old=h.controls(fresh.row);h.emit('free:chat:config',{...h.config,configRevision:2,translation:{...h.config.translation,incoming:false}});const next=h.addVoice();for(let i=0;i<5;i++)await h.tick();const before=h.invoked.length;
+  assert.equal(h.controls(next.row).button,undefined);assert.equal(old.wrapper.isConnected,false);h.click(old.button);for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,before);
+  h.emit('free:chat:config',{...h.config,configRevision:3});for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,before,'关闭期间挂载语音在重开后仍是历史，不自动上传');
   h.click(h.controls(next.row).button);for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.length,before+2);assert.equal(h.invoked.at(-1).payload.automatic,undefined);
 });
 
@@ -242,12 +244,22 @@ test('只改音频服务而开关未变也建立新语音配置代次，取消�
   assert.equal(h.invoked.filter(x=>x.name==='free:voice:begin').length,1);assert.equal(h.controls(first.row).output.textContent,'');assert.equal(h.controls(second.row).output.textContent,'');
 });
 
-test('自动语音要求生产配置明确会话类型，缺少或unknown时保持手动，不用后缀猜测',async t=>{
+test('消息语音要求生产配置明确会话类型，缺少或unknown时隐藏入口，不用后缀猜测',async t=>{
   for(const conversationType of [undefined,'unknown']){
     const h=uiFixture(t);h.emit('free:chat:config',{...h.config,configRevision:2,conversationType});const fresh=h.addVoice();
-    for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,0);assert.equal(h.controls(fresh.row).button.disabled,false);
-    h.click(h.controls(fresh.row).button);for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.at(-1).payload.automatic,undefined);
+    for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,0);assert.equal(h.controls(fresh.row).button,undefined);assert.equal(h.row.children.length,0);
   }
+});
+
+test('生产语音callback群总闸关闭隐藏历史按钮，停用在途提取并拒绝旧结果显示',async t=>{
+  for(const kind of ['private','group','channel'])for(const incoming of [false,true])for(const group of [false,true])await t.test(`${kind}/${incoming}/${group}`,async t=>{
+    const h=uiFixture(t),old=h.controls(),config={...h.config,configRevision:2,conversationType:kind,accountGroupTranslation:group,translation:{...h.config.translation,incoming,group}};
+    h.emit('free:chat:config',config);await h.tick();const allowed=incoming&&(kind==='private'||group);
+    assert.equal(!!h.controls().button,allowed);if(!allowed){h.click(old.button);await h.tick();assert.equal(h.invoked.length,0);assert.equal(old.wrapper.isConnected,false);}
+  });
+  const master=uiFixture(t);master.emit('free:chat:config',{...master.config,configRevision:2,conversationType:'group',accountGroupTranslation:false,translation:{...master.config.translation,group:true}});await master.tick();assert.equal(master.row.children.length,0);assert.equal(master.invoked.length,0,'账号群总闸不能被聊天group=true绕过');
+  let release;const h=uiFixture(t,'whatsapp',{invoke:()=>new Promise(resolve=>release=resolve)}),control=h.controls();h.click(control.button);for(let i=0;i<5;i++)await h.tick();assert.equal(h.invoked.length,2);
+  h.emit('free:chat:config',{...h.config,configRevision:2,translation:{...h.config.translation,incoming:false}});release({transcript:'Public old transcript',text:'Public late result'});for(let i=0;i<5;i++)await h.tick();assert.equal(h.row.children.length,0);assert.equal(control.wrapper.isConnected,false);assert.ok(h.sent.some(value=>value.name==='free:voice:cancel'));
 });
 
 test('TGK文字先出现的较高ID不吞掉随后挂载的较低ID新语音，初始历史边界保持固定',()=>{

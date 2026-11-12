@@ -21,7 +21,17 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   const statusNames={paused:'已暂停',waiting:'等待执行',waitSending:'正在提交',complete:'已完成',stopped:'已停止',outTime:'已过期',blocked:'等待处理',sending:'提交中',fail:'失败，未提交',uncertain:'提交结果未明'};
   const reasonNames={'binding-changed':'账号或登录身份已变化','binding-unavailable':'请打开原账号并检查登录和发送接口','media-not-supported':'附件格式暂不支持发送或缺少本地资产，请编辑任务移除或更换附件','uncertain-submission':'请先在原站核对提交结果','native-submit-result-uncertain':'原站提交结果未明','native-text-send-unavailable':'当前网站发送接口尚未确认','target-not-in-confirmed-collection':'目标不在已确认的可发送会话中','telegram-owner-contract-unconfirmed':'Telegram K 登录身份接口尚未确认','login-owner-unconfirmed':'尚未确认登录账号，请检查原窗口','login-owner-changed':'原窗口已切换登录账号，请重新核对任务','login-session-changed':'原窗口的登录会话已变化，请重新核对目标','native-contract-unavailable':'当前网站接口未匹配，尚未执行发送','target-send-forbidden':'原站不允许向此目标发送消息','native-text-kind-unconfirmed':'该文字会触发原站特殊消息类型，本任务暂不提交','native-preparation-failed':'发送前核对失败，尚未提交','native-preparation-unconfirmed':'发送前核对未获确认，尚未提交','native-submit-pending':'原网页仍在处理上一次提交，请等待并核对结果','prepared-operation-unavailable':'本次发送准备已失效，请重新核对','cancelled-before-submit':'已取消，尚未提交','target-normalization-required':'旧任务的目标格式需要重新保存核对，尚未提交','media-unsupported':'附件格式暂不支持发送或缺少本地资产，请编辑任务移除或更换附件','target-reference-changed':'原号码对应的账号已变化，未提交','invalid-target-reference':'目标号码来源无效，未提交','native-target-binding-unavailable':'原站未能确认目标身份，未提交','target-requires-payment':'该目标需要额外付费，本任务未提交','target-contact-restricted':'原站限制联系此目标，本任务未提交','native-contact-requirement-unconfirmed':'原站联系条件未能确认，未提交','submission-phase-unconfirmed':'提交阶段未获确认，请核对原站结果'};
   reasonNames['chinese-prohibited']='含汉字，已按禁止发中文设置阻止；修改内容或关闭该开关';
-  Object.assign(reasonNames,{'native-media-contract-unavailable':'当前网站媒体接口未匹配，尚未提交','media-format-unavailable':'该附件格式暂不支持原生发送','media-progress-storage-unavailable':'附件回执存储不可用，尚未提交','media-progress-storage-failed':'附件回执保存失败，后续附件已停止','media-transfer-failed':'附件传输未完成，请先核对已记录的提交结果','native-media-result-uncertain':'原站附件提交结果未明，请先核对','native-media-result-unconfirmed':'原站附件回执未匹配，请先核对','media-digest-unconfirmed':'附件内容校验失败，尚未提交','media-decode-unavailable':'附件无法解码，尚未提交','native-target-resolver-unavailable':'当前网站号码解析接口未匹配，未提交'});
+  reasonNames['account-view-unavailable']='原账号页面已关闭或失效，任务已暂停；已提交部分请核对回执';
+  Object.assign(reasonNames,{'native-media-contract-unavailable':'当前网站媒体接口未匹配，后续附件已停止','media-format-unavailable':'该附件格式暂不支持原生发送','media-progress-storage-unavailable':'附件回执存储不可用，后续附件已停止，请核对已记录的提交结果','media-progress-storage-failed':'附件回执保存失败，后续附件已停止','media-transfer-failed':'附件传输未完成，请先核对已记录的提交结果','native-media-result-uncertain':'原站附件提交结果未明，请先核对','native-media-result-unconfirmed':'原站附件回执未匹配，请先核对','media-digest-unconfirmed':'附件内容校验失败，后续附件已停止','media-decode-unavailable':'附件无法解码，后续附件已停止，请更换可正常打开的图片或视频','media-metadata-unconfirmed':'附件尺寸或时长未确认，后续附件已停止，请更换附件','native-media-upload-unconfirmed':'原站未确认附件上传类型或数据，后续附件已停止','native-media-preparation-unconfirmed':'原站未确认附件准备结果，后续附件已停止','native-media-preparation-failed':'原站附件准备失败，后续附件已停止','native-target-resolver-unavailable':'当前网站号码解析接口未匹配，未提交'});
+  const memberReason=member=>{
+    const known=member.mediaResults?.some(value=>value.status==='submitted');
+    const reason=known&&member.reasonCode==='cancelled-before-submit'?'后续附件已取消':reasonNames[member.reasonCode]||member.reasonCode||'';
+    return known&&['fail','uncertain'].includes(member.status)?reason+'；已有部分附件提交，请核对逐项回执，勿整批重发':reason;
+  };
+  const importFailureReason=value=>{
+    const message=String(value?.message||value),known=['请从文件管理器拖入本地图片或视频','请拖入本地图片或视频文件','该附件格式暂不支持发送；请选择 PNG/JPEG/GIF/WebP 图片或 MP4/MOV/WebM 视频','媒体内容与文件类型不符或格式不受支持','单个媒体文件须为1字节至100MiB','媒体文件超过100MiB','媒体列表不能超过50项（当前本地实现限制）','媒体源文件在读取前发生变化','媒体源文件在导入时发生变化，请重新选择','媒体文件缺失','媒体文件名无效','媒体文件不是安全的自有普通文件','媒体资产不能超过100000项，请先清理无引用资产'];
+    return known.find(reason=>message===reason||message.endsWith(': '+reason))||'媒体文件导入失败，请检查格式、大小和读取权限';
+  };
   function memberRecord(job,member,runtime){
     const results=Array.isArray(member.mediaResults)?member.mediaResults:[],known=results.some(value=>value.status==='submitted');
     const receipts=results.map(value=>{
@@ -29,7 +39,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       const sync={pending:'；回执时网页显示同步待确认',failed:'；网页显示同步失败，请到原站核对，勿重复发送',blocked:'；网页显示同步未开始，请到原站核对',applied:''}[value.localUpdateState]||'';
       return name+' · '+status+sync;
     }).join('\n');
-    return `<div>${html(member.uid)} · ${html(statusNames[member.status]||member.status)} ${html(reasonNames[member.reasonCode]||member.reasonCode||'')}${member.status==='fail'&&member.submitted===false&&!known&&!runtime?.activeAccountIds?.includes(job.accountId)?`<button data-job-retry-failed="${html(job.id)}" data-uid="${html(member.uid)}">重试（未提交）</button>`:''}${member.status==='uncertain'?`<select data-resolve-job="${html(job.id)}" data-uid="${html(member.uid)}"><option value="">请先核对原站结果</option><option value="submitted">已确认提交</option><option value="not-submitted"${known?' disabled':''}>已确认未提交</option></select>${known?'<span class="subtle">已有附件确认提交，不能将整批标为未提交重发。</span>':''}`:''}${receipts?`<pre class="message-job-media-results subtle">${html(receipts)}</pre>`:''}</div>`;
+    return `<div>${html(member.uid)} · ${html(statusNames[member.status]||member.status)} ${html(memberReason(member))}${member.status==='fail'&&member.submitted===false&&!known&&!runtime?.activeAccountIds?.includes(job.accountId)?`<button data-job-retry-failed="${html(job.id)}" data-uid="${html(member.uid)}">重试（未提交）</button>`:''}${member.status==='uncertain'?`<select data-resolve-job="${html(job.id)}" data-uid="${html(member.uid)}"><option value="">请先核对原站结果</option><option value="submitted">已确认提交</option><option value="not-submitted"${known?' disabled':''}>已确认未提交</option></select>${known?'<span class="subtle">已有附件确认提交，不能将整批标为未提交重发。</span>':''}`:''}${receipts?`<pre class="message-job-media-results subtle">${html(receipts)}</pre>`:''}</div>`;
   }
   const targetList=type=>(targets.targets||[]).filter(value=>value.kind===type).map(value=>`<label><input type="checkbox" data-job-target value="${html(value.uid)}"> ${html(value.name)}</label>`).join('')||'<p class="subtle">暂无已加载对象</p>';
   if(!ownsLoading())return;
@@ -40,7 +50,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     <div class="message-job-targets"><fieldset><legend>全部联系人 <label><input type="checkbox" data-all-targets="contact"> 全选</label></legend><div data-target-kind="contact">${targetList('contact')}</div></fieldset><fieldset><legend>全部群组 <label><input type="checkbox" data-all-targets="group"> 全选</label></legend><div data-target-kind="group">${targetList('group')}</div></fieldset></div>
     <label>手动输入对象（一行一个）<textarea name="manualInput" rows="3" placeholder="国家代码不可省略；未加载对象的发送会明确失败"></textarea></label>
     <div id="job-message-list"><label>消息内容 1<textarea data-job-text rows="3" maxlength="12000"></textarea></label></div><button type="button" id="job-add-text" class="button secondary">添加消息内容</button>
-    <fieldset id="job-media-dropzone" class="message-job-media"><legend>消息－媒体（图片或者视频）</legend><p class="message-job-media-drop-hint">把图片或视频拖到这里，也可点击添加；支持一次拖入多项。</p><div id="job-media-list" class="message-job-media-list"></div><button type="button" id="job-add-media" class="button secondary">＋ 添加媒体</button><p id="job-media-state" class="subtle" role="status"></p><p class="subtle">最多 50 项，单项不超过 100MiB；文本和媒体至少填写一项。可发送 PNG/JPEG/GIF/WebP、MP4/MOV/WebM。</p></fieldset>
+    <fieldset id="job-media-dropzone" class="message-job-media"><legend>消息－媒体（图片或者视频）</legend><p class="message-job-media-drop-hint">把图片或视频拖到这里，也可点击添加；支持一次拖入多项。</p><div id="job-media-list" class="message-job-media-list"></div><button type="button" id="job-add-media" class="button secondary">＋ 添加媒体</button><p id="job-media-state" class="subtle" role="status"></p><p class="subtle">任务附件本地上限：最多 50 项，单项不超过 100MiB；文本和媒体至少填写一项。支持导入 PNG/JPEG/GIF/WebP、MP4（含 M4V）/MOV/WebM；实际发送仍需原站接口与文件解码支持。</p></fieldset>
     <p class="subtle">每个对象随机选择一条消息。WhatsApp 媒体逐项提交，普通群发附言加在首项、定时任务加在末项。Telegram 普通图片与视频每组最多 10 项；含 GIF 动画时整批逐项发送。附言仅加在首项。保存后须明确开始。原站受理不代表送达，部分已提交时不能整批重发。</p>
     <div class="message-job-fields"><label>最小间隔（秒）<input name="stepMin" type="number" min="0" max="86400" value="${kind==='cron'?5:10}" required></label><label>最大间隔（秒）<input name="stepMax" type="number" min="0" max="86400" value="${kind==='cron'?15:20}" required></label>
     <label data-cron-field>发送方式<select name="sendType"><option value="immediately" ${kind==='broadcast'?'selected':''}>立即</option><option value="scheduled" ${kind==='cron'?'selected':''}>定时</option></select></label><label data-cron-field>周期<select name="dailySend"><option value="once">指定日期</option><option value="everyDay">每日</option></select></label>
@@ -236,7 +246,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       const blocker=blockers.get(job.accountId),accountActive=!!value.runtime.activeAccountIds?.includes(job.accountId),action=jobActions.get(job.id),actionKey=JSON.stringify([action?.pending,action?.error,action?.text]);
       if(row.job===job&&row.blocker===blocker&&row.accountActive===accountActive&&row.halted===value.runtime.halted&&row.open===row.details.open&&row.actionKey===actionKey){if(list.children[index]!==row.node)list.insertBefore(row.node,list.children[index]||null);return;}
       Object.assign(row,{job,blocker,accountActive,halted:value.runtime.halted,open:row.details.open,actionKey});
-      const {submitted,failed,uncertain,firstIssue}=jobStats(job),issue=firstIssue?(reasonNames[firstIssue.reasonCode]||firstIssue.reasonCode||'未记录具体原因，请核对执行记录'):'';
+      const {submitted,failed,uncertain,firstIssue}=jobStats(job),issue=firstIssue?(memberReason(firstIssue)||'未记录具体原因，请核对执行记录'):'';
       const interval=Number.isFinite(job.stepMin)&&Number.isFinite(job.stepMax)?` · 间隔 ${job.stepMin===job.stepMax?job.stepMin:job.stepMin+'–'+job.stepMax} 秒`:'';
       const markup=`<strong>${html(job.title||'未命名任务')}</strong> <span>${html(accounts.find(value=>value.id===job.accountId)?.name||'原账号已移除')}</span><span> ${html(job.status==='complete'?'执行结束':statusNames[job.status]||job.status)} · 已提交 ${submitted}/${job.members.length}${failed?' · 失败 '+failed:''}${uncertain?' · 结果未明 '+uncertain:''}</span><p class="subtle">${html(new Date(job.execTime).toLocaleString())} · ${job.dailySend==='everyDay'?'每日':'一次'}${html(interval)} · ${html(reasonNames[job.reasonCode]||job.reasonCode||'')}</p>${issue?`<p class="inline-error" role="status">${html(issue)}</p>`:''}`;
       if(row.markup!==markup){row.summary.innerHTML=markup;row.markup=markup;}
@@ -327,9 +337,16 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     context.busy=true;updateEditingUI();clearError();
     try{
       if(!await ensureMedia(context)||!mediaCurrent(context))return;
-      for(const file of files||[null]){
+      const selected=files||[null],initialCount=context.mediaList.length;
+      for(const [index,file]of selected.entries()){
         if(!mediaCurrent(context))return;
-        const next=file?await window.free.addDroppedTaskMedia(context.draftId,file):await invoke('addTaskMedia',{draftId:context.draftId});
+        let next;
+        try{next=file?await window.free.addDroppedTaskMedia(context.draftId,file):await invoke('addTaskMedia',{draftId:context.draftId});}
+        catch(cause){
+          const reason=importFailureReason(cause);
+          if(!files)throw new Error(reason,{cause});
+          throw new Error(`导入第 ${index+1} 项失败：${reason}。本次已导入 ${context.mediaList.length-initialCount} 项，后续 ${selected.length-index-1} 项未导入；原有和已导入的附件保留。`,{cause});
+        }
         if(!mediaCurrent(context))return;
         if(next.draftId!==context.draftId||!Array.isArray(next.mediaList))throw new Error('媒体草稿响应无效');
         context.mediaList=next.mediaList.map(item=>({...item}));

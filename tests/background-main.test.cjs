@@ -12,12 +12,22 @@ function harness(platform='custom'){
   const scope={quitting:false,performance,messageJobMetrics:{record(){}},win:{isDestroyed:()=>false},views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),backgroundViews:null,currentView:null,bounds:null,dismissMessageNotice(){},
     store:{state:{accounts:[account],settings:{spellcheck:false}}},accountById:id=>{assert.equal(id,account.id);return account;},session:{fromPartition:()=>{effects.fromPartition++;return ses;}},WebContentsView:class{constructor(options){effects.constructView++;this.options=options;this.webContents=new Contents();records.push(this);}setBounds(){}},
     path:require('node:path'),__dirname:'public-source',PLATFORMS,assertAccountPlatformAvailable,configureProxy:()=>{effects.configureProxy++;return proxy.promise;},reportView(){},showError:error=>events.push({error:error.message}),sendState:()=>events.push({state:true,open:scope.views.has(account.id),error:scope.viewCreationErrors.get(account.id)||''}),
-    recordDiagnostic:(level,event,id,code)=>events.push({level,event,id,code}),diagnosticErrorCode:e=>e.code||'UNAVAILABLE',nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,mediaLocalSync:null,telegramLocalization:null,
+    recordDiagnostic:(level,event,id,code)=>events.push({level,event,id,code}),diagnosticErrorCode:e=>e.code||'UNAVAILABLE',nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,messageJobs:null,mediaLocalSync:null,telegramLocalization:null,
     proxyRouter:{release:async()=>{effects.release++;}},detachView(){},require,DEMO:'file:///public-demo',allowNavigation:()=>true};
-  vm.runInNewContext(section('async function createView(','async function activate(')+section('function destroyView(','function beginShutdown(')+section('function reportBackgroundError(','function state(')+section('async function messageJobBinding(','function diagnosticErrorCode(')+'\nthis.api={createView,getView,reportBackgroundError,messageJobBinding};',scope);
+  vm.runInNewContext(section('async function createView(','async function activate(')+section('function destroyView(','function beginShutdown(')+section('function reportBackgroundError(','function state(')+section('async function messageJobBinding(','function diagnosticErrorCode(')+'\nthis.api={createView,getView,reportBackgroundError,messageJobBinding,destroyView};',scope);
   const controller=new AbortController(),creationScope={signal:controller.signal,isCurrent:()=>!controller.signal.aborted};
   return{scope,account,proxy,events,loads,records,effects,controller,creationScope};
 }
+test('销毁账号视图通知任务生命周期，准备中断失败明确记录但不阻止释放网页',async()=>{
+  for(const failure of [null,'async','sync']){
+    const h=harness(),calls=[];h.scope.messageJobs={accountUnavailable(id){calls.push(id);if(failure==='sync')throw Object.assign(Error('Public disk failure'),{code:'ENOSPC'});return failure==='async'?Promise.reject(Object.assign(Error('Public disk failure'),{code:'ENOSPC'})):Promise.resolve(true);}};
+    const task=h.scope.api.getView(h.account.id,h.creationScope);h.proxy.resolve(h.account.proxy);const record=await task;assert.deepEqual(calls,[]);
+    h.scope.api.destroyView(h.account.id);await new Promise(setImmediate);
+    assert.deepEqual(calls,[h.account.id]);assert.equal(record.view.webContents.isDestroyed(),true);assert.equal(h.scope.views.size,0);assert.equal(h.effects.release,1);
+    const errors=h.events.filter(value=>value?.event==='message-jobs-close-failed');assert.equal(errors.length,failure?1:0);if(failure)assert.equal(errors[0].code,'ENOSPC');
+  }
+});
+
 test('普通平台guest采用原后台节流配置，同时保留隔离session、preload和安全偏好',async()=>{
   const platforms=PLATFORMS.filter(platform=>platform.available!==false&&!['custom','demo'].includes(platform.id));
   assert.equal(platforms.length,19,'当前有原普通网页分支对应的19个支持平台');

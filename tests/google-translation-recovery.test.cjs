@@ -49,7 +49,8 @@ async function failureThenNext(t,result,mode,accept,{realTimeout=false}={}){
   assert.equal(value.active(),1);assert.equal(value.waiting.length,1);
   await rejected;result.failureMs=Math.round(performance.now()-start);result.failure={name:failure.name,message:failure.message};
   const next=await second;assert.equal(next.text,'公开恢复译文：'+secondText);empty(value);
-  assert.equal(local.requests.filter(request=>request.text===firstText).length,1,'Failed source is never automatically retried');assert.equal(local.requests.filter(request=>request.text===secondText).length,1);
+  const expectedAttempts=['http-429','http-500','http-503','socket-close'].includes(mode)?2:1;
+  assert.equal(local.requests.filter(request=>request.text===firstText).length,expectedAttempts,'Only eligible transient failures receive one bounded retry');assert.equal(local.requests.filter(request=>request.text===secondText).length,1);result.firstAttempts=expectedAttempts;
   assert.doesNotMatch(failure.message,/PUBLIC_REMOTE_ERROR_DETAIL/);
   if(realTimeout){assert.ok(result.failureMs>=19000&&result.failureMs<26000,'The real 20 second Google deadline must release the slot');assert.equal(local.requests[0].text,firstText);}
   const firstBody=local.responses.find(item=>item.text===firstText)?.received.body;
@@ -64,7 +65,7 @@ check('Google 慢响应成功后，同账号等待消息继续执行，不丢消
 });
 for(const status of [429,500,503])check('Google HTTP '+status+' 明确拒绝，取消错误body且后续消息恢复',async(t,result)=>failureThenNext(t,result,'http-'+status,error=>new RegExp('HTTP '+status).test(error.message)));
 for(const [mode,match]of [['invalid-json',/格式已变化/],['invalid-shape',/格式已变化/],['empty-translation',/没有返回译文/],['socket-close',/无法连接 Google/]])check('Google '+mode+' 不伪装成功或卡住后续消息',async(t,result)=>failureThenNext(t,result,mode,error=>match.test(error.message)));
-check('Google 响应头永久不返回：生产20秒超时释放slot并继续下一条',async(t,result)=>failureThenNext(t,result,'hanging-headers',error=>/无法连接 Google/.test(error.message),{realTimeout:true}));
+check('Google 响应头永久不返回：生产20秒超时释放slot并继续下一条',async(t,result)=>failureThenNext(t,result,'hanging-headers',error=>error.name==='TimeoutError',{realTimeout:true}));
 check('Google 响应正文永久挂起：生产20秒超时取消reader并继续下一条',async(t,result)=>failureThenNext(t,result,'hanging-body',error=>error.name==='TimeoutError',{realTimeout:true}));
 check('取消单个进行中的Google请求立即释放slot；已排队下一条成功',async(t,result)=>{
   const local=await fixture(t,'hanging-headers'),value=queue(t),owner={},controller=new AbortController(),reason=Error('Public user cancellation');

@@ -33,3 +33,13 @@ test('TG普通配置/切换聊天不清累计序号；旧revision拒绝后新rev
   h.bridge.beginNavigation(h.record);h.emit(old);assert.equal(h.events.length,2);assert.equal(h.record.telegramArrivalSequence,0);
   h.ipc.emit('free:chat:ready',h.event,{pageToken:'public-next-tg-page'});h.emit(h.payload(1));assert.equal(h.events.length,3);assert.equal(h.events.at(-1).count,1);
 });
+
+test('TG启动等待与精确模块故障能穿过固定白名单，状态快照不伪造新消息，恢复序号仍去重',t=>{
+  for(const platform of ['telegram-k','telegram-z']){
+    const h=fixture(t,platform);
+    for(const [state,reason]of [['waiting','reader-loading'],['waiting','native-initializing'],['waiting','module-loading'],['unavailable','reader-unavailable'],['unavailable','module-not-declared'],['unavailable','module-load-failed'],['unavailable','context-contract-unavailable']]){
+      h.emit({...h.payload(0),state,reason});assert.equal(h.record.telegramActivity.state,state);assert.equal(h.record.telegramActivity.reason,reason);assert.deepEqual(h.events,[]);
+    }
+    h.emit(h.payload(0));assert.equal(h.record.telegramActivity.state,'ready');h.emit(h.payload(1));h.emit(h.payload(1));assert.equal(h.events.length,1);
+  }
+});

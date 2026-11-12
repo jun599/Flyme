@@ -1,6 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),{EventEmitter}=require('node:events');
-const {ChatBridge}=require('../src/chat-bridge.cjs');
+const {ChatBridge,smartReplyError}=require('../src/chat-bridge.cjs');
+const {MAX_REPLY_CONTEXT_CHARS,formatReplyContext,messageReplyPrompt}=require('../src/smart-reply.cjs');
 
 function host(t,options={}){
   const ipcMain=new EventEmitter(),handlers=new Map(),commands=[],callback=[],positions=[],writes=[];
@@ -29,7 +30,24 @@ test('情感位置有限保存遵守相同页作用域，拒绝CSS/额外字段/
 });
 test('智能回复服务错误只返回固定文案，不把密钥片段或原始服务正文带入网站',async t=>{
   const h=host(t,{rejectSmartReply:'Incorrect API key sk-private-unit-example; private provider body'});
-  await assert.rejects(h.invoke('smart-reply',{...h.payload(),replyId:'reply-test-id'}),error=>{assert.equal(error.message,'智能回复服务未完成，请在程序设置检查 OpenAI 服务；草稿已保留');assert.doesNotMatch(error.message,/sk-private|provider body/);return true;});
+  await assert.rejects(h.invoke('smart-reply',{...h.payload(),replyId:'reply-test-id'}),error=>{assert.equal(error.message,'智能回复未完成（未知错误）；草稿已保留');assert.doesNotMatch(error.message,/sk-private|provider body/);return true;});
+});
+
+test('智能回复按固定错误码区分配置/上下文/HTTP/网络/取消，绝不回传原始服务文本',()=>{
+  const cases=[['AI_CONFIG',/AI 助手服务/],['SMART_REPLY_CONTEXT_LIMIT',/所选消息超过/],['SMART_REPLY_CONTEXT_INVALID',/上下文格式/],['SMART_REPLY_CONTEXT_UNAVAILABLE',/上下文尚未准备/],['SMART_REPLY_BUSY',/当前账号正在生成/],['AI_NETWORK',/网络连接/],['AI_TIMEOUT',/响应超时/],['AI_CANCELLED',/已取消/],['AI_REFUSED',/拒绝生成/],['AI_INVALID_RESPONSE',/格式无法识别/],['AI_INCOMPLETE',/回答未完成/],['AI_LIMIT',/超过长度或响应大小/],['AI_INPUT',/请求内容无效/],['AI_UNKNOWN',/未知错误/],['SMART_REPLY_FILL_FAILED',/AI 已生成回复/],['SERVICE_CONFIG_CHANGED',/已取消/]];
+  for(const [code,expected]of cases){const error=smartReplyError(Object.assign(Error('sk-private-test https://private.invalid/?key=secret provider body'),{code}));assert.match(error.message,expected);assert.doesNotMatch(error.message,/private|secret|provider/);}
+  for(const status of [400,401,403,429,500]){const error=smartReplyError({code:'AI_HTTP',status,message:'private response'});assert.match(error.message,new RegExp('HTTP '+status));assert.equal(error.status,status);assert.doesNotMatch(error.message,/private response/);}
+  const forged=smartReplyError({code:'AI_HTTP',status:'401 private-key',message:'private body'});assert.doesNotMatch(forged.message,/401|private/);assert.equal(forged.status,undefined);
+  assert.match(smartReplyError(Error('上下文单条超过2000字符 private')).message,/未知错误/);
+});
+
+test('get-context错误只接收上下文固定码，拒绝将页面任意错误正文带给调用方',async t=>{
+  const h=host(t);
+  for(const errorCode of ['SMART_REPLY_CONTEXT_LIMIT','SMART_REPLY_CONTEXT_INVALID','AI_HTTP','private-error',undefined]){
+    const pending=h.bridge.contextCommand(h.record.id,'get-context','','key-test',{replyId:'reply-test-id'});
+    h.ack(h.commands.at(-1),{ok:false,errorCode,error:'sk-private-key provider body'});
+    await assert.rejects(pending,error=>{assert.equal(error.code,['SMART_REPLY_CONTEXT_LIMIT','SMART_REPLY_CONTEXT_INVALID'].includes(errorCode)?errorCode:'SMART_REPLY_CONTEXT_UNAVAILABLE');assert.doesNotMatch(error.message,/sk-private|provider body/);return true;});
+  }
 });
 test('锚点上下文强制双方来源和固定情绪，宿主重建X/Y而不信网页contextText',async t=>{
   const h=host(t),pending=h.bridge.contextCommand(h.record.id,'get-context','','key-test',{replyId:'reply-test-id'}),command=h.commands.at(-1);
@@ -226,9 +244,46 @@ test('逐消息上下文包含所选消息及前方最多10条，优先译文、
   const g=guest();g.begin();const value=JSON.parse(JSON.stringify(g.run("readContext('key-test','reply-test-id')")));
   assert.equal(value.messages.length,10);assert.deepEqual(value.messages[0],{sender:'self',text:'text-2'});assert.deepEqual(value.messages[1],{sender:'other',text:'translated-3'});assert.deepEqual(value.messages.at(-1),{sender:'other',text:'text-11'});assert.equal(value.messages.some(item=>item.text==='text-12'||item.text==='text-13'),false);assert.equal(value.emotion,'正常');assert.equal(value.scope,'both-sides');assert.deepEqual(g.invoked,[]);
 });
-test('正文读取先按锚点向前十条截定，未来和更旧正文不读取；长消息整次拒绝不静默截断',()=>{
+test('正文读取先按锚点向前十条截定，未来和更旧正文不读取；2000以上完整消息仍保留',()=>{
   const g=guest();g.begin();for(const index of [0,1,12,13])g.nodes[index].cloneNode=()=>{throw Error('Outside selected context must remain unread');};const context=g.run("readContext('key-test','reply-test-id')");assert.equal(context.messages.length,10);
-  const long=guest();long.begin();long.nodes[10].textContent='x'.repeat(2001);assert.throws(()=>long.run("readContext('key-test','reply-test-id')"),/超过2000字符.*未截断/);assert.equal(long.invoked.length,0);
+  const long=guest();long.begin();long.nodes[10].textContent='x'.repeat(2001);const value=long.run("readContext('key-test','reply-test-id')");assert.equal(value.messages.length,10);assert.equal(value.messages.at(-2).text,'x'.repeat(2001));assert.equal(long.invoked.length,0);
+});
+
+test('host formatter与沙箱预算/X-Y格式一致，校验1到10条完整消息且仅抛固定码',()=>{
+ assert.equal(MAX_REPLY_CONTEXT_CHARS,30000);assert.equal(guest().run('MAX_REPLY_CONTEXT_CHARS'),MAX_REPLY_CONTEXT_CHARS);
+ assert.equal(formatReplyContext([{sender:'self',text:' Hi '},{sender:'other',text:'Hello\nthere'}]),'X：Hi\nY：Hello\nthere');
+ const exact=[{sender:'other',text:'x'.repeat(MAX_REPLY_CONTEXT_CHARS-2)}];assert.equal(formatReplyContext(exact).length,MAX_REPLY_CONTEXT_CHARS);assert.equal(messageReplyPrompt({scope:'both-sides',emotion:'正常',messages:exact},'zh').content,formatReplyContext(exact));
+ const ten=Array.from({length:10},(_,index)=>({sender:index%2?'other':'self',text:'x'.repeat(index?2997:2998)}));assert.equal(formatReplyContext(ten).length,30000);ten[0].text+='x';assert.throws(()=>formatReplyContext(ten),error=>error.code==='SMART_REPLY_CONTEXT_LIMIT'&&!error.message.includes(ten[0].text));
+ const sparse=new Array(1);for(const messages of [null,[],sparse,Array(11).fill({sender:'self',text:'x'}),[{sender:'invalid',text:'x'}],[{sender:'other',text:'  '}],[{sender:'other',text:1}]])assert.throws(()=>formatReplyContext(messages),error=>error.code==='SMART_REPLY_CONTEXT_INVALID');
+ assert.throws(()=>messageReplyPrompt({scope:'incoming-only',emotion:'正常',messages:exact},'zh'),error=>error.code==='SMART_REPLY_CONTEXT_INVALID');
+});
+
+test('锚点完整单条恰好30000格式字符允许，超1字符报上下文限制且不调用AI',()=>{
+ const exact=guest();exact.nodes[11].textContent='锚'.repeat(29998);exact.run('messages.get(nodes[11]).text=messageText(nodes[11]);');exact.begin();const value=JSON.parse(JSON.stringify(exact.run("readContext('key-test','reply-test-id')")));assert.equal(value.messages.length,1);assert.equal(value.messages[0].text.length,29998);assert.equal(formatReplyContext(value.messages).length,MAX_REPLY_CONTEXT_CHARS);assert.deepEqual(exact.invoked,[]);
+ const overflow=guest();overflow.nodes[11].textContent='锚'.repeat(29999);overflow.run('messages.get(nodes[11]).text=messageText(nodes[11]);');overflow.begin();assert.throws(()=>overflow.run("readContext('key-test','reply-test-id')"),error=>error.code==='SMART_REPLY_CONTEXT_LIMIT'&&error.message.includes('未截断'));assert.deepEqual(overflow.invoked,[]);
+});
+
+test('逐消息上下文按整条预算向前选择，第一条放不下即停且不再读更早正文',()=>{
+ const g=guest();g.nodes[11].textContent='selected anchor';g.nodes[10].textContent='x'.repeat(30000);g.nodes[9].cloneNode=()=>{throw Error('Older than first over-budget message must stay unread');};g.run('messages.get(nodes[11]).text=messageText(nodes[11]);');g.begin();const value=g.run("readContext('key-test','reply-test-id')");assert.equal(value.messages.length,1);assert.equal(value.messages[0].text,'selected anchor');assert.deepEqual(g.invoked,[]);
+ const many=guest();for(let index=0;index<=11;index++)many.nodes[index].textContent='item-'+index+' '+ 'x'.repeat(2993);many.run('for(const [node,record] of messages){record.text=messageText(node);record.result="";}');many.begin();const chosen=JSON.parse(JSON.stringify(many.run("readContext('key-test','reply-test-id')")));assert.equal(chosen.messages.length,9);assert.ok(chosen.messages.at(-1).text.startsWith('item-11 '));assert.ok(chosen.messages[0].text.startsWith('item-3 '));assert.ok(formatReplyContext(chosen.messages).length<=30000);
+});
+
+test('generic上下文同样只选预算内完整文本，不对每条2000截断或拼JSON',()=>{
+ const g=guest();g.nodes[13].textContent='尾'.repeat(10000);const value=JSON.parse(JSON.stringify(g.run("readContext('key-test')")));assert.equal(value.messages.at(-1).text,'尾'.repeat(10000));assert.equal(value.messages.length,10);assert.ok(formatReplyContext(value.messages).length<=30000);
+ const reduced=guest();for(let index=0;index<14;index++)reduced.nodes[index].textContent='x'.repeat(3000);const selected=JSON.parse(JSON.stringify(reduced.run("readContext('key-test')")));assert.equal(selected.messages.length,9);assert.ok(selected.messages.every(message=>message.text.length===3000));assert.equal(formatReplyContext(selected.messages).length,27026);
+ const overflow=guest();overflow.nodes[13].textContent='x'.repeat(29999);assert.throws(()=>overflow.run("readContext('key-test')"),error=>error.code==='SMART_REPLY_CONTEXT_LIMIT');
+});
+
+test('generic空会话保持成功空列表契约，不请求AI/发送；空的所选锚点仍拒绝',async()=>{
+ const empty=guest();empty.nodes.length=0;const context=JSON.parse(JSON.stringify(empty.run("readContext('key-test')")));assert.deepEqual(context.messages,[]);assert.equal(context.scope,'both-sides');
+ await empty.run("command({action:'get-context',commandId:'public-empty-context',conversationKey:'key-test'})");const results=empty.sent.filter(item=>item.name==='free:chat:command-result');assert.equal(results.length,1);assert.equal(results[0].payload.ok,true);assert.deepEqual(JSON.parse(JSON.stringify(results[0].payload.messages)),[]);assert.equal(Object.hasOwn(results[0].payload,'errorCode'),false);assert.ok(empty.sent.every(item=>item.name==='free:chat:command-result'));assert.deepEqual(empty.invoked,[]);assert.equal(empty.native.value,'old draft');
+ const anchor=guest();anchor.nodes[11].textContent='';anchor.run('messages.get(nodes[11]).text=messageText(nodes[11]);');anchor.begin();assert.throws(()=>anchor.run("readContext('key-test','reply-test-id')"),error=>error.code==='SMART_REPLY_CONTEXT_INVALID');assert.deepEqual(anchor.invoked,[]);assert.equal(anchor.native.value,'old draft');
+});
+
+test('get-context命令只传两个固定上下文errorCode，不透传任意异常code或其伪装文案',async()=>{
+ const g=guest();g.nodes[13].textContent='x'.repeat(29999);await g.run("command({action:'get-context',commandId:'public-context-limit',conversationKey:'key-test'})");let result=g.sent.find(item=>item.name==='free:chat:command-result').payload;assert.equal(result.ok,false);assert.equal(result.errorCode,'SMART_REPLY_CONTEXT_LIMIT');assert.doesNotMatch(result.error,/x{10}/);
+ for(const code of ['SMART_REPLY_CONTEXT_INVALID','SMART_REPLY_CONTEXT_LIMIT']){g.sent.length=0;g.context.publicCode=code;g.run("readContext=()=>{const error=Error('private provider body and key');error.code=publicCode;throw error;};");await g.run("command({action:'get-context',commandId:'public-fixed-context',conversationKey:'key-test'})");result=g.sent.find(item=>item.name==='free:chat:command-result').payload;assert.equal(result.errorCode,code);assert.doesNotMatch(result.error,/private|provider|key/);}
+ g.sent.length=0;g.run("readContext=()=>{const error=Error('Public unrelated failure');error.code='ARBITRARY_PROVIDER_CODE';throw error;};");await g.run("command({action:'get-context',commandId:'public-other-context',conversationKey:'key-test'})");result=g.sent.find(item=>item.name==='free:chat:command-result').payload;assert.equal(Object.hasOwn(result,'errorCode'),false);assert.deepEqual(g.invoked,[]);
 });
 test('消息/草稿/对象/来源变化和重复ID拒绝锚定采集，不回退到末尾10条',()=>{
   for(const edit of ["native.value='new user draft'",'generation++','nodes[11].isConnected=false',"nodes[11].textContent='edited anchor'","context.conversationKey='other-key'",'rows[11].self=true',"rows[9].id=rows[8].id",'adapter.contextSelf=null']){

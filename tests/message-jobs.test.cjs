@@ -30,6 +30,75 @@ function localSyncFixture({memberStatus='complete',localState='pending',attemptI
   return{h,request};
 }
 
+test('账号视图失效在preparing即耐久暂停并及时释放，不等待原生准备Promise或执行超时',async t=>{
+  const gate=deferred(),h=harness({execute:request=>{assert.equal(request.markPreparing(),true);return gate.promise;}}),job=createStarted(h,input({targets:['one']}));
+  t.after(()=>{gate.resolve({submitted:false});h.manager.close();});const work=h.manager.tick();await flush();assert.equal(h.calls.length,1);
+  const changed=await h.manager.accountUnavailable('a');assert.equal(changed,true);await work;
+  assert.equal(h.calls[0].signal.aborted,true);assert.equal(h.manager.active.size,0);assert.equal(h.job(job.id).status,'paused');assert.equal(h.job(job.id).reasonCode,'account-view-unavailable');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.job(job.id).members[0].submitted,false);assert.deepEqual(h.saved.jobs,h.manager.state.jobs);
+});
+
+test('账号视图失效在binding等待即可暂停，只释放本账号，不改变另账号和无active账号',async t=>{
+  const binding=deferred(),other=deferred(),h=harness({binding:id=>id==='a'?binding.promise:{accountId:id,platform:'whatsapp',ownerId:'public-owner',ready:true},execute:request=>{assert.equal(request.markPreparing(),true);return other.promise;}}),a=createStarted(h,input({targets:['one']})),b=createStarted(h,input({accountId:'b',targets:['two']}));
+  t.after(()=>{binding.resolve({accountId:'a',platform:'whatsapp',ownerId:'public-owner',ready:true});other.resolve({submitted:false});h.manager.close();});
+  const work=h.manager.tick();await flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].accountId,'b');
+  assert.equal(await h.manager.accountUnavailable('a'),true);await flush();assert.equal(h.manager.active.has('a'),false);assert.equal(h.manager.active.has('b'),true);assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.job(a.id).status,'paused');assert.equal(h.job(a.id).members[0].submitted,false);assert.equal(h.job(b.id).status,'waitSending');
+  const writes=h.writes.length;assert.equal(await h.manager.accountUnavailable('missing'),false);assert.equal(h.writes.length,writes);
+  binding.resolve({accountId:'a',platform:'whatsapp',ownerId:'public-owner',ready:true});other.resolve({submitted:false});await work;assert.equal(h.calls.length,1);
+});
+
+for(const native of ['explicit','legacy'])test('账号视图失效在'+native+'原生handoff后保留未明、已知与迟到媒体ACK，不自动重发',async t=>{
+  const gate=deferred(),media=native==='explicit'?[{assetId:'public-one'},{assetId:'public-two'}]:[],h=harness({supportsMedia:true,execute:request=>{if(native==='explicit'){assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);assert.equal(request.recordMediaProgress({index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-known-one'}),true);}return gate.promise;}}),job=createStarted(h,input({targets:['one'],mediaList:media}));
+  t.after(()=>{gate.resolve({submitted:true});h.manager.close();});const work=h.manager.tick();await flush();
+  if(native==='legacy'){assert.equal(h.manager.active.get('a').called,true);assert.equal(h.manager.active.get('a').nativeCalled,undefined);}
+  await h.manager.accountUnavailable('a');await work;const state=h.job(job.id);assert.equal(state.status,'blocked');assert.equal(state.members[0].status,'uncertain');assert.equal(state.members[0].submitted,null);assert.equal(state.members[0].reasonCode,'account-view-unavailable');assert.equal(h.manager.active.size,0);
+  await h.manager.tick();assert.equal(h.calls.length,1);assert.throws(()=>h.manager.resume(job.id),/未明/);
+  if(native==='explicit'){assert.equal(state.members[0].mediaResults[0].messageId,'public-known-one');assert.equal(h.calls[0].recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-late-two'}),true);assert.deepEqual(h.job(job.id).members[0].mediaResults.map(value=>value.messageId),['public-known-one','public-late-two']);assert.equal(h.job(job.id).members[0].status,'uncertain');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/明确提交/);}
+  gate.resolve({submitted:true,mediaSubmitted:media.length});await flush();assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.calls.length,1);
+});
+
+for(const intent of ['stopped','blocked'])test('账号视图失效保留已有'+intent+'意图，不能被准备取消恢复waiting',async t=>{
+  const gate=deferred(),h=harness({execute:request=>{request.markPreparing();return gate.promise;}}),job=createStarted(h,input({targets:['one']}));
+  t.after(()=>{gate.resolve({submitted:false});h.manager.close();});const work=h.manager.tick();await flush();h.manager.mutate(state=>{state.jobs[0].status=intent;state.jobs[0].reasonCode='public-existing-intent';});
+  await h.manager.accountUnavailable('a');await work;assert.equal(h.job(job.id).status,intent);assert.equal(h.job(job.id).reasonCode,'public-existing-intent');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.job(job.id).members[0].submitted,false);await h.manager.tick();assert.equal(h.calls.length,1);
+});
+
+test('账号视图失效先等待暂停意图耐久，prepare在保存期间明确未提交仍保持waiting',async t=>{
+  const gate=deferred();let request;const h=asyncStorageHarness({execute:value=>{request=value;assert.equal(request.markPreparing(),true);return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();h.hold=true;
+  const closing=h.manager.accountUnavailable('a');await flush();assert.equal(h.held.length,1);assert.equal(h.held[0].state.jobs[0].status,'paused');assert.equal(request.signal.aborted,false);assert.equal(h.saved.jobs[0].status,'waitSending');
+  gate.resolve({submitted:false,code:'public-prepare-not-submitted'});await flush();assert.equal(request.signal.aborted,false);h.hold=false;h.held[0].resolve();assert.equal(await closing,true);await work;
+  const current=h.manager.find(job.id);assert.equal(current.status,'paused');assert.equal(current.reasonCode,'account-view-unavailable');assert.equal(current.members[0].status,'waiting');assert.equal(current.members[0].submitted,false);assert.equal(h.manager.active.size,0);assert.equal(h.calls,1);
+});
+
+test('账号视图失效早于旧pendingCommit解锁时，先排队的beginSubmit也不能越过关闭意图',async t=>{
+  const preparation=deferred();let request;const h=asyncStorageHarness({execute:value=>{request=value;assert.equal(request.markPreparing(),true);return preparation.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();preparation.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();h.hold=true;
+  const prior=h.manager.mutate(state=>{state.jobs[0].updatedAt++;return true;});assert.equal(h.held.length,1);
+  const handoff=request.beginSubmit(),closing=h.manager.accountUnavailable('a');h.hold=false;h.held[0].resolve();await prior;
+  const allowed=await handoff;await closing;await work;assert.equal(allowed,false);assert.equal(h.manager.active.size,0);const current=h.manager.find(job.id);assert.equal(current.status,'paused');assert.equal(current.members[0].status,'waiting');assert.equal(current.members[0].submitted,false);assert.equal(current.reasonCode,'account-view-unavailable');assert.equal(h.calls,1);
+});
+
+test('账号视图失效等待旧pendingCommit时scope已更替，不能暂停或abort后来scope',async t=>{
+  const gate=deferred();let request;const h=asyncStorageHarness({execute:value=>{request=value;request.markPreparing();return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();const original=h.manager.active.get('a');h.hold=true;
+  const saving=h.manager.mutate(state=>{state.jobs[0].title='Public prior commit';}),closing=h.manager.accountUnavailable('a'),replacement={jobId:job.id,controller:new AbortController(),called:false};h.manager.active.set('a',replacement);
+  h.hold=false;h.held[0].resolve();await saving;assert.equal(await closing,false);assert.equal(replacement.controller.signal.aborted,false);assert.equal(request.signal.aborted,false);assert.equal(h.manager.find(job.id).status,'waitSending');assert.equal(h.held.length,1);
+  h.manager.active.set('a',original);gate.resolve({submitted:false});await work;
+});
+
+for(const alreadyHalted of [false,true])test('账号视图失效遇'+(alreadyHalted?'已有halt':'暂停持久化失败')+'仍释放原scope并上抛，保留halt/pendingState',async t=>{
+  const gate=deferred(),h=harness({execute:request=>{request.markPreparing();return gate.promise;}}),job=createStarted(h,input({targets:['one']}));
+  t.after(()=>{gate.resolve({submitted:false});h.manager.close();});const work=h.manager.tick();await flush();h.fail=true;if(alreadyHalted)assert.throws(()=>h.manager.pause(job.id),/disk failure/);
+  await assert.rejects(h.manager.accountUnavailable('a'),alreadyHalted?/持久化失败/:/disk failure/);await work;assert.equal(h.calls[0].signal.aborted,true);assert.equal(h.manager.active.size,0);assert.equal(h.manager.halted,true);assert.equal(h.manager.storageError,'persistence-failed');assert.ok(h.manager.pendingState);assert.equal(h.manager.pendingState.jobs[0].status,'paused');assert.equal(h.manager.pendingState.jobs[0].members[0].status,'waiting');assert.equal(h.calls.length,1);
+});
+
+test('账号视图失效的异步暂停写入reject仍abort原scope，上抛原错且不丢待恢复意图',async t=>{
+  const gate=deferred();let request;const h=asyncStorageHarness({execute:value=>{request=value;request.markPreparing();return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();h.hold=true;
+  const closing=h.manager.accountUnavailable('a'),rejected=assert.rejects(closing,/public asynchronous pause disk failure/);await flush();assert.equal(request.signal.aborted,false);h.hold=false;h.held[0].reject(Error('public asynchronous pause disk failure'));await rejected;await work;
+  assert.equal(request.signal.aborted,true);assert.equal(h.manager.active.size,0);assert.equal(h.manager.halted,true);assert.equal(h.manager.pendingState.jobs[0].status,'paused');assert.equal(h.manager.pendingState.jobs[0].members[0].status,'waiting');assert.equal(h.saved.jobs[0].status,'waitSending');
+});
+
 test('TG相册逐项groupedId随耐久ACK保存和恢复，未明项不能以相册字段冒认提交',async()=>{
  const media=[{assetId:'public-photo'},{assetId:'public-video'}],h=harness({binding:tgBinding,supportsMedia:true,execute:async request=>{
   request.markPreparing();assert.equal(request.beginSubmit(),true);

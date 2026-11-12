@@ -213,6 +213,34 @@ class MessageJobs {
   createMany(inputs){return this.mutate(state=>{if(!Array.isArray(inputs)||!inputs.length||state.jobs.length+inputs.length>1000)throw new Error('任务列表无效或超过1000项');const jobs=inputs.map(input=>normalizeJob(input,this.now(),()=>this.randomValue()));state.jobs.unshift(...jobs);return jobs;});}
   update(id,input){return this.mutate(state=>{const old=this.find(id,state);if(this.active.has(old.accountId)||old.members.some(member=>['sending','uncertain','complete'].includes(member.status)))throw new Error('已执行或结果未明的任务不可改写，请复制为新任务');const merged={...old,...input};if(['specifiedDate','hours','minutes','sendType'].some(key=>Object.hasOwn(input,key))&&!Object.hasOwn(input,'execTime')){delete merged.execTime;if(!Object.hasOwn(input,'outTime'))delete merged.outTime;}const job=normalizeJob(merged,this.now(),()=>this.randomValue());Object.assign(job,{id:old.id,createdAt:old.createdAt,membersRecord:clone(old.membersRecord)});state.jobs[state.jobs.indexOf(old)]=job;return job;});}
   pause(id){return afterSave(this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped','outTime'].includes(job.status))throw new Error('当前任务不能暂停');job.status='paused';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
+  async accountUnavailable(accountId){
+    const scope=this.active.get(accountId);if(!scope)return false;
+    // Closing a view is an intent to stop this captured execution, not an
+    // assertion that a request already handed to the native site was revoked.
+    // Mark preparation before awaiting disk: its Promise may settle meanwhile.
+    if((scope.nativeCalled??scope.called)!==true)scope.cancelledPreparing=true;
+    const savePause=()=>{
+      if(this.pendingCommit)return this.pendingCommit.then(savePause);
+      if(this.closed||this.active.get(accountId)!==scope)return false;
+      return this.mutate(state=>{
+        if(this.active.get(accountId)!==scope)return false;
+        const job=state.jobs.find(value=>value.id===scope.jobId&&value.accountId===accountId);if(!job||['complete','outTime'].includes(job.status))return false;
+        if(!['stopped','blocked'].includes(job.status)){job.status='paused';job.reasonCode='account-view-unavailable';}
+        if(scope.called!==true){const member=job.members.find(value=>scope.attemptId?value.attemptId===scope.attemptId:value.status==='waiting');if(member?.status==='waiting'){member.submitted=false;member.reasonCode='account-view-unavailable';}}
+        job.updatedAt=this.now();return true;
+      });
+    };
+    try{return await savePause();}
+    finally{
+      // Even a failed write must release the obsolete scope; halted and its
+      // pendingState keep the unsaved intent. Never interrupt a newer scope.
+      if(this.active.get(accountId)===scope&&!scope.controller.signal.aborted){
+        scope.interruptionCode='account-view-unavailable';
+        if((scope.nativeCalled??scope.called)!==true){scope.cancelledPreparing=true;if(scope.called!==true)scope.nativeCalled=false;}
+        scope.controller.abort(new Error('account-view-unavailable'));
+      }
+    }
+  }
   supportsJobMedia(job){return !job.mediaList.length||this.supportsMedia===true||typeof this.supportsMedia==='function'&&this.supportsMedia(job.platform,clone(job.mediaList))===true;}
   resume(id){return this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped'].includes(job.status))throw new Error('已结束任务不能继续');if(job.members.some(member=>member.status==='uncertain'))throw new Error('有提交结果未明的成员，请先核对结果');if(!this.supportsJobMedia(job))throw new Error('任务附件格式暂不支持发送或缺少本地资产，任务和原文件仍保留；请编辑后移除或替换附件。支持 PNG/JPEG/GIF/WebP 图片和 MP4/MOV/WebM 视频');job.status='waiting';job.reasonCode='';job.nextRunAt=this.now();job.updatedAt=this.now();return job;});}
   stop(id){return afterSave(this.mutate(state=>{const job=this.find(id,state);job.status='stopped';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
@@ -336,7 +364,7 @@ class MessageJobs {
       // Trusted executors may opt into preparation synchronously on entry.
       // Legacy executors still become possibly-native as soon as they are called.
       request.markPreparing=()=>{if(!markWindow||marked)return false;marked=true;scope.phase='preparing';scope.nativeCalled=false;return currentAttempt();};
-      request.beginSubmit=()=>{if(this.pendingCommit)return this.pendingCommit.then(()=>request.beginSubmit());if(scope.phase!=='preparing'||!currentAttempt())return false;scope.phase='native';scope.nativeCalled=true;return true;};
+      request.beginSubmit=()=>{if(this.pendingCommit)return this.pendingCommit.then(()=>request.beginSubmit());if(scope.cancelledPreparing||scope.phase!=='preparing'||!currentAttempt())return false;scope.phase='native';scope.nativeCalled=true;return true;};
       request.recordMediaProgress=receipt=>{
         if(this.pendingCommit)return this.pendingCommit.then(()=>request.recordMediaProgress(receipt));
         // A server ACK is durable before the next item is handed off. Retain
@@ -375,7 +403,7 @@ class MessageJobs {
       target.status=cancelledPreparing?'waiting':acknowledged&&mediaConfirmed?'complete':noSubmit?'fail':'uncertain';target.submitted=target.status==='complete'?true:['waiting','fail'].includes(target.status)?false:null;
       target.reasonCode=target.status==='complete'?'platform-submitted':code(acknowledged&&!mediaConfirmed?'media-result-unconfirmed':result?.code);target.finishedAt=this.now();current.running=false;current.updatedAt=this.now();
       if(target.status==='uncertain'){current.status='blocked';current.reasonCode='uncertain-submission';}
-      else if(!['paused','stopped'].includes(current.status)){current.status='waiting';current.reasonCode='';}
+      else if(!['paused','stopped','blocked'].includes(current.status)){current.status='waiting';current.reasonCode='';}
       current.progressUids=current.members.filter(member=>member.status==='waiting').map(member=>member.uid);
       const delay=(current.stepMin+this.randomValue()*(current.stepMax-current.stepMin))*1000;
       current.nextRunAt=current.kind==='broadcast'?Math.max(this.now(),start+delay):this.now()+delay;

@@ -39,6 +39,31 @@ function guest(platform='whatsapp'){
   return {body,add,rows,requests,pending,shown,sent,native,run,context,sync,scan:()=>run('scan()'),records,resolve:async(index,result)=>{pending[index].resolve(result);await settle();},reject:async(index,error=Error('public fixture rejection'))=>{pending[index].reject(error);await settle();}};
 }
 
+for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+  test(platform+' 账号群频道关闭时不请求且移除既有译文和失败按钮，私聊仍可处理',()=>{
+    const g=guest(platform),native=platform.startsWith('whatsapp');
+    g.run("config.accountGroupTranslation=false;config.translation.group=true;");
+    for(const kind of ['group','channel']){
+      g.run(`context.conversationType='${kind}';policyRecord={text:'Public disabled group message',state:'queued',generation:incomingGeneration,...${native?`{sourceKind:'native-message',sourceConversationId:'12345${kind==='group'?'@g.us':'@newsletter'}',sourceConversationKey:'${platform}:12345${kind==='group'?'@g.us':'@newsletter'}',sourceConversationType:'${kind}'}`:'{}'}};messages.set(native,policyRecord);pump();`);
+      assert.equal(g.requests.length,0,'disabled group does not cross the translation IPC');
+      assert.equal(g.run('incomingDisplayEnabled(policyRecord)'),false,'old done/failed/manual results must be hidden too');
+      g.run("messages.clear();");
+    }
+    g.run("context.conversationType='private';policyRecord={state:'queued',text:'Public enabled private message',generation:incomingGeneration};messages.set(native,policyRecord);pump();");
+    assert.equal(g.requests.length,1,'group switch does not suppress private chat');
+  });
+}
+test('WA其他来源的私聊和群策略分别判断，不借当前群页开关误判跨来源消息',()=>{
+  const g=guest();g.run("config.accountGroupTranslation=true;config.translation.group=false;context.conversationType='group';context.conversationKey='whatsapp:current@g.us';context.conversationId='current@g.us';");
+  g.run("privateSource={sourceKind:'native-message',sourceConversationId:'90002@lid',sourceConversationKey:'whatsapp:90002@lid',sourceConversationType:'private'};otherGroup={sourceKind:'native-message',sourceConversationId:'other@g.us',sourceConversationKey:'whatsapp:other@g.us',sourceConversationType:'group'};currentGroup={sourceKind:'native-message',sourceConversationId:'current@g.us',sourceConversationKey:context.conversationKey,sourceConversationType:'group'};");
+  assert.equal(g.run('incomingAllowed(privateSource)'),true);
+  assert.equal(g.run('incomingAllowed(otherGroup)'),true,'other source override remains a host decision while account group master is enabled');
+  assert.equal(g.run('incomingAllowed(currentGroup)'),false);
+  g.run('config.accountGroupTranslation=false;');
+  assert.equal(g.run('incomingAllowed(otherGroup)'),false);
+  assert.equal(g.run('incomingAllowed(privateSource)'),true);
+});
+
 test('来信失败只显示固定分类与HTTP状态，不展示服务原文、地址或凭据',()=>{
   const g=guest();
   const cases=[['Google 网页翻译返回 HTTP 429，public-private-value','HTTP 429'],['Google 网页翻译返回 HTTP 403','HTTP 403'],['Google 网页翻译返回 HTTP 503','HTTP 503'],['The operation was aborted due to timeout','超时'],['无法连接 Google 网页翻译','无法连接'],['翻译等待队列已满','队列已满'],['Google 网页翻译没有返回译文','有效译文'],['public-private-value https://private.invalid?token=hidden','翻译请求未完成']];

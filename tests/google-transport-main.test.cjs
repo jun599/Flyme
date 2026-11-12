@@ -13,10 +13,10 @@ test('Google生产入口使用非持久独立Chromium会话，保持参数且不
   assert.equal(result.text,'你好');assert.equal(decoded,0);assert.equal(h.partitions.length,1);assert.equal(h.partitions[0].name,'flyme-google-translation');assert.equal(h.partitions[0].options.cache,false);assert.equal(h.partitions[0].name.startsWith('persist:'),false);
   const request=h.requests[0],url=new URL(request.url);assert.equal(url.origin,'https://translate.googleapis.com');assert.equal(url.pathname,'/translate_a/single');assert.equal(url.searchParams.get('q'),'Hello');assert.equal(url.searchParams.get('sl'),'en');assert.equal(url.searchParams.get('tl'),'zh-CN');assert.equal(request.init.credentials,'omit');assert.equal(request.init.redirect,'error');assert.equal(request.init.headers.Accept,'application/json');assert.equal(Object.hasOwn(request.init.headers,'Authorization'),false);assert.equal(JSON.stringify(request).includes('private-fixture'),false);
 });
-test('Google Chromium请求保留主动取消及响应校验，429不自动双路重试',async()=>{
+test('Google Chromium请求保留主动取消及响应校验，429仅沿原传输有界补试',async()=>{
   const h=harness((_url,init)=>new Promise((_resolve,reject)=>init.signal.addEventListener('abort',()=>reject(init.signal.reason),{once:true}))),controller=new AbortController(),reason=Error('Public cancellation');
   const task=h.run({provider:'google'},{text:'Hello',from:'en',to:'zh',signal:controller.signal},String);controller.abort(reason);await assert.rejects(task,error=>error===reason);assert.equal(h.requests.length,1);
-  for(const response of [new Response('No',{status:429}),new Response('<html>invalid</html>')]){const denied=harness(async()=>response);await assert.rejects(denied.run({provider:'google'},{text:'Hello',from:'en',to:'zh'},String),/HTTP 429|格式已变化/);assert.equal(denied.requests.length,1);}
+  for(const response of [new Response('No',{status:429}),new Response('<html>invalid</html>')]){const denied=harness(async()=>response);await assert.rejects(denied.run({provider:'google'},{text:'Hello',from:'en',to:'zh'},String),/HTTP 429|格式已变化/);assert.equal(denied.requests.length,response.status===429?2:1);assert.equal(denied.partitions.length,1);for(const request of denied.requests){assert.equal(request.url,denied.requests[0].url);assert.equal(request.init.credentials,'omit');assert.equal(request.init.signal,denied.requests[0].init.signal);}}
 });
 test('OpenAI和其他服务保留原Core调用，不创建Chromium或改写网络选项',async()=>{
   const calls=[],h=harness(()=>assert.fail('Chromium must be unused'),(...args)=>{calls.push(args);return Promise.resolve({text:'Public result'});}),decode=value=>value;

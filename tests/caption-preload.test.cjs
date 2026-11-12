@@ -48,6 +48,18 @@ function startPreviewAdapter(h){
   ipcListeners.get('free:chat:config')({},config);return{requests,sent,intervals,config,ipcListeners};
 }
 
+test('生产callback群频道停用附言翻译：双WA普通与HD原样发送，禁中文独立且零API',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])for(const kind of ['group','channel'])for(const outgoing of [false,true])for(const prohibitChinese of [false,true])await t.test(`${platform}/${hd}/${kind}/${outgoing}/${prohibitChinese}`,async t=>{
+    const h=previewFixture(t,{platform,hd}),adapter=startPreviewAdapter(h),peer=kind==='group'?'123-456@g.us':'77777@newsletter';h.chat.id._serialized=peer;
+    const config={...adapter.config,configRevision:2,conversationKey:platform+':'+peer,conversationType:kind,accountGroupTranslation:false,translation:{outgoing,group:true,prohibitChinese}};
+    adapter.ipcListeners.get('free:chat:config')({},config);
+    const event=h.dispatch('click',true,h.button);await new Promise(setImmediate);
+    if(prohibitChinese){assert.equal(event.prevented,true);assert.equal(h.calls.length,0);assert.equal(h.root.isConnected,true);assert.match(h.status(),/汉字/);}
+    else{assert.equal(event.prevented,undefined);const native=await h.flush();assert.equal(native[0],h.promises[0]);assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'公开附言');assert.equal(h.calls[0].file,h.models[0].originalAttachment);assert.equal(h.calls[0].input.chat,h.chat);}
+    assert.equal(adapter.requests.length,0);h.dispatch('pagehide',false,h.window);
+  });
+});
+
 test('预览前置：翻译未完成不关闭原生预览，HD父图仅同步应用批准附言',async t=>{
   const h=previewFixture(t,{hd:true}),event=h.dispatch('click',true,h.button);assert.equal(event.prevented,true);assert.equal(h.root.isConnected,true);assert.equal(h.calls.length,0);
   const request=h.command('next');assert.equal(request.state,'pending');h.command('resolve',{requestId:request.requestId,ok:true,text:'Public HD caption'});await new Promise(setImmediate);
@@ -231,7 +243,7 @@ test('预览前置：生产startup原生晚失败保留原attempt和peer，不�
   });
 });
 function fixture(t,platform='whatsapp',{inheritedInvoke=false,inheritedModel=false,mediaExport='direct',peerKind='private'}={}){
-  const calls=[],notifications=[],events=new Map(),pageEvents=new Map(),owner={value:'16660000000@c.us'},peer=platform==='telegram-k'?(peerKind==='private'?'123456':'-123456'):'15550000000@lid';
+  const calls=[],nativePromises=[],notifications=[],events=new Map(),pageEvents=new Map(),owner={value:'16660000000@c.us'},peer=platform==='telegram-k'?(peerKind==='private'?'123456':'-123456'):'15550000000@lid';
   class Prep{constructor(){this.mediaData={};}sendToChat(input){calls.push({receiver:this,input,caption:input.options.caption});return Promise.resolve({sent:true});}}
   const prep=new Prep(),chat={id:{_serialized:peer}},options={caption:'公开附言'};
   const originalAttachment={},modelCalls=[];
@@ -240,7 +252,7 @@ function fixture(t,platform='whatsapp',{inheritedInvoke=false,inheritedModel=fal
   const mediaModel=new AttachMedia(),mediaModels=[mediaModel],attachMediaContents={getModelsArray:()=>mediaModels};
   if(platform!=='telegram-k')chat.attachMediaContents=attachMediaContents;
   const nativePeer={_:peerKind==='private'?'user':'channel',id:123456,pFlags:peerKind==='group'?{megagroup:true}:peerKind==='channel'?{broadcast:true}:{}};
-  const proxy={mirrors:{peers:{[peer]:nativePeer}},getTabState:()=>({accountNumber:1}),invoke(...args){calls.push({args,caption:args[1]?.args?.[0]?.caption});return Promise.resolve({sent:true});}};
+  const proxy={mirrors:{peers:{[peer]:nativePeer}},getTabState:()=>({accountNumber:1}),invoke(...args){calls.push({args,caption:args[1]?.args?.[0]?.caption});const result=Promise.resolve({sent:true});nativePromises.push(result);return result;}};
   if(inheritedInvoke){const invoke=proxy.invoke;delete proxy.invoke;Object.setPrototypeOf(proxy,{invoke});}
   const root={myId:987654,addEventListener(name,fn){events.set(name,fn);},removeEventListener(name,fn){if(events.get(name)===fn)events.delete(name);}};
   const socketEvents=new Map(),socket={state:'CONNECTED',hasSynced:true,on(name,fn){socketEvents.set(name,fn);},off(name,fn){if(socketEvents.get(name)===fn)socketEvents.delete(name);}};
@@ -252,11 +264,11 @@ function fixture(t,platform='whatsapp',{inheritedInvoke=false,inheritedModel=fal
   t.after(()=>command('disable'));
   const invoke=()=>platform==='telegram-k'?proxy.invoke('manager',{name:'appMessagesManager',method:'sendGrouped',args:[{peerId:Number(peer),caption:options.caption,sendFileDetails:[]}],accountNumber:1},false):prep.sendToChat({chat,options});
   const invokeModel=()=>mediaModel.sendToChat({chat,options});
-  return {command,page,window,context,owner,proxy,root,events,pageEvents,calls,notifications,prep,chat,options,peer,invoke,invokeModel,Prep,AttachMedia,modelCalls,socket,socketEvents,nativePeer,mediaModel,mediaModels,attachMediaContents,originalAttachment};
+  return {command,page,window,context,owner,proxy,root,events,pageEvents,calls,nativePromises,notifications,prep,chat,options,peer,invoke,invokeModel,Prep,AttachMedia,modelCalls,socket,socketEvents,nativePeer,mediaModel,mediaModels,attachMediaContents,originalAttachment};
 }
 
-function startupFixture(t,platform='whatsapp'){
-  const h=fixture(t,platform),listeners=h.pageEvents,ipcListeners=new Map(),nativeCommands=[],requests=[],sent=[],intervals=new Map();let sequence=0;
+function startupFixture(t,platform='whatsapp',options){
+  const h=fixture(t,platform,options),listeners=h.pageEvents,ipcListeners=new Map(),nativeCommands=[],requests=[],sent=[],intervals=new Map();let sequence=0;
   const dispatch=(type,event)=>{for(const listener of listeners.get(type)||[]){listener(event);if(event.stopped)break;}};
   h.window.addEventListener=(type,listener)=>{if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(listener);};
   h.window.postMessage=value=>{h.notifications.push(value);queueMicrotask(()=>dispatch('message',{source:h.window,data:value}));};
@@ -270,6 +282,16 @@ function startupFixture(t,platform='whatsapp'){
   t.after(()=>{dispatch('pagehide',{});assert.equal(intervals.size,0);});
   return {...h,dispatch,nativeCommands,requests,sent,ipcListeners,config};
 }
+
+test('TGK生产callback群频道关闭时原Promise与媒体参数不变，中文门独立且无需翻译IPC',async t=>{
+  for(const peerKind of ['group','channel'])for(const outgoing of [false,true])for(const prohibitChinese of [false,true])await t.test(`${peerKind}/${outgoing}/${prohibitChinese}`,async t=>{
+    const h=startupFixture(t,'telegram-k',{peerKind}),config={...h.config,configRevision:2,conversationType:peerKind,accountGroupTranslation:false,translation:{outgoing,group:true,prohibitChinese}};
+    h.ipcListeners.get('free:chat:config')({},config);
+    if(prohibitChinese){await assert.rejects(h.invoke(),/汉字/);assert.equal(h.calls.length,0);}
+    else{const operation=h.invoke();assert.equal(operation,h.nativePromises[0]);await operation;assert.equal(h.calls[0].caption,'公开附言');assert.equal(h.calls[0].args[1].args[0].peerId,Number(h.peer));assert.deepEqual(h.calls[0].args[1].args[0].sendFileDetails,[]);}
+    h.options.caption='Public unchanged caption';const operation=h.invoke();assert.equal(operation,h.nativePromises.at(-1));await operation;assert.equal(h.calls.at(-1).caption,'Public unchanged caption');assert.equal(h.requests.length,0);
+  });
+});
 
 test('双WA无附言共享调用在owner与多目标识别前严格透传原Promise、receiver及args',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure'])for(const caption of [undefined,null,'',' \n\t'])for(const shape of ['missing-owner','multiple-targets'])await t.test(`${platform}/${String(caption)}/${shape}`,async t=>{

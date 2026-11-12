@@ -1,5 +1,13 @@
 # 本地复现 IPC 契约
 
+## 用户触发的一键重启更新（0.1.34）
+
+可信桌面通过 `restartUpdate({})` 触发固定 `https://104.194.153.247/flyme/latest.json`，不接受 URL、版本、安装路径或执行参数。沿用桌面 sender/mainFrame 检查，guest 无权调用，只读检查模式拒绝操作。主进程验证当前安装登记、目录、版本和清单后才联网；仅接三段稳定版本、Windows x64 安装包、受控 Flyme 文件名、长度及 SHA-256，不跟随重定向或降级。
+
+`getState.runtime.appUpdate` 是启动快照；`free.onAppUpdate` 订阅 `free:app-update` 的 `{phase,percent,version,message,supported}`，状态为 idle/checking/downloading/preparing/installing/current/updated/error，不包含本地安装器路径或计划。独立通道只刷新按钮，不为下载进度重建账号 UI。并发点击复用同一任务，失败可人工重试，未确认安装进程就绪前不退出。
+
+安装计划由主进程写入独立临时目录。自有 Windows worker 复核文件身份和实际父进程，等待正常退出后再次校验并以 `/S /D=<原目录>` 运行已有 NSIS 安装器；核对新安装登记后启动新版。账号配置、浏览器 session 和凭据继续留在原 data；现有退出刷盘、安装事务与回滚路径保留。详见[一键更新](app-update.md)。
+
 当前源码契约（2026-11-03，独立翻译工具续修已纳入本地安装包 0.1.22；实际检查见 [verification.md](verification.md)）。渲染端通过 `window.free.invoke(action, payload)` 调用，错误为 rejected Promise；仅主窗口指定本地文件的主 frame 可调用。`onState/onView/onChat/onAI/onMessageJobs/onNotice(callback)` 返回取消订阅函数。客体网页没有 `window.free`、Node 或通用桌面桥。接口存在或状态为 ready 不代表真实平台已验收，实际证据另见验证记录。
 
 ## 0.1.18 修正的边界
@@ -111,7 +119,7 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 | copyText | `{text}`，返回 `{ok:true}` |
 | showView | `{visible,bounds?:{x,y,width,height},frameScope?}`；模态/其他页面隐藏native guest，恢复时等待当前激活完成。菜单使用frameScope绑定原账号、viewId、URL和导航修订，变化则拒绝旧背景；返回 `{ok:true}` |
 | captureView | 可信桌面专用 `{accountId}`，只捕获当前已显示、未最小化且无原生模态的网页。返回 `{frame:null}` 或 `{accountId,viewId,url,navigationRevision,frame:<PNG data URL>}`。捕获前后校验同record/账号/导航/边界。仅用于菜单背景，不落盘、不传给guest；只读结构检查模式不允许 |
-| navigate | `{accountId?,command:'back'|'forward'|'reload'|'stop'|'home'|'ip'|'openExternal'|'zoomIn'|'zoomOut'|'resetZoom'}`；显式目标的home/back/forward/ip可作用于非当前已打开账号，其余操作要求目标仍为当前。ip在捕获账号的原session/代理网页中打开固定IP站点。普通reload重建WebContentsView，保留分区/缩放，闭态重开；已打开Telegram Z按用户明确授权注销当前origin的ServiceWorker再原view重载，返回`refreshMode:'service-workers-reset',resetCount`。缩放每步10%，边界10%–200% |
+| navigate | `{accountId?,command:'back'|'forward'|'reload'|'stop'|'home'|'ip'|'openExternal'|'zoomIn'|'zoomOut'|'resetZoom',requireOpen?:boolean}`；显式目标的home/back/forward/ip可作用于非当前已打开账号，其余操作要求目标仍为当前。ip在捕获账号的原session/代理网页中打开固定IP站点。普通reload重建WebContentsView，保留分区/缩放，闭态重开；`requireOpen:true`仅用于reload，要求原视图仍打开且未销毁，不复活已关闭账号。已打开Telegram Z按用户明确授权注销当前origin的ServiceWorker再原view重载，异步返回也复核账号未关闭，返回`refreshMode:'service-workers-reset',resetCount`。缩放每步10%，边界10%–200% |
 | window | `{command:'minimize'|'maximize'|'close'|'restart'}` |
 | accountAction | `{command:'reloadAll'|'suspendAll'|'closeWindows'|'home'|'toggleTranslations'|'openLogDir',platform?,accountId?,ids?}`；reloadAll只刷新现存客体，suspendAll为暂停会话；closeWindows另见下述固定集合契约 |
 | clearTranslationCache | 无payload；取消语音任务并清 `voice-cache.json`、语音内存文字与自有语音结果，再清宿主文字内存、`translation-cache.json`及合法提示词sidecar，逐网页清自有文字译文。包含重启后尚未加载的sidecar；持久失败或文字网页回执失败须reject，不能假称全部清完。旧在途结果不得回写，保留平台消息、账号及登录目录 |
@@ -137,6 +145,14 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 
 - `translate({text,from,to})` → `{text}`。独立翻译工具只使用全局 `settings.translation` 服务，显式传入面板自身语言；不读取账号/聊天语言、服务覆盖、自动翻译开关或当前选中账号，不累计某账号的 `translationAttempts`。仅点击翻译或 Ctrl+Enter 后请求，复制不回填/发送；来自网页右键的明确选中文本只带入输入区，不自动请求。服务及去末尾句号配置变化拒绝旧结果，输入/语言/清空变化以请求代次阻止迟到成功、错误或 finally 覆盖新结果。账号切换本身不使独立工具请求失效。聊天自动翻译仍走原 guest 协议，不允许页面指定服务地址或密钥。
 - `testTranslation()` → `{text,elapsedMs}`，固定 `Hello world`；`testAI()` 同形，固定 `Reply with OK.`。`listModels({kind:'ai'|'translation'})` → `{models:[id]}`，读实际服务 `/models`。以上均绑定服务快照，配置变化后的旧响应拒绝。
+
+2026-11-11 第一批续修：共享 Google 文字 GET 每1200码元分段最多两次尝试，共用原20秒总预算；正常成功无额外等待。仅HTTP408/429/500/502/503/504和固定瞬时传输码可补试一次，默认退避250ms，有效Retry-After超过1秒或剩余预算不足时保留错误，不截短后抢先重试。解析、空译文、凭据/参数、证书及无法确认的网络原因不重试；已成功分段不重新请求。该规则覆盖调用同一Google文字服务的收发显示、独立工具、附言及语音转写后的文字翻译，不增加原生发送、媒体提交、语音上传/转写或OpenAI付费POST重试。
+
+2026-11-11 第二批策略统一：`free:chat:config`顶层增加布尔`accountGroupTranslation`。账号自动翻译关闭时，全部消息内翻译入口、译文及分隔线隐藏，历史/手动文字和语音均不得越过总闸；成功缓存保留。账号自动翻译开启而账号群/频道开关关闭时，仅私聊可翻译；群和频道使用同一总闸，聊天覆盖只能进一步关闭。Core与桌面有效设置均按账号group和聊天group做AND，不改写原聊天偏好。WA已确认原生消息按自身来源类型判断，不将当前聊天的设置套到另一个消息来源。
+
+群策略关闭由接收桥返回既有`{code:-777,manual:'received',text:''}`停用结果，不当作HTTP/服务失败；来信、历史、缓存展示和重试都在策略门后。发送正文/媒体附言把已知群策略关闭视作发送翻译停用：无汉字或未禁止汉字时保留原文交给原站，禁止汉字时独立拦截，零翻译请求。共享prepare/confirm的身份与严格会话门不放宽。消息内语音的显示、begin/run及在途继续同样服从账号自动总闸与群门，在提取/上传前拒绝；独立翻译工具及全局固定公开样本服务测试不改。[本批行为与验证](second-batch-20261111.md)。
+
+独立Google工具及Google服务测试在`withCurrentService`登记取消控制器；保存翻译服务/去末句号配置实际变化或程序退出会中止网络/退避并清理控制器，旧结果不能回填。账号切换、同值保存、声音或AI配置变化不取消独立工具。聊天路径沿用原页面/有效配置的取消信号和消息去重；退避最多占用已有槽位1秒，不新增调度器或全局冷却策略。
 - `askAI({requestId,messages:[{role:'user'|'assistant',content}]})` → `{text}`，同一时刻只允许一个普通助手请求。`onAI` 收 `{requestId,stage:'delta'|'done'|'error',delta?,text?,error?}`。`cancelAI({requestId?})` 中止 HTTP；不保存不完整回答为成功结果。
 - `getAIHistory()` → messages；`saveAIHistory({messages})` → `{ok:true}`，最多100问答项/200消息。流式成功后由可信渲染端持久化，失败/取消保留问题。
 - `fillChatDraft({accountId?,conversationKey,text})` 仅对当前账号、稳定且未变化对象执行 fill-draft，等待客体验证回执；不发送。
@@ -158,6 +174,8 @@ Telegram K/Z 复用同一只读未读协议，source 固定为 `telegram-native`
 内部main→guest `free:chat:refresh-unread({pageToken})`只携当前chat页token。宿主先核有效record、账号、数量及匹配平台的`source:'whatsapp-native'|'telegram-native'`，仅向该账号当前guest发送；失败记录固定诊断，不阻断原到达计数和提醒。preload拒绝旧token、额外字段、非WA/TG、已停止页面及不满足`metadataAllowed`的请求，复用固定reader在100ms快请求／1秒后备节流中重读真实聚合，再经既有`free:chat:unread`上报变化；不从arrival数量推算未读，不授予网页调用新IPC的能力。
 
 Telegram K/Z页级到达另走`free:chat:telegram-arrival`，仅允许七字段`{pageToken,configRevision,source:'telegram-native',state:'ready'|'waiting'|'unavailable',reason:<固定枚举>,sequence,audibleSequence}`。两序号为本页单调累计值，0至10亿且audible不大于总数；主进程核当前主frame、官方origin和K/Z路径、账号/view/token及配置修订，只按未消费增量交给既有提醒策略。新文档/导航重置，普通配置及聊天切换不重置；同值重传不重响。只发计数和固定状态，不发正文、联系人、peer或媒体地址。`telegramActivity:{state,reason}`随`free:view`显示实际提醒故障；初始同步、登录和模块加载等待不当作错误，提醒故障不等于消息收发或翻译停止。
+
+2026-11-11：首次 reader/原生对象就绪采用文档完成后15秒的初始化宽限，就绪立即启动，不等满时限；曾 ready 后失效立即报告。新增固定原因 `reader-loading/reader-unavailable/native-initializing/module-not-declared/module-load-failed/context-contract-unavailable`，等待与已确认故障分开。Z 同文档失败的原生 ESM import 会缓存失败；不通过重复 import 或修改 URL 猜测恢复。故障提示的“重新检测”先提示保存草稿并征得刷新确认，核仍为同一选中、未关闭账号，以 `navigate(reload,requireOpen:true)` 建立新文档。恢复提示不保证其他收发/翻译模块健康。
 
 K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频道同步getter核验；Z固定监听原生`apiUpdate`中`updateMessage/isFromNew/isFull`。首次/历史/己方消息不提醒，同秒新ID可入、已观察ID不重报；原生静音及silent元数据保留。两版DOM路径不能再次制造提醒；未读聚合仍独立，不把汇总上升推断成新来信。K语音初始前沿通过已核`AppImManager.chat`原生getter及`Chat.getHistoryStorage/getHistoryMaxId`同步读取，并核普通history空间和peer/mid，不全扫共享缓存；未就绪保留未知。来源和隔离证据见[本轮报告](../output/parity-fixes-20261111/tg-implementation.md)。
 
@@ -199,13 +217,15 @@ K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频
 
 两种只读启动还跳过环境pending处理；如存在未完成环境journal则拒绝本次只读启动，不能为了检查未读而自动恢复/替换目录。MessageJobs以readOnly加载，仅校验读取，不执行重启恢复写入或启动调度，commit/mutate/tick禁用；因此只读/元数据检查不改任务文件、环境模板或pending状态。退出清理不把这些只读加载项变成写操作。
 
-command仅固定动作：fill-draft/fill-smart-reply/get-context/get-diagnostics/clear-translations/show-translations/hide-translations，以及受draftId约束的stage/fill/send/cancel。`get-context`必须同key/编辑器/页面代次，回执`{messages:[{sender:'self'|'other',text}],scope,scopeReason}`，上限10×2000字；incoming-only不得混入self。WA/TG K/Z/demo提供可识别双向；TG K/Z 逐消息入口按原生元数据读取双方上下文，并以点击的消息为终点，不读其后消息。custom旧宿主入口只承诺来信。Google三项、LINE Business、Zoom为已确认静态合同的有界适配，可靠方向/消息标识不足时仍须暂停相应能力，不据此宣称真实站点已支持；其余Meta/TikTok/Teams/Max等没有聊天适配。读取本身无API请求。
+command仅固定动作：fill-draft/fill-smart-reply/get-context/get-diagnostics/clear-translations/show-translations/hide-translations，以及受draftId约束的stage/fill/send/cancel。`get-context`必须同key/编辑器/页面代次，回执`{messages:[{sender:'self'|'other',text}],scope,scopeReason}`，最多10条完整消息，最终X/Y标记及换行文本合计不超过30000个UTF-16码元；incoming-only不得混入self。通用读取没有消息时成功返回空列表，由主进程提示无上下文。WA/TG K/Z/demo提供可识别双向；TG K/Z 逐消息入口按原生元数据读取双方上下文，并以点击的消息为终点，不读其后消息。custom旧宿主入口只承诺来信。Google三项、LINE Business、Zoom为已确认静态合同的有界适配，可靠方向/消息标识不足时仍须暂停相应能力，不据此宣称真实站点已支持；其余Meta/TikTok/Teams/Max等没有聊天适配。读取本身无API请求。
 
 逐消息入口为`free:chat:smart-reply({pageToken,configRevision,conversationId,conversationKey,replyId})`。只接受当前选中、登记guest主frame、当前token/配置修订/对象及精确字段，不接受正文、地址、模型或任意提示。客体仅真实点击已翻译的对方消息按钮时创建replyId，绑定锚点DOM/稳定ID/原文、页面代次、对象、原生和辅助草稿以及情绪快照。宿主回调只接`{accountId,conversationKey,replyId}`，用带该ID的`get-context`取正文；不是由网页invoke直接上传任意上下文。
 
-带replyId的`get-context`要求双向来源已适配，先从至多300个可见候选结构定位锚点，随后从该消息起倒序取合计最多10条非空文本，再恢复时间顺序。所选消息计入10条；优先已有译文，否则原文。锚点后的正文和已满10条之外的更旧正文不读取；未知/冲突来源、重复ID或失效快照拒绝。单条超过2000字符整次拒绝，不能把旧宿主读取器的截断当原逐消息行为。2000和300是重写的有限协议边界，不冒充原包限制。回执另含`replyId/emotion`，宿主从验证后的sender/text重建`X：`自己、`Y：`对方的contextText，不信网页另附拼接正文。
+带replyId的`get-context`要求双向来源已适配，先从至多300个可见候选结构定位锚点，随后从该消息起倒序取合计最多10条非空完整文本，再恢复时间顺序。所选消息计入10条；优先已有译文，否则原文。锚点后的正文和已满10条之外的更旧正文不读取；未知/冲突来源、重复ID或失效快照拒绝。较早整条消息加入后超过30000码元预算时停止，不截断消息、不再读取更早正文；所选锚点本身放不下才明确拒绝。客体仅将固定`SMART_REPLY_CONTEXT_LIMIT/SMART_REPLY_CONTEXT_INVALID`放入命令失败的errorCode，宿主不信任网页任意错误码/正文。300候选和30000文本预算是当前重写边界，不冒充原包限制。回执另含`replyId/emotion`，宿主从验证后的sender/text重建`X：`自己、`Y：`对方的contextText，不信网页另附拼接正文；通用入口也用纯文本标记，避免JSON转义膨胀。
 
 `fill-smart-reply`必须携同一replyId；生成期间消息、情感、对象、编辑器或任一草稿变化均拒绝填入。双输入启用且可用时替换辅助原文，否则替换点击时的原生草稿；不追加、不按Enter、不触发发送按钮。成功仅代表网页接受草稿。IPC只回`{filled,reason}`，服务异常返回固定脱敏文案，不把原始服务错误、密钥片段或响应正文放进聊天网页DOM。旧宿主按钮仍另有追加路径，不能混称原逐消息交互。
+
+智能回复服务错误按固定 `AI_INPUT/AI_CONFIG/AI_HTTP/AI_NETWORK/AI_TIMEOUT/AI_CANCELLED/AI_INVALID_RESPONSE/AI_INCOMPLETE/AI_REFUSED/AI_LIMIT/AI_UNKNOWN` 分类；仅 HTTP 类保留100–599数字状态。上下文超限、未就绪、已变化、忙和回填失败使用固定 `SMART_REPLY_*`，不把网页错误正文映射成服务错误。未知内部异常明确为未知，不统称网络。JSON/SSE 拒答不作为成功草稿，SSE MIME 按大小写不敏感的 essence 识别，取消/超时中止读流并释放锁。诊断仅登记 `smart-reply-failed` 及固定代码，不写上下文或服务响应。
 
 原情绪固定为正常、幽默、快乐、兴奋、激动、自豪、感激、悲伤、沮丧、愤怒、失望；默认正常。用户最新要求取消独立悬浮情感条，当前只保留双输入辅助框内的select，按原仅在OpenAI翻译通道显示；没有自创移位入口。客体保留原`hg-last-scene`选择值，选择立即保存并使旧生成/确认失效；关闭双输入不强清已保存的情绪。`prepare-send`可带这11项之一的emotion，非法值拒绝；只有OpenAI发送翻译使用该提示，Google忽略。来信及己方气泡的显示翻译固定正常，网页不能额外指定其情绪。缓存维持原from/to语言桶，不以情绪新增分桶。
 
@@ -286,7 +306,7 @@ contenteditable替换走内部`free:chat:insert-text({commandId,pageToken,conver
 
 全部附言准备完成且原预览/配置/附件仍一致，才重放同一发送按钮一次。`AttachMedia.sendToChat`和已确认的`WAWebSendHdImagePair.sendHdImagePair`同步消费同模型/childPrep/source的批准，只替换原options.caption，保留原receiver、参数、媒体和原Promise。共享Prep不再安装WA异步hook；原生转发始终透传。手动非空附言需要保护却没有批准时明确阻断，不把它改成普通文字发送。已交原生意图的批次可跨正常UI切换或关闭翻译继续原目标，不因原站先关闭预览而误丢；实际owner、Socket代次、模型/原附件或原生入口变化仍拒绝。
 
-翻译请求45秒超时保留预览，不自动重试。原生意图45秒未结算仅报告结果未明并移出强批次Set，精确批准留在WeakMap；关闭功能后必要的两个薄hook及Socket监听保留到迟到调用结算或pagehide dispose，避免晚调用绕过译文/禁中文。无轮询、自动补发或超时撤回声明。`caption-prepare-failed`、`caption-native-not-submitted`、`caption-native-uncertain`经现有blocked-send映射固定提示，不把网页动态错误或附言正文放入页面消息/诊断日志。
+附言准备仍受45秒总超时约束，失败保留预览；Google文字GET按上文分段有限补试，原生发送不自动重试。原生意图45秒未结算仅报告结果未明并移出强批次Set，精确批准留在WeakMap；关闭功能后必要的两个薄hook及Socket监听保留到迟到调用结算或pagehide dispose，避免晚调用绕过译文/禁中文。无轮询、自动补发或超时撤回声明。`caption-prepare-failed`、`caption-native-not-submitted`、`caption-native-uncertain`经现有blocked-send映射固定提示，不把网页动态错误或附言正文放入页面消息/诊断日志。
 
 TGK固定`manager/appMessagesManager/sendGrouped`保留原5秒手势合同，不接任务媒体低层提交；其最多50个待处理原生请求和单项45秒超时不外推到WA预览批次。失败不重试、不退回原文。
 
@@ -301,6 +321,15 @@ TGK原生hook在译后、调用前同步复核同一options/caption、目标、�
 2026-11-09 媒体补充：WA 预览候选须具有可解析的真实 chat，不能以 `onSendMedia` 回调引用保持不变为事务条件。未捕获预览票据但已进入明确 AttachMedia／HD 的同一次原生调用，按原模型、owner、目标、连接、参数与附言绑定有限翻译请求，成功只改 `options.caption` 再继续同一方法，不接共享 Prep、不补发、不另发正文。前置失败保留预览；原生入口阶段失败可能需重选附件，不能伪称预览保留。详见 [0.1.27 修复](wa-caption-send-20261109.md)。
 
 `free:chat:caption-attempt({pageToken,conversationId,conversationKey,attemptId})` 只表示当前页面／选中账号／准确目标的新媒体尝试，含无附言路径；宿主每 record 单槽、不持久化。仅清同处旧 `caption-*` 错误，不宣告原生受理或送达。三个 WA 附言事务错误通过 `blocked-send` 带原 attemptId／原目标，迟到旧错误不覆盖新尝试。可选 reason 仅接受 `account-changed`、`target-changed`、`session-changed`、`media-changed`、`native-entry-changed`、`config-changed`、`caption-changed`、`translation-failed`、`chinese-prohibited`、`invalid-caption`，不传动态错误或正文；其他普通消息 blocked 契约不变。
+
+### WhatsApp 个人动态（2026-11-11）
+
+普通/纯净 WA 的个人动态仅精确识别固定原生 Wid `status@broadcast` 与原 AttachMedia 入口，不把普通聊天目标规则放宽到广播。`configure` 顶层 `accountProhibitChinese` 只来自账号总设置，不继承最后聊天覆盖。动态不进入聊天附言翻译队列：空/非中文附言原样交原生，中文仅按账号总禁中文拦截；总禁中文关闭时原样交原生。原媒体、caption、privacy、audience、options、receiver 和返回 Promise 均保留；提交前仍核当前 owner/session，已有可信 STATUS 手势快照还核原附件与模型未变。缺少手势快照本身不否定已确认的同步原生入口。没有新增动态自动翻译。
+
+- `free:chat:status-blocked({pageToken,configRevision,code})`：code 仅 `chinese-prohibited/status-context-unavailable`，固定文案反馈当前账号。
+- `free:chat:status-attempt({pageToken,configRevision})`：只表示合法新尝试，只清同账号旧动态错误，不表示已上传或送达。
+
+两信号均校验官方 WA 顶层 frame、当前选中且未关闭的普通/纯净账号、token/revision、非只读及精确字段；不传附言、图片、peer、owner 或异常正文。提示为账号/文档作用域，同文档聊天 key 更新不误清；切账号、关闭或新文档后清理。普通聊天与附言错误作用域不变。
 
 ## 逐消息语音翻译
 
@@ -359,6 +388,8 @@ TGK保存前内部固定动作`resolve-targets`接受`{operationId,ownerId,targe
 任务文件`dataDir/message-jobs.json`有大小/结构校验、临时文件+fsync+备份/重命名；损坏保留原件。JSON 编码、写入、fsync、备份和替换复用限定目录 AtomicWriter 工作线程；提交按序等待耐久 ACK 后才发布快照，失败保留 pendingState 并停止执行，关闭等待在途写入及恢复状态保存。每账号最多一个调度scope，发送前先持久sending与attemptId，再重验登录绑定并调用固定原生执行器。成员状态waiting/sending/complete/fail/uncertain；任务状态waiting/waitSending/paused/stopped/blocked/complete/outTime。成员complete须取得文字明确submitted或全部媒体的匹配回执；任务complete表示本轮执行结束，也可能包含明确失败。确认提交只算平台提交，不是delivery/收件人送达或已读；原生拒绝可能发生在部分或全部提交之后，记uncertain，不选WPP或其他后备callee重发。WPP只有公开源码调查，当前没有该运行依赖或回退路径。
 
 `NativeSubmitGuard`另跟踪每账号真实原生Promise到settle。调度器Promise.race超时/abort不释放该守卫；仍pending时禁止新提交、删除结果或解除uncertain。只有原view实际destroyed才能提前释放，旧Promise回调不能删除新entry。重启遇sending转uncertain并blocked；不把进程退出视为未发送。调度器持久失败停止全部后续执行，retryPersistence只恢复存储并按是否已调用转成waiting/uncertain，不自动重发。日程采用本地日期窗口并保留每日边界，程序不运行时不承诺离线执行，也不建立Windows计划任务或服务。
+
+2026-11-11 账号视图失效续修：`destroyView`通知`MessageJobs.accountUnavailable(accountId)`，仅捕获该账号当前active scope。准备阶段在异步持久化前标记关闭意图，持久暂停后中断并收为waiting/paused、submitted:false；已调用原生或legacy执行器的操作按未明确提交结果收为uncertain/blocked，保留已知及同attempt迟到ACK，不宣称撤回。排队写入及中断前均复核scope身份，不取消后来任务；保存失败也释放旧执行，保留halt/pendingState并向宿主报告。关闭群发工具只退订进度，切其他账号只切视图，两者均不触发此账号关闭路径。原60秒执行超时与同账号原生在途守卫不变。
 
 ## 原生任务媒体提交（0.1.7）
 

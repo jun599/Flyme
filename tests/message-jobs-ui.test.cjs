@@ -307,7 +307,7 @@ test('picker待定期间禁保存/编辑并显示读取状态，取消恢复；�
   const pick=deferred(),original=savedJob(),service=mediaService({jobs:[original],choose:async()=>pick.promise}),ui=harness({invoke:service.invoke});await ui.open('A',{accounts:[account('A'),account('B')]});
   const pending=mediaButton(ui).onclick();await flush();assert.equal(ui.current.nodes.get('#job-save').disabled,true);assert.equal(ui.action('edit').disabled,true);assert.match(ui.current.nodes.get('#job-media-state').textContent,/正在处理/);await submit(ui);assert.ok(!ui.calls.some(value=>value.action==='saveMessageJob'));await ui.action('edit').onclick();assert.equal(ui.field('title').value,'');
   pick.resolve(null);await pending;assert.equal(ui.current.nodes.get('#job-save').disabled,false);assert.equal(mediaButton(ui).disabled,false);assert.equal(ui.action('edit').disabled,false);assert.deepEqual(mediaNames(ui),[]);
-  const choose=[mediaItem('keep'),new Error('Public over 100MiB')],failureService=mediaService({choose:async()=>{const value=choose.shift();if(value instanceof Error)throw value;return value;}}),failure=harness({invoke:failureService.invoke});await failure.open('A');await mediaButton(failure).onclick();await mediaButton(failure).onclick();assert.deepEqual(mediaNames(failure),['keep.png']);assert.match(failure.current.nodes.get('#modal-error').textContent,/over 100MiB/);assert.equal(mediaButton(failure).disabled,false);assert.equal(failureService.drafts.size,1);assert.deepEqual(failure.toasts,[]);
+  const choose=[mediaItem('keep'),new Error('单个媒体文件须为1字节至100MiB')],failureService=mediaService({choose:async()=>{const value=choose.shift();if(value instanceof Error)throw value;return value;}}),failure=harness({invoke:failureService.invoke});await failure.open('A');await mediaButton(failure).onclick();await mediaButton(failure).onclick();assert.deepEqual(mediaNames(failure),['keep.png']);assert.match(failure.current.nodes.get('#modal-error').textContent,/单个媒体文件须为1字节至100MiB/);assert.equal(mediaButton(failure).disabled,false);assert.equal(failureService.drafts.size,1);assert.deepEqual(failure.toasts,[]);
 });
 
 test('关闭/换表单释放草稿并拒绝迟到picker；迟到open也释放其返回草稿且不污染新表单',async()=>{
@@ -388,16 +388,52 @@ test('拖入多项按顺序复用同一草稿，关闭移除拖入事件且不�
 
 test('拖入中途失败保留成功附件、显示错误且后续可继续添加',async()=>{
   const service=mediaService(),imports=[];
-  const ui=harness({invoke:service.invoke,addDroppedTaskMedia:async(draftId,file)=>{imports.push(file.name);if(file.name==='bad')throw new Error('public invalid media');const draft=service.drafts.get(draftId);draft.mediaList.push(mediaItem(file.name));return structuredClone(draft);}});
+  const ui=harness({invoke:service.invoke,addDroppedTaskMedia:async(draftId,file)=>{imports.push(file.name);if(file.name==='bad')throw new Error('媒体内容与文件类型不符或格式不受支持');const draft=service.drafts.get(draftId);draft.mediaList.push(mediaItem(file.name));return structuredClone(draft);}});
   await ui.open('A');await ui.current.ondrop(droppedFiles([{name:'first'},{name:'bad'},{name:'later'}]));
-  assert.deepEqual(imports,['first','bad']);assert.deepEqual(mediaNames(ui),['first.png']);assert.match(ui.current.nodes.get('#modal-error').textContent,/invalid media/);assert.equal(mediaButton(ui).disabled,false);
+  assert.deepEqual(imports,['first','bad']);assert.deepEqual(mediaNames(ui),['first.png']);assert.match(ui.current.nodes.get('#modal-error').textContent,/媒体内容与文件类型不符或格式不受支持/);assert.equal(mediaButton(ui).disabled,false);
+  assert.match(ui.current.nodes.get('#modal-error').textContent,/导入第 2 项失败/);assert.match(ui.current.nodes.get('#modal-error').textContent,/本次已导入 1 项，后续 1 项未导入/);assert.match(ui.current.nodes.get('#modal-error').textContent,/原有和已导入的附件保留/);
   await ui.current.ondrop(droppedFiles([{name:'later'}]));assert.deepEqual(mediaNames(ui),['first.png','later.png']);assert.equal(ui.current.nodes.get('#modal-error').hidden,true);
+});
+
+test('媒体格式准备错误显示中文原因，明确未提交的成员仍可手动重试',async()=>{
+  for(const [reasonCode,hint]of [['media-metadata-unconfirmed','附件尺寸或时长未确认'],['native-media-upload-unconfirmed','原站未确认附件上传类型或数据'],['native-media-preparation-unconfirmed','原站未确认附件准备结果'],['native-media-preparation-failed','原站附件准备失败']]){
+    const job=savedJob({status:'complete',members:[{uid:'public-target',status:'fail',submitted:false,reasonCode}]}),ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([job])});
+    await ui.open('A');ui.expand(job.id);const text=ui.row(job.id).textContent;
+    assert.ok(text.includes(hint));assert.ok(!text.includes(reasonCode));assert.match(text,/失败，未提交/);assert.equal(ui.current.retries.length,1);
+  }
+});
+
+test('同一媒体回执存储错误根据已知ACK显示上下文，不推断尚未提交或全部已提交',async()=>{
+  for(const known of [false,true]){
+    const mediaList=Array.from({length:10},(_,index)=>mediaItem('public-'+index)),mediaResults=mediaList.map((item,index)=>({index,assetId:item.assetId,status:known?'submitted':'uncertain',...(known?{messageId:'public-ack-'+index}:{})}));
+    const job=savedJob({status:'blocked',mediaList,members:[{uid:'public-target',status:'uncertain',submitted:null,reasonCode:'media-progress-storage-unavailable',mediaResults}]}),ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([job])});
+    await ui.open('A');ui.expand(job.id);const text=ui.row(job.id).textContent;
+    assert.match(text,/附件回执存储不可用/);assert.doesNotMatch(text,/附件回执存储不可用，尚未提交/);assert.equal(ui.current.retries.length,0);
+    assert.equal(text.includes('已有部分附件提交'),known);assert.equal((text.match(/原站已确认提交/g)||[]).length,known?10:0);
+    if(known)assert.equal(ui.current.resolutions[0].children.find(value=>value.value==='not-submitted').disabled,true);
+  }
+});
+
+test('前项已有媒体ACK后再解码失败或取消，不显示整批尚未提交且不允许重试整批',async()=>{
+  for(const reasonCode of ['media-decode-unavailable','cancelled-before-submit']){
+    const mediaList=[mediaItem('first'),mediaItem('second')],job=savedJob({status:'blocked',mediaList,members:[{uid:'public-target',status:'uncertain',submitted:null,reasonCode,mediaResults:[{index:0,assetId:mediaList[0].assetId,status:'submitted',messageId:'public-first-ack'}]}]}),ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([job])});
+    await ui.open('A');ui.expand(job.id);const text=ui.row(job.id).textContent;
+    assert.match(text,/已有部分附件提交，请核对逐项回执，勿整批重发/);assert.match(text,/first\.png · 原站已确认提交/);assert.doesNotMatch(text,/附件无法解码，尚未提交|已取消，尚未提交/);assert.equal(ui.current.retries.length,0);
+  }
+});
+
+test('媒体导入保留Electron包装的固定错误，未知文件读取错误不暴露本地路径且可再次添加',async()=>{
+  const failures=[new Error("Error invoking remote method 'free:invoke': Error: 单个媒体文件须为1字节至100MiB"),new Error('请从文件管理器拖入本地图片或视频'),new Error('请拖入本地图片或视频文件'),Object.assign(new Error('EACCES: open Z:\\public-fixture-private-path\\file.png'),{code:'EACCES'}),mediaItem('recovered')],service=mediaService({choose:async()=>{const value=failures.shift();if(value instanceof Error)throw value;return value;}}),ui=harness({invoke:service.invoke});
+  await ui.open('A');await mediaButton(ui).onclick();assert.match(ui.current.nodes.get('#modal-error').textContent,/单个媒体文件须为1字节至100MiB/);assert.doesNotMatch(ui.current.nodes.get('#modal-error').textContent,/Error invoking/);
+  for(const fixed of ['请从文件管理器拖入本地图片或视频','请拖入本地图片或视频文件']){await mediaButton(ui).onclick();assert.ok(ui.current.nodes.get('#modal-error').textContent.includes(fixed));}
+  await mediaButton(ui).onclick();const safe=ui.current.nodes.get('#modal-error').textContent;assert.match(safe,/媒体文件导入失败，请检查格式、大小和读取权限/);assert.doesNotMatch(safe,/Z:|private-path|file\.png|EACCES/);assert.equal(mediaButton(ui).disabled,false);
+  await mediaButton(ui).onclick();assert.deepEqual(mediaNames(ui),['recovered.png']);assert.equal(ui.current.nodes.get('#modal-error').hidden,true);
 });
 
 test('任务处理完但全部未提交，外显失败计数和原因，执行记录按需展开',async()=>{
   const job=savedJob({status:'complete',members:Array.from({length:5},(_,index)=>({uid:'public-peer-'+index,status:'fail',submitted:false,reasonCode:'native-media-contract-unavailable'}))});
   const ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([job])});await ui.open('A');const markup=ui.current.nodes.get('#message-jobs-list').innerHTML;
-  assert.match(markup,/执行结束 · 已提交 0\/5 · 失败 5/);assert.match(markup,/<p class="inline-error" role="status">当前网站媒体接口未匹配，尚未提交<\/p>/);assert.match(markup,/<details><summary>执行记录/);assert.doesNotMatch(markup,/已完成 · 0\/5/);
+  assert.match(markup,/执行结束 · 已提交 0\/5 · 失败 5/);assert.match(markup,/<p class="inline-error" role="status">当前网站媒体接口未匹配，后续附件已停止<\/p>/);assert.match(markup,/<details><summary>执行记录/);assert.doesNotMatch(markup,/已完成 · 0\/5/);
 });
 
 test('大任务折叠不生成成员DOM；仅变动行更新，展开状态和创建草稿跨快照保留',async()=>{

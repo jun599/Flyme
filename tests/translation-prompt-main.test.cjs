@@ -4,11 +4,46 @@ const {translationPromptIdentity}=require('../src/core.cjs');
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 function harness(){
   const calls=[],services={one:{provider:'openai',prompt:'Use formal language',endpoint:'https://one.invalid/v1',model:'one'},two:{provider:'openai',prompt:'Use casual language',endpoint:'https://two.invalid/v1',model:'two'},google:{provider:'google'}};
-  const scope={readOnlyInspection:false,translationAttempts:new Map(),translationPromptIdentity,decode:value=>value,recordDiagnostic:()=>{},diagnosticErrorCode:()=>'',store:{state:{selectedId:'account',settings:{translation:{provider:'openai',prompt:'Translate concisely'},ai:{endpoint:'https://assistant.invalid/v1',model:'assistant',prompt:'assistant-only'},removeEndpoint:false}},translationService:(id,conversation)=>{calls.push({id,conversation});return services[conversation]||services.one;}},translate:async(service,input)=>{calls.push({service:JSON.parse(JSON.stringify(service)),text:input.text});return{text:'result'};}};
+  const scope={readOnlyInspection:false,AbortController,googleServiceQueries:new Set(),translationAttempts:new Map(),translationPromptIdentity,decode:value=>value,recordDiagnostic:()=>{},diagnosticErrorCode:()=>'',store:{state:{selectedId:'account',settings:{translation:{provider:'openai',prompt:'Translate concisely'},ai:{endpoint:'https://assistant.invalid/v1',model:'assistant',prompt:'assistant-only'},removeEndpoint:false}},translationService:(id,conversation)=>{calls.push({id,conversation});return services[conversation]||services.one;}},translate:async(service,input)=>{calls.push({service:JSON.parse(JSON.stringify(service)),text:input.text});return{text:'result'};}};
   const serviceStart=source.indexOf('async function withCurrentService('),serviceEnd=source.indexOf('function isForegroundView(',serviceStart);
   const start=source.indexOf('function translationCacheIdentity('),end=source.indexOf('async function exportConfiguration(',start);assert.ok(start>0&&end>start);vm.runInNewContext(source.slice(serviceStart,serviceEnd)+source.slice(start,end),scope);
   return {scope,calls,services};
 }
+function savedSettings(h){
+  const {settingsConfig,DEFAULT_SETTINGS}=require('../src/core.cjs'),store=h.scope.store;
+  store.state.settings=structuredClone(DEFAULT_SETTINGS);store.state.settings.translation={...DEFAULT_SETTINGS.translation,provider:'google'};
+  store.voiceService=()=>store.state.settings.voice;store.commit=value=>{store.state=value;};
+  const scope={...h.scope,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme(){},applyMessageNoticeMode(){},telegramLocalization:null,voiceBridge:null,chatBridge:{update(){}},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
+  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setMessageNotice:',start);
+  vm.runInNewContext('globalThis.save=({'+source.slice(start,end)+'}).saveSettings;',scope);return scope.save;
+}
+
+test('独立Google翻译在配置保存后中止旧请求和退避，不继续补试；仅切账号不取消',async()=>{
+  const {translate}=require('../src/core.cjs'),h=harness(),save=savedSettings(h);let calls=0,resolveStarted;
+  const started=new Promise(resolve=>{resolveStarted=resolve;});
+  h.scope.translate=(config,input,decode)=>translate(config,input,decode,async()=>{calls++;resolveStarted();return new Response('public busy',{status:429,headers:{'Retry-After':'1'}});});
+  const task=h.scope.translateTool({text:'Public stale configuration',from:'en',to:'zh'});
+  await started;save({translation:{provider:'openai',endpoint:'https://unused.invalid/v1',model:'public-model'}});
+  await assert.rejects(task,error=>error.code==='SERVICE_CONFIG_CHANGED');
+  await new Promise(resolve=>setTimeout(resolve,1050));assert.equal(calls,1);assert.equal(h.scope.googleServiceQueries.size,0);
+  save({translation:{provider:'google'}});let finish;
+  h.scope.translate=(_config,input)=>new Promise(resolve=>{finish=()=>{assert.equal(input.signal.aborted,false);resolve({text:'Public current result'});};});
+  const current=h.scope.translateTool({text:'Public independent tool',from:'en',to:'zh'});h.scope.store.state.selectedId='other-account';save({messageSound:false});finish();
+  assert.equal((await current).text,'Public current result');assert.equal(h.scope.googleServiceQueries.size,0);
+});
+
+test('独立Google工具成功、失败均清理取消控制器；OpenAI服务不加入Google控制集',async()=>{
+  const h=harness(),save=savedSettings(h);
+  for(const failing of [false,true]){
+    h.scope.translate=async(_config,input)=>{assert.equal(input.signal instanceof AbortSignal,true);assert.equal(h.scope.googleServiceQueries.size,1);if(failing)throw Error('Public terminal Google failure');return{text:'Public successful Google'};};
+    const task=h.scope.translateTool({text:'Public lifecycle',from:'en',to:'zh'});
+    if(failing)await assert.rejects(task,/Public terminal/);else assert.equal((await task).text,'Public successful Google');
+    assert.equal(h.scope.googleServiceQueries.size,0);
+  }
+  save({translation:{provider:'openai',endpoint:'https://unused.invalid/v1',model:'public-model'}});
+  h.scope.translate=async(_config,input)=>{assert.equal(input.signal,undefined);assert.equal(h.scope.googleServiceQueries.size,0);return{text:'Public OpenAI'};};
+  assert.equal((await h.scope.translateTool({text:'Public unchanged route',from:'en',to:'zh'})).text,'Public OpenAI');
+});
 test('实际主进程翻译回调以消息来源对象选择服务和prompt缓存，当前header不能覆盖来源',async()=>{
   const h=harness(),record={id:'account',context:{conversationId:'one'}};
   assert.notEqual(h.scope.translationCacheIdentity('account','one'),h.scope.translationCacheIdentity('account','two'));

@@ -61,6 +61,17 @@ test('聊天范围显示账号强制禁中文的有效状态，禁用关闭并�
   assert.equal(ui.nodes.get('#quick-prohibit-chinese').checked,true);assert.equal(ui.nodes.get('#quick-prohibit-chinese').disabled,false);
 });
 
+test('聊天范围遵守账号群频道总闸并显示当前群关闭，保留原聊天偏好',()=>{
+  const ui=quickbar({});ui.account.translation.incoming=ui.account.translation.outgoing=true;ui.account.translation.group=false;
+  ui.account.chatSettings['public-peer'].translation.group=true;
+  vm.runInContext("conversation=()=>({id:'public-peer',key:'telegram-k:public-peer',kind:'group'});",ui.context);
+  ui.render();assert.equal(ui.effective().group,false);assert.equal(ui.nodes.get('#quick-group').checked,false);assert.equal(ui.nodes.get('#quick-group').disabled,true);
+  assert.match(ui.nodes.get('#quick-group').title,/账号.*群|账号默认/);assert.match(ui.nodes.get('#quick-language').textContent,/群组.*关闭|当前会话仅显示原文/);
+  assert.equal(ui.account.chatSettings['public-peer'].translation.group,true,'master switch does not erase chat preferences');
+  ui.account.translation.group=true;ui.render();assert.equal(ui.effective().group,true);assert.equal(ui.nodes.get('#quick-group').disabled,false);
+  ui.nodes.get('#translation-scope').value='account';ui.account.translation.group=false;ui.render();assert.equal(ui.nodes.get('#quick-group').disabled,false,'account master remains editable');
+});
+
 test('账号强制禁中文时迟到的聊天关闭操作明确失败，原偏好保留；账号关闭后仍可修改聊天偏好',async()=>{
   const ui=quickbar({accountBan:true,chatBan:true}),writes=[];
   ui.context.quickEditTarget=()=>({key:'public-target',accountId:ui.account.id,scope:ui.nodes.get('#translation-scope').value,conversationId:'public-peer',kind:'private'});

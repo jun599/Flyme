@@ -146,7 +146,7 @@ function conversation() {
 function effectiveTranslation() {
   const account = selectedAccount(); if (!account) return {};
   const context = conversation(), translation = {...account.translation,...account.chatSettings?.[context.id]?.translation,...state.sharedStyles?.[account.platform]};
-  return {...translation,incoming:!!account.translation.incoming && !!translation.incoming,outgoing:!!account.translation.outgoing && !!translation.outgoing,prohibitChinese:!!account.translation.prohibitChinese || !!translation.prohibitChinese};
+  return {...translation,incoming:!!account.translation.incoming && !!translation.incoming,outgoing:!!account.translation.outgoing && !!translation.outgoing,group:!!account.translation.group && !!translation.group,prohibitChinese:!!account.translation.prohibitChinese || !!translation.prohibitChinese};
 }
 function providerOptions(value) { const entries = [['default','跟随全局服务'],['google','Google'],['openai','OpenAI API']]; if (value === 'libretranslate') entries.push(['libretranslate','LibreTranslate（已有配置）']); return options(entries,value || 'default'); }
 
@@ -300,6 +300,7 @@ function updateState(nextState) {
   const notificationFailure=state.runtime?.notificationFailure;
   setText($('#setting-message-notice-status'),state.settings.messageNotice==='off' ? '系统通知已关闭；此项选择后立即保存' : notificationFailure ? notificationFailure.code==='HRESULT_803E0114' ? '最近一次系统通知被 Windows 阻止，请检查 Windows 的系统通知设置。' : '最近一次系统通知未能送达，请查看本地日志。' : '选择后立即保存；后台通知仅在未查看对应聊天时显示');
   if(renderChanged('about',[state.runtime?.version,state.runtime?.electron,state.runtime?.chrome,state.runtime?.node]))renderAbout();
+  if (blockedChatAction?.scope === 'status' && selectedAccount()?.isOff) blockedChatAction = null;
   if (lastSelectedId !== state.selectedId) {
     blockedChatAction = null;
     cancelPendingChat().catch(error => toast(errorMessage(error),true));
@@ -389,10 +390,11 @@ function messageActivityNotice() {
   if(['telegram-k','telegram-z'].includes(account.platform)){
     const activity=currentView.telegramActivity;
     if(!activity||activity.state==='ready')return '';
-    const reasons={'origin-unconfirmed':'网页来源无法确认','event-contract-unavailable':'原生消息监听接口不可用','native-metadata-unavailable':'原生消息元数据暂不可用','dedup-capacity-reached':'去重记录达到安全上限','pending-capacity-reached':'待确认消息过多','event-counter-overflow':'本页来信计数超出可安全表示范围'};
+    const reasons={'origin-unconfirmed':['网页来源无法确认','the page origin could not be confirmed'],'reader-unavailable':['页面载入后未检测到提醒适配器','the alert adapter was not found after page initialization'],'module-not-declared':['当前 Telegram 网页未声明已适配的模块','the current Telegram page does not declare the supported module'],'module-load-failed':['Telegram 原生模块加载失败，本页内重试无法恢复','the native Telegram module failed to load and cannot be retried in this document'],'context-contract-unavailable':['当前 Telegram 模块的聊天接口不匹配','the current Telegram module has an unsupported chat interface'],'event-contract-unavailable':['页面初始化后未检测到所需消息监听接口','the required message listener interface was not found after page initialization'],'native-metadata-unavailable':['原生消息元数据暂不可用','native message metadata is temporarily unavailable'],'dedup-capacity-reached':['去重记录达到安全上限','deduplication records reached the safe limit'],'pending-capacity-reached':['待确认消息过多','too many messages are awaiting confirmation'],'event-counter-overflow':['本页来信计数超出可安全表示范围','this page arrival counter exceeded the safe range']};
     if(!Object.hasOwn(reasons,activity.reason))return '';
-    if(state.settings?.locale==='en-US')return 'Telegram new-message alerts are paused. Refresh this account window to check again. Platform messaging and translation remain available.';
-    return `Telegram 新消息提醒检测已暂停：${reasons[activity.reason]}。请刷新该账号窗口重新检测；平台消息收发和翻译仍可使用。`;
+    const incompatible=['module-not-declared','context-contract-unavailable','event-contract-unavailable'].includes(activity.reason);
+    if(state.settings?.locale==='en-US')return `Telegram new-message alerts are paused: ${reasons[activity.reason][1]}. Save any unsent draft, then refresh this account window to check again.${incompatible?' If this persists, this Telegram page version needs adapter support.':''} Messaging and translation have separate status indicators.`;
+    return `Telegram 新消息提醒检测已暂停：${reasons[activity.reason][0]}。请先保存未发送草稿，再刷新该账号窗口重新检测。${incompatible?'刷新后仍出现时，需要适配当前网页版本。':''}聊天与翻译请以各自状态为准。`;
   }
   const activity=currentView.waActivity;
   if(!account||account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform)||activity?.state!=='unavailable')return '';
@@ -406,12 +408,26 @@ function messageActivityNotice() {
 }
 
 function renderChatActionNotice() {
-  const element=$('#chat-action-notice'),account=selectedAccount(),previous=element.textContent,wasHidden=element.hidden;
+  const element=$('#chat-action-notice'),text=$('#chat-action-notice-text'),retry=$('#telegram-arrival-recheck'),account=selectedAccount(),previous=text.textContent,wasHidden=element.hidden,wasRetryHidden=retry.hidden;
   let message='';
   if(account&&state.runtime.readOnlyInspection)message='只读结构检查：自动翻译、助手和桌面写操作已暂停；本次检查不输入或发送消息。';
   else message=[account&&blockedChatAction?.accountId===account.id?blockedChatAction.error:'',messageActivityNotice(),state.runtime?.translationCacheWarning].filter(Boolean).join(' ');
-  element.textContent=message;element.hidden=!message;
-  if(previous!==message||wasHidden!==element.hidden)scheduleView();
+  text.textContent=message;element.hidden=!message;
+  retry.hidden=!!state.runtime.readOnlyInspection||!['telegram-k','telegram-z'].includes(account?.platform)||!messageActivityNotice();
+  retry.textContent=state.settings?.locale==='en-US'?'Check again':'重新检测';
+  if(previous!==message||wasHidden!==element.hidden||wasRetryHidden!==retry.hidden)scheduleView();
+}
+
+async function recheckTelegramActivity() {
+  const account=selectedAccount();
+  if(!account||account.isOff||state.runtime.readOnlyInspection||!['telegram-k','telegram-z'].includes(account.platform)||!messageActivityNotice())return;
+  const accountId=account.id,english=state.settings?.locale==='en-US';
+  await confirmAction(english?'Recheck Telegram alerts':'重新检测 Telegram 新消息提醒',english?'This refreshes the current account page and may clear its unsent draft. Save your draft before continuing. No message will be sent.':'这会刷新当前账号页面，可能清除页面中未发送的草稿。请先保存草稿，再确认刷新；不会发送消息。',async({isCurrent,closeIfCurrent})=>{
+    const current=selectedAccount();
+    if(!isCurrent()||current?.id!==accountId||current.isOff||state.runtime.readOnlyInspection){closeIfCurrent();return;}
+    await invoke('navigate',{accountId,command:'reload',requireOpen:true});
+    closeIfCurrent();
+  },{label:english?'Refresh and recheck':'刷新并重新检测'});
 }
 
 function renderAutoTranslationToggle(input, translation) {
@@ -450,11 +466,14 @@ function renderSelectedAccount() {
   renderQuickField('quick-font-color',safeColor(translation.fontColor));
   const masterOffNote = '账号总开关已关闭；所有聊天仅显示原文，翻译区和入口隐藏，单独设置保留。';
   const effective = effectiveTranslation();
-  const translationNote = !account ? '' : !accountTranslationOn ? masterOffNote : context.id ? `当前聊天自动翻译开关：${effective.incoming || effective.outgoing ? '已开启' : '已关闭'}；账号总开关已开启。` : '账号总开关已开启。';
+  const groupPaused = ['group','channel'].includes(context.kind) && !effective.group;
+  const translationNote = !account ? '' : !accountTranslationOn ? masterOffNote : groupPaused ? '群组/频道翻译已关闭；当前会话仅显示原文。' : context.id ? `当前聊天自动翻译开关：${effective.incoming || effective.outgoing ? '已开启' : '已关闭'}；账号总开关已开启。` : '账号总开关已开启。';
   const chineseNote = !account ? '' : accountChineseRequired ? '禁止发汉字：账号强制开启，当前聊天不能关闭。' : effective.prohibitChinese ? '禁止发汉字：当前聊天已开启。' : '禁止发汉字：已关闭。';
   $('#quick-language').textContent = [translationNote,chineseNote].filter(Boolean).join(' ');
   $('#quick-language').title = '字号与颜色在同平台账号间共享；通道和语言按所选范围保存。群聊与频道按群翻译开关处理；无法识别来源的消息暂停自动翻译。';
   for (const id of ['auto-translation-toggle','outgoing-to','quick-to','quick-provider','quick-group','quick-prohibit-chinese','quick-font-size','quick-font-color']) $('#'+id).disabled = !account;
+  $('#quick-group').disabled = !account || ($('#translation-scope').value === 'conversation' && !account.translation.group);
+  $('#quick-group').title = $('#translation-scope').value === 'conversation' && !account?.translation.group ? '账号群组/频道翻译总开关已关闭，请先在“账号默认”范围开启；当前聊天偏好保留。' : '群聊和频道共同遵守账号总开关；当前聊天可进一步关闭。';
   $('#quick-prohibit-chinese').disabled = !account || ($('#translation-scope').value === 'conversation' && accountChineseRequired);
   $('#quick-prohibit-chinese').title = accountChineseRequired && $('#translation-scope').value === 'conversation' ? '账号禁止发汉字总开关已强制开启；请在“账号默认”范围关闭。' : '账号开启后所有聊天强制禁止发汉字；账号关闭时，当前聊天仍可单独开启。';
   $('#auto-translation-toggle').disabled = !account || ($('#translation-scope').value === 'conversation' && !accountTranslationOn);
@@ -643,8 +662,20 @@ function fillSettings() {
 function renderAbout() {
   const runtime = state.runtime || {};
   $('#window-brand-title').textContent = `Flyme ${runtime.version || '—'}`;
+  renderAppUpdate();
   $('#about-version').textContent = `版本 ${runtime.version || '—'}`;
   $('#runtime-details').innerHTML = [['Electron',runtime.electron],['Chromium',runtime.chrome],['Node.js',runtime.node]].map(([name,value]) => ui`<dt>${name}</dt><dd>${escapeHTML(value || '—')}</dd>`).join('');
+}
+
+function renderAppUpdate() {
+  const update=state.runtime?.appUpdate||{},button=$('#restart-update');
+  const labels={checking:'检查中…',downloading:'下载 {percent}%',preparing:'准备中…',installing:'安装中…',error:'重试更新'};
+  const busy=['checking','downloading','preparing','installing'].includes(update.phase);
+  button.textContent=t(labels[update.phase]||'重启更新',{percent:update.percent||0});
+  button.disabled=!update.supported||busy;
+  button.setAttribute('aria-busy',String(busy));
+  button.title=update.message||t(update.supported?'检查并下载安装最新版，完成后自动重启':'请使用 Windows 安装版，开发和便携目录不支持重启更新');
+  $('#app-update-status').textContent=update.phase==='downloading'?`${update.message} ${update.percent}%`:button.title;
 }
 
 function viewPayload() {
@@ -776,6 +807,17 @@ async function submitChatSend(action) {
 }
 
 async function handleChatEvent(event) {
+  if(event?.stage==='status-blocked'||event?.stage==='status-attempt'){
+    const account=selectedAccount();
+    if(!account||account.id!==event.accountId||account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform)||!workspaceVisible())return;
+    if(event.stage==='status-attempt'){
+      if(blockedChatAction?.accountId===account.id&&blockedChatAction.scope==='status'){blockedChatAction=null;renderChatActionNotice();}
+    }else{
+      blockedChatAction={accountId:account.id,scope:'status',code:event.code,error:event.error};
+      renderChatActionNotice();toast(event.error,true);
+    }
+    return;
+  }
   if (event?.stage === 'open-broadcast') {
     const account = selectedAccount();
     if (!account || account.id !== event.accountId || account.platform !== 'whatsapp' || account.isOff || !workspaceVisible()) return;
@@ -1311,6 +1353,7 @@ async function saveAccountTranslation(patch, target = quickEditTarget()) {
     if (target.scope === 'conversation') {
       if (!target.conversationId) throw new Error('当前聊天对象没有稳定标识，不能保存对象覆盖');
       if (patch.prohibitChinese === false && account.translation.prohibitChinese) throw new Error('账号禁止发汉字总开关已强制开启，请在“账号默认”范围关闭');
+      if (patch.group === true && !account.translation.group) throw new Error('账号群组/频道翻译总开关已关闭，请先在“账号默认”范围开启');
       await mutate('saveConversationTranslation',{accountId:target.accountId,conversationId:target.conversationId,kind:target.kind === 'channel' ? 'group' : target.kind,translation:patch});
     } else await mutate('saveAccount',{id:account.id,translation:patch});
   } catch (error) { renderSelectedAccount(); throw error; }
@@ -1485,11 +1528,13 @@ async function testTranslationService() {
 }
 
 function setupEvents() {
+  $('#restart-update').onclick=run(async()=>{const result=await invoke('restartUpdate');if(result.phase==='current')toast(t('当前版本无需更新'));});
   $('#smart-reply').onclick = run(generateSmartReply);
   $('#smart-reply-last').onclick = run(showSmartReplyResult);
   $$('[data-page]').forEach(button => { button.onclick = run(() => button.dataset.page === 'workspace' ? showWorkspace() : setPage(button.dataset.page)); });
   $$('[data-window]').forEach(button => { button.onclick = run(() => invoke('window',{command:button.dataset.window})); });
   $$('[data-navigate]').forEach(button => { button.onclick = run(() => invoke('navigate',{accountId:state.selectedId,command:button.dataset.navigate})); });
+  $('#telegram-arrival-recheck').onclick = run(recheckTelegramActivity);
   $('#home-workspace').onclick = run(() => showWorkspace(state.currentPlatform || 'all'));
   $('#sidebar-add').onclick = run(() => setPage('home'));
   $('#close-current-window').onclick = run(() => { const account = selectedAccount(); if (account) return confirmCloseWindow(account.id); });
@@ -1685,6 +1730,7 @@ async function start() {
   try {
     if (!window.free?.onState || !window.free?.onView) throw new Error('本地应用连接不可用，请使用项目启动命令运行，不能直接用浏览器打开 HTML。');
     window.free.onState(updateState);
+    window.free.onAppUpdate?.(update=>{state.runtime.appUpdate=update;renderAppUpdate();});
     window.free.onAI?.(event => { if (event.requestId !== aiRequestId || !aiLoading) return; if (event.stage === 'delta') { aiStreamText = typeof event.text === 'string' ? event.text : aiStreamText + (event.delta || ''); renderAIMessages(); } });
     window.free.onChat?.(event => { handleChatEvent(event).catch(error => toast(errorMessage(error),true)); });
     window.free.onNotice?.(event => { if(event?.type==='app-error'){toast('本地操作失败：'+(typeof event.error==='string'?event.error.slice(0,2000):'未知错误'),true);return;}playMessageSound(event).catch(error => toast(`新消息提示音播放失败：${errorMessage(error)}`,true)); });
@@ -1697,10 +1743,11 @@ async function start() {
         updateNewMessageCount(view.accountId,displayUnreadCount(view.accountId));renderSidebarApps();refreshAccountIndicators();
       }
       if (view.accountId && view.accountId !== state.selectedId) return;
-      if(Object.hasOwn(view,'conversationKey')&&view.conversationKey!==currentView.conversationKey)blockedChatAction=null;
+      if(Object.hasOwn(view,'conversationKey')&&view.conversationKey!==currentView.conversationKey&&blockedChatAction?.scope!=='status')blockedChatAction=null;
       if(contextMenu?.backgroundId===state.selectedId && contextMenu.covered && (Object.hasOwn(view,'viewId')&&view.viewId!==contextMenu.backgroundViewId || view.url&&view.url!==contextMenu.backgroundURL || Object.hasOwn(view,'navigationRevision')&&view.navigationRevision!==contextMenu.backgroundRevision)) closeContextMenu();
       if(!Object.hasOwn(view,'selection')&&!renderChanged('selected-view',[state.selectedId,view]))return;
       const documentChanged=['viewId','navigationRevision'].some(key=>Object.hasOwn(view,key)&&view[key]!==currentView[key]);
+      if(documentChanged&&blockedChatAction?.scope==='status')blockedChatAction=null;
       currentView = {...currentView,...view,...(documentChanged&&!Object.hasOwn(view,'telegramLocalization')?{telegramLocalization:null}:{})};
       if (view.url) $('#browser-address').textContent = view.url;
       if (view.title) $('#browser-page-title').textContent = view.title;

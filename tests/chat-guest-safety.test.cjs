@@ -336,7 +336,20 @@ test('四平台原生非汉字直接走网站原发送路径，辅助框仍走�
   g.run("pending=null;config.conversationKey='old-context';refreshContext=()=>{context={conversationKey:'new-context',conversationType:'private',reason:''};return context;}");assert.equal(g.run("shouldIntercept({value:'12345'})"),false,'non-Han native send does not call or wait for outgoing translation');
 });
 
-test('TGK含汉字URL的原生Enter和点击仍被截获；中文未知对象及群组关闭不调用翻译或发送',()=>{
+test('群频道翻译关闭只关闭发送翻译；四平台中文门仍独立作用于Enter、点击和submit',()=>{
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const kind of ['group','channel'])for(const ban of [false,true])for(const action of ['enter','click','submit']){
+    const g=twoStepGuest();Object.assign(g.context,{unitPlatform:platform,unitKind:kind,unitBan:ban});
+    g.run(`adapterName=unitPlatform;auxiliaryInput=null;config.accountGroupTranslation=false;config.translation.group=true;config.translation.prohibitChinese=unitBan;unitNative.getAttribute=()=>null;unitNative.innerText='公开群中文草稿';context={conversationId:'public-group',conversationKey:'public-group',conversationType:unitKind,reason:''};unitForm={};unitNative.closest=selector=>selector==='form'?unitForm:null;unitSendButton={};resolveSend=()=>unitSendButton;contextBridge.executeInMainWorld=()=>({composing:false,enterIsSend:true});`);
+    const native=g.run('unitNative'),target=action==='click'?g.run('unitSendButton'):action==='submit'?g.run('unitForm'):native;
+    g.event(action==='enter'?'keydown':action,{target,composedPath:()=>[target]});
+    assert.equal(g.counts.prevented>0,ban,JSON.stringify({platform,kind,ban,action}));
+    assert.equal(g.sent.filter(value=>value.channel==='free:chat:prepare-send').length,0);
+    assert.equal(g.run('unitNative.innerText'),'公开群中文草稿');
+    if(ban)assert.equal(g.sent.at(-1).payload.code,'chinese-prohibited');
+  }
+});
+
+test('TGK含汉字URL的原生Enter和点击仍被截获；未知对象保持禁止不明翻译',()=>{
   for(const action of ['enter','click']){
     const g=twoStepGuest();g.run(`adapterName='telegram-k';auxiliaryInput=null;config.translation.prohibitChinese=true;unitNative.innerText='https://example.invalid/中文';unitSendButton={};resolveSend=()=>unitSendButton;`);
     assert.equal(g.run('shouldIntercept(unitNative)'),true);
@@ -344,7 +357,7 @@ test('TGK含汉字URL的原生Enter和点击仍被截获；中文未知对象及
     if(action==='enter')g.event('keydown',{target:native,composedPath:()=>[native]});else g.event('click',{target:button,composedPath:()=>[button]});
     assert.equal(g.sent.filter(x=>x.channel==='free:chat:prepare-send').length,1);assert.equal(g.run('unitSubmits'),0);assert.equal(g.run('unitNative.innerText'),'https://example.invalid/中文');assert.ok(g.counts.prevented>0);
   }
-  for(const kind of ['unknown','group']){
+  for(const kind of ['unknown']){
     const g=twoStepGuest();g.context.unitKind=kind;g.run(`adapterName='telegram-k';auxiliaryInput=null;unitNative.innerText='公开保护中文草稿';context={conversationId:unitKind==='group'?'100@g.us':'',conversationKey:unitKind==='group'?'unit-group':'',conversationType:unitKind,reason:''};`);
     assert.equal(g.run('shouldIntercept(unitNative)'),true);const native=g.run('unitNative');g.event('keydown',{target:native,composedPath:()=>[native]});assert.equal(g.run('unitSubmits'),0);assert.equal(g.sent.filter(value=>value.channel==='free:chat:prepare-send').length,0);assert.equal(g.sent.at(-1).channel,'free:chat:blocked-send');assert.equal(g.sent.at(-1).payload.code,kind==='group'?'group-disabled':'unidentified-conversation');assert.equal(g.run('unitNative.innerText'),'公开保护中文草稿');
   }

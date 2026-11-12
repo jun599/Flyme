@@ -44,11 +44,39 @@ test('双WA/TGK/TGZ独立能力仅手动begin后接受原生音频，转写→�
   }
 });
 
-test('语音独立关闭与自动翻译开关均不允许自动上传，手动不受文字自动开关影响',async t=>{
+test('消息翻译总闸关闭时语音手动与自动均不得上传，重开保留历史手动处理',async t=>{
   const h=harness(t);h.config.enabled=false;assert.throws(()=>h.begin(),/语音翻译已关闭/);assert.equal(h.calls.length,0);
   h.config.enabled=true;h.translation.incoming=false;assert.throws(()=>h.begin({automatic:true}),/自动翻译已关闭/);
-  const manual=h.begin();await h.run(manual.requestId);assert.equal(h.calls.length,2);
+  assert.throws(()=>h.begin(),/自动翻译已关闭/);assert.equal(h.calls.length,0);
+  h.translation.incoming=true;const manual=h.begin();await h.run(manual.requestId);assert.equal(h.calls.length,2);
   h.bridge.update();const pushed=h.sent.at(-1);assert.equal(pushed.name,'free:voice:config');assert.deepEqual(pushed.payload,{enabled:true,automatic:true});assert.ok(!JSON.stringify(pushed.payload).includes('encrypted'));
+});
+
+test('四平台消息语音begin/run同时受总闸与严格群类型策略控制，旧token不能上传',async t=>{
+  const {ChatBridge}=require('../src/chat-bridge.cjs');
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const kind of ['private','group','channel','unknown'])for(const incoming of [false,true])for(const group of [false,true])await t.test(`${platform}/${kind}/${incoming}/${group}`,async t=>{
+    const h=harness(t,platform);h.record.context.conversationType=kind;Object.assign(h.translation,{incoming,group});
+    const chat={getAccount:()=>h.account,getTranslation:()=>h.translation,effectiveConversationType:ChatBridge.prototype.effectiveConversationType};
+    h.bridge.verifyContext=(record,payload)=>ChatBridge.prototype.contextPolicy.call(chat,record,payload);
+    const allowed=incoming&&(kind==='private'||group&&['group','channel'].includes(kind));
+    if(!allowed){assert.throws(()=>h.begin());assert.throws(()=>h.begin({automatic:true}));assert.equal(h.bridge.requests.size,0);assert.equal(h.calls.length,0);return;}
+    const request=h.begin();h.translation.incoming=false;
+    await assert.rejects(h.run(request.requestId),/自动翻译已关闭/);assert.equal(h.calls.length,0);h.bridge.update();assert.equal(h.bridge.requests.size,0);
+    h.translation.incoming=true;const next=h.begin();await h.run(next.requestId);assert.deepEqual(h.calls.map(value=>value.type),['transcribe','translate']);
+  });
+});
+
+test('消息总闸关闭不清语音成功缓存，重开同音频复用且不再次调用服务',async t=>{
+  const directory=cacheDirectory(t),file=path.join(directory,'voice-cache.json'),h=harness(t,'whatsapp',{cacheFile:file}),first=h.begin();
+  const value=await h.run(first.requestId);assert.equal(value.cached,false);assert.equal(h.calls.length,2);const before=fs.readFileSync(file,'utf8');
+  h.translation.incoming=false;h.bridge.update();assert.throws(()=>h.begin(),/自动翻译已关闭/);assert.equal(fs.readFileSync(file,'utf8'),before);assert.equal(h.calls.length,2);
+  h.translation.incoming=true;const next=h.begin(),restored=await h.run(next.requestId);assert.equal(restored.cached,true);assert.equal(restored.text,value.text);assert.equal(h.calls.length,2);assert.equal(fs.readFileSync(file,'utf8'),before);
+});
+
+test('消息总闸关闭取消已开始语音，不将迟到转写送往文字API',async t=>{
+  let release;const h=harness(t,'whatsapp',{transcribe:()=>new Promise(resolve=>release=resolve)}),request=h.begin(),running=h.run(request.requestId),rejected=assert.rejects(running,/取消/);
+  await new Promise(setImmediate);assert.equal(h.calls.length,1);h.translation.incoming=false;h.bridge.update();await rejected;assert.equal(h.calls[0].signal.aborted,true);assert.equal(h.bridge.requests.size,0);
+  release({text:'Public late transcript'});await new Promise(setImmediate);assert.equal(h.calls.filter(value=>value.type==='translate').length,0);
 });
 
 test('后台自动语音共享并发1的独立队列；切换账号只取消手动任务，不取消自动任务',async t=>{

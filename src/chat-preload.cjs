@@ -1,6 +1,20 @@
 'use strict';
 // The guest is sandboxed and isolated. Nothing is exposed to the page's main world.
 const { ipcRenderer, contextBridge } = require('electron');
+// Sandboxed preload cannot require the host formatter. Contract tests keep
+// this budget and X/Y whole-message accounting identical to smart-reply.cjs.
+const MAX_REPLY_CONTEXT_CHARS=30000;
+function replyContextError(code){const error=new Error(code==='SMART_REPLY_CONTEXT_LIMIT'?'聊天上下文超过30000字符，消息未截断或发送给AI':'智能回复上下文无效，未发送给AI');error.code=code;return error;}
+function replyContextErrorFields(error){
+  const code=error?.code;
+  return ['SMART_REPLY_CONTEXT_LIMIT','SMART_REPLY_CONTEXT_INVALID'].includes(code)?{error:replyContextError(code).message,errorCode:code}:{error:error.message};
+}
+function appendReplyContext(selected,sender,value){
+  if(!['self','other'].includes(sender)||typeof value!=='string'||!value.trim())throw replyContextError('SMART_REPLY_CONTEXT_INVALID');
+  const text=value.trim(),characters=selected.reduce((sum,message)=>sum+2+message.text.length,0)+selected.length+2+text.length;
+  if(characters>MAX_REPLY_CONTEXT_CHARS){if(!selected.length)throw replyContextError('SMART_REPLY_CONTEXT_LIMIT');return false;}
+  selected.push({sender,text});return true;
+}
 
 const adapters = {
   whatsapp: {
@@ -415,12 +429,14 @@ function readTelegramUnreadInMainWorld(platform) {
 }
 function readTelegramArrivalsInMainWorld(platform, enabled) {
   const reader=Object.getOwnPropertyDescriptor(window,Symbol.for('flyme.telegram.context.v1'))?.value;
-  return typeof reader?.arrivals==='function'?reader.arrivals(platform,enabled):{state:'unavailable',reason:'event-contract-unavailable',sequence:0,audibleSequence:0};
+  if(typeof reader?.arrivals==='function')return reader.arrivals(platform,enabled);
+  const waiting=document.readyState!=='complete'||performance.now()-(performance.getEntriesByType('navigation')[0]?.domComplete||0)<15000;
+  return {state:waiting?'waiting':'unavailable',reason:waiting?'reader-loading':'reader-unavailable',sequence:0,audibleSequence:0};
 }
 function publishTelegramArrivals() {
   if(stopped||!telegramAdapter()||!Number.isSafeInteger(config.configRevision))return;
-  let snapshot={state:'unavailable',reason:'event-contract-unavailable',...telegramArrivalLast};
-  try{snapshot=contextBridge.executeInMainWorld({func:readTelegramArrivalsInMainWorld,args:[adapterName,!inspectionOnly()]});}catch{snapshot.reason='native-metadata-unavailable';}
+  let snapshot={state:'waiting',reason:'reader-loading',...telegramArrivalLast};
+  try{snapshot=contextBridge.executeInMainWorld({func:readTelegramArrivalsInMainWorld,args:[adapterName,!inspectionOnly()]});}catch{snapshot={state:'unavailable',reason:'native-metadata-unavailable',...telegramArrivalLast};}
   if(Number.isSafeInteger(snapshot.sequence)&&Number.isSafeInteger(snapshot.audibleSequence)){telegramArrivalLast={sequence:snapshot.sequence,audibleSequence:snapshot.audibleSequence};}
   const signature=JSON.stringify([config.configRevision,snapshot]);if(signature===telegramArrivalSignature)return;
   telegramArrivalSignature=signature;
@@ -873,8 +889,17 @@ function translationPauseReason() {
   if (config.conversationKey !== undefined && config.conversationKey !== context.conversationKey) return '正在加载当前聊天对象配置，自动翻译已暂停';
   return context.conversationType !== 'private' && config.translation?.group !== true ? '群组/频道翻译已关闭，消息不会发往翻译服务' : '';
 }
-function incomingAllowed(record) { return !!adapter && !config.settings?.readOnlyInspection && ((record?.sourceKind==='native-message'||record?.star===true)&&record.sourceConversationId&&['whatsapp','whatsapp-pure'].includes(adapterName)||(['whatsapp','whatsapp-pure'].includes(adapterName)||config.translation?.incoming&&config.serviceReady) && !translationPauseReason() && !whatsappIncomingPauseReason()); }
-function incomingDisplayEnabled(record) { return config.translation?.incoming===true&&record?.manual!=='received'; }
+function incomingGroupEnabled(record) {
+  const source=record?.sourceConversationId,kind=source?record.sourceConversationType:context.conversationType;
+  if(!['group','channel'].includes(kind))return true;
+  if(config.accountGroupTranslation===false)return false;
+  // A native/search row can belong to another conversation. Its override is
+  // resolved by the host; the current chat's group setting cannot replace it.
+  return !!source&&record.sourceConversationKey!==context.conversationKey||config.translation?.group===true;
+}
+function outgoingTranslationEnabled() { return config.translation?.outgoing===true&&incomingGroupEnabled(); }
+function incomingAllowed(record) { return !!adapter && !config.settings?.readOnlyInspection && incomingGroupEnabled(record) && ((record?.sourceKind==='native-message'||record?.star===true)&&record.sourceConversationId&&['whatsapp','whatsapp-pure'].includes(adapterName)||(['whatsapp','whatsapp-pure'].includes(adapterName)||config.translation?.incoming&&config.serviceReady) && !translationPauseReason() && !whatsappIncomingPauseReason()); }
+function incomingDisplayEnabled(record) { return config.translation?.incoming===true&&incomingGroupEnabled(record)&&record?.manual!=='received'; }
 function readContext(expectedKey,replyId) {
   if(inspectionOnly())throw new Error('只读结构检查期间不读取聊天正文');
   if (adapter?.stableMessageIds === false) throw new Error('当前平台尚未确认稳定消息标识，聊天上下文和逐消息智能回复已暂停');
@@ -910,11 +935,12 @@ function readContext(expectedKey,replyId) {
     const id = row.matches('[data-id], [data-message-id], [data-mid]') ? messageId(row) : '';
     if (id && ids.has(id)) continue;
     if (id) ids.add(id);
-    const text = value.parts.join('\n').slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '');
-    if (text) collected.push({ sender: value.sender, text, row });
+    const text = value.parts.join('\n').trim();
+    if (text) collected.push({ sender: value.sender, text });
   }
   if (revision !== generation || href !== location.href || !element.isConnected || composer() !== element || detectContext().conversationKey !== key) throw new Error('读取期间聊天对象或输入框已变化，请重试');
-  return { conversationKey: key, messages: collected.slice(-10).map(({sender,text})=>({sender,text})), scope: bothSides ? 'both-sides' : 'incoming-only', scopeReason: bothSides ? '仅包含当前页面可识别的收发正文，不含未挂载历史' : '仅包含已配置来信选择器匹配的正文，不推断本人消息，也不含未挂载历史' };
+  const selected=[];for(let index=collected.length-1;index>=0&&selected.length<10;index--)if(!appendReplyContext(selected,collected[index].sender,collected[index].text))break;
+  return { conversationKey: key, messages: selected.reverse(), scope: bothSides ? 'both-sides' : 'incoming-only', scopeReason: (bothSides ? '仅包含当前页面可识别的收发正文，不含未挂载历史' : '仅包含已配置来信选择器匹配的正文，不推断本人消息，也不含未挂载历史')+'；最近至多10条完整文本，总计含X/Y前缀及换行不超过30000字符，不截断单条' };
 }
 function readAnchoredContext(reply,candidates,key){
   // Establish row order without reading any text. The original stops walking
@@ -937,14 +963,13 @@ function readAnchoredContext(reply,candidates,key){
       const source=telegramAdapter()?telegramDirection(node):lineZoomAdapter()?lineZoomPolicy(node).self?'self':'other':row.matches(adapter.contextSelf)?'self':'other';
       if(!source||sender&&sender!==source)throw new Error('上下文存在未确认来源的消息，未发送给AI');sender=source;parts.push(text);
     }
-    const text=parts.join('\n').trim();if(!text)continue;
+    const text=parts.join('\n').trim();if(!text){if(index===anchorIndex)throw replyContextError('SMART_REPLY_CONTEXT_INVALID');continue;}
     if(index===anchorIndex&&sender!=='other')throw new Error('所选消息来源已变化，未发送给AI');
-    if(text.length>2000)throw new Error('上下文单条超过2000字符，未截断或发送给AI');
+    if(!appendReplyContext(selected,sender,text))break;
     const id=messageId(row);if(id&&ids.has(id))throw new Error('上下文消息标识重复，未发送给AI');if(id)ids.add(id);
-    selected.push({sender,text});
   }
   if(!validMessageReply(reply))throw new Error('读取期间消息、草稿或聊天对象已变化，未发送给AI');
-  return {conversationKey:key,messages:selected.reverse(),scope:'both-sides',scopeReason:'以所选消息为结尾，包含自身及前方最多10条已挂载双方文本，优先使用已有译文；单条超过2000字符时整次拒绝，不截断',replyId:reply.replyId,emotion:'正常'};
+  return {conversationKey:key,messages:selected.reverse(),scope:'both-sides',scopeReason:'以所选消息为结尾，最近至多10条已挂载双方完整文本，优先使用已有译文；含X/Y前缀与换行总计不超过30000字符，更早消息放不下即停，不截断单条',replyId:reply.replyId,emotion:'正常'};
 }
 function localCapabilityPayload(){return {pageToken,configRevision:config.configRevision,conversationId:context.conversationId,conversationKey:context.conversationKey};}
 function messageReplyAllowed(element,record) {
@@ -1099,7 +1124,7 @@ function renderDoubleInput() {
     label.append(auxiliaryInput); auxiliary.append(label, auxiliaryHint);
   }
   const element = composer(); mountDoubleInput(element);
-  const reason = !element ? '原网页输入框不可用，辅助输入已暂停' : !config.translation?.outgoing ? '请开启发送翻译后使用辅助输入' : translationPauseReason();
+  const reason = !element ? '原网页输入框不可用，辅助输入已暂停' : !outgoingTranslationEnabled() ? incomingGroupEnabled()?'请开启自动翻译后使用辅助输入':'群组/频道翻译已关闭，辅助输入已暂停' : translationPauseReason();
   if (auxiliaryInput.disabled !== !!reason) auxiliaryInput.disabled = !!reason;
   const phase = pending?.inputMode === 'auxiliary' ? pending.phase : '';
   const hint = reason || runtimeReason || (phase === 'translating' ? '正在翻译，请稍候；原文已保留。' : phase === 'staging' ? '翻译完成，正在填入网页草稿，请稍候。' : phase === 'staged' ? '译文已填入网页草稿，再次回车发送；修改原文会重新翻译。' : phase === 'committing' ? '正在提交，请勿重复发送。' : '第一次回车翻译并填入网页草稿，再次回车才发送；翻译失败保留原文。');
@@ -1499,9 +1524,9 @@ function nativeEnterIntent(event, source) {
   return null;
 }
 const shouldIntercept = element => {
-  if(inspectionOnly()||!element||!config.translation?.outgoing&&!config.translation?.prohibitChinese)return false;
+  if(inspectionOnly()||!element||!outgoingTranslationEnabled()&&!config.translation?.prohibitChinese)return false;
   const text=readDraft(element);if(!text.trim())return false;
-  if(!config.translation?.outgoing)return blocksChinese(text);
+  if(!outgoingTranslationEnabled())return blocksChinese(text);
   if(nativeStagedPlatform()&&element!==auxiliaryInput)return !!pending||!!activeCommit||/\p{Script=Han}/u.test(text);
   return true;
 };
@@ -1518,14 +1543,14 @@ function prepare(event, element, source = element) {
     status();return;
   }
   if(!currentSendPolicy(event,source))return;
-  if(!source&&(config.translation?.outgoing||config.translation?.prohibitChinese)){
+  if(!source&&(outgoingTranslationEnabled()||config.translation?.prohibitChinese)){
     event.preventDefault();event.stopImmediatePropagation();blockedSend('composer-unavailable','原网页输入框不可用，草稿已保留');return;
   }
   if (!shouldIntercept(source)) return;
   recordDiagnostic('prepare');
   event.preventDefault(); event.stopImmediatePropagation();
   if(event.type==='keydown'&&event.key==='Enter')suppressedEnter=source;
-  if(!config.translation?.outgoing){blockedSend('chinese-prohibited','文本含汉字，已阻止发送；请修改内容或关闭“禁止发中文”');return;}
+  if(!outgoingTranslationEnabled()){blockedSend('chinese-prohibited','文本含汉字，已阻止发送；请修改内容或关闭“禁止发中文”');return;}
   if(pending?.stagedNative&&pending.phase==='staged'){commitStaged(event);return;}
   const text = readDraft(source);
   if (!element) { blockedSend('composer-unavailable', '原网页输入框不可用，草稿已保留'); return; }
@@ -1620,7 +1645,7 @@ window.addEventListener('keydown', event => {
   const intent=nativeEnterIntent(event,source);
   if(intent===null){
     if(!/\p{Script=Han}/u.test(readDraft(source))||!currentSendPolicy(event,source))return;
-    if(config.translation?.outgoing||config.translation?.prohibitChinese){
+    if(outgoingTranslationEnabled()||config.translation?.prohibitChinese){
       event.preventDefault();event.stopImmediatePropagation();suppressedEnter=source;
       blockedSend('send-state-unavailable','无法确认网页回车发送设置，草稿已保留；请等待页面就绪或使用发送按钮');
     }
@@ -1757,7 +1782,7 @@ async function command(payload) {
   if (payload.action === 'get-context') {
     let result;
     try { refreshContext(); result = { commandId, ok: true, ...readContext(payload.conversationKey,payload.replyId) }; }
-    catch (error) { result = { commandId, ok: false, conversationKey: context.conversationKey, error: error.message }; }
+    catch (error) { result = { commandId, ok: false, conversationKey: context.conversationKey, ...replyContextErrorFields(error) }; }
     result.pageToken = pageToken; send('free:chat:command-result', result); return;
   }
   if (completedCommands.has(commandId)) { const result = completedCommands.get(commandId); if (result) send('free:chat:command-result', result); return; }
@@ -1881,7 +1906,7 @@ async function command(payload) {
       }
     }
     if (commit?.stageOnly && pending === commit.record) invalidate('翻译填入未完成，原文已保留');
-    runtimeReason = error.message; result = { commandId, ok: false, error: error.message, ...(commit ? { submitted: commit.submitted, cancelled: commit.cancelled } : {}) };
+    runtimeReason = error.message; result = { commandId, ok: false, ...replyContextErrorFields(error), ...(commit ? { submitted: commit.submitted, cancelled: commit.cancelled } : {}) };
   }
   if (commit) {
     if (activeCommit === commit) activeCommit = null;
@@ -1907,7 +1932,7 @@ ipcRenderer.on('free:chat:config', (_event, payload) => {
   if (guestButtonLocale === null) guestButtonLocale = ['en-US','vi'].includes(payload.settings?.locale) ? payload.settings.locale : 'zh-CN';
   recordDiagnostic('config');
   const wasIncomingAllowed = incomingAllowed();
-  const nextIncoming = JSON.stringify([payload.platform,payload.customSelectors,payload.translation,payload.settings?.historyTranslation,payload.settings?.pauseTransFromSelf,payload.settings?.readOnlyInspection,payload.conversationKey,payload.conversationTypes,payload.serviceReady,payload.serviceProvider,payload.configRevision]);
+  const nextIncoming = JSON.stringify([payload.platform,payload.customSelectors,payload.translation,payload.accountGroupTranslation,payload.settings?.historyTranslation,payload.settings?.pauseTransFromSelf,payload.settings?.readOnlyInspection,payload.conversationKey,payload.conversationTypes,payload.serviceReady,payload.serviceProvider,payload.configRevision]);
   const nextOutgoing = JSON.stringify([payload.platform, payload.customSelectors, payload.translation, payload.settings, payload.conversationKey, payload.conversationTypes, payload.serviceReady, payload.configRevision]);
   if (nextIncoming !== incomingSignature || nextOutgoing !== outgoingSignature) { invalidate('翻译配置已变化'); generation++; }
   const contextOnly=payload.contextOnly===true&&payload.platform===adapterName&&['whatsapp','whatsapp-pure'].includes(adapterName);

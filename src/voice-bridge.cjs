@@ -78,7 +78,7 @@ class VoiceBridge {
     const automatic=payload?.automatic===true,keys=[...COMMON,...extra,...(Object.hasOwn(payload??{},'automatic')?['automatic']:[])];
     if(!record||!exact(payload,keys)||Object.hasOwn(payload,'automatic')&&typeof payload.automatic!=='boolean'||!registration.pageToken||payload.pageToken!==registration.pageToken||payload.challenge!==registration.challenge||!token(payload.anchor)||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||!automatic&&this.getSelectedId()!==record.id||typeof payload.conversationId!=='string'||!payload.conversationId||payload.conversationId.length>500||typeof payload.conversationKey!=='string'||!payload.conversationKey||payload.conversationKey.length>2000||payload.conversationId!==record.context?.conversationId||payload.conversationKey!==record.context?.conversationKey)throw new Error('当前语音所属网页、账号、会话或配置已变化');
     const translation=this.verifyContext(record,payload);
-    if(automatic&&translation?.incoming!==true)throw new Error('当前聊天自动翻译已关闭，未上传语音');
+    if(translation?.incoming!==true)throw new Error('当前聊天自动翻译已关闭，未上传语音');
     return record;
   }
   signature(record) {
@@ -86,7 +86,7 @@ class VoiceBridge {
   }
   current(request) {
     if(request.controller.signal.aborted||this.closed||this.isReadOnly()||this.views.get(request.record.id)!==request.record||request.record.view.webContents.isDestroyed()||!request.automatic&&this.getSelectedId()!==request.record.id)return false;
-    try {const translation=this.verifyContext(request.record,request.capability);return this.getConfig(request.record.id)?.enabled===true&&(!request.automatic||translation?.incoming===true)&&this.signature(request.record)===request.signature&&!this.getAccount(request.record.id).isOff;}catch{return false;}
+    try {const translation=this.verifyContext(request.record,request.capability);return this.getConfig(request.record.id)?.enabled===true&&translation?.incoming===true&&this.signature(request.record)===request.signature&&!this.getAccount(request.record.id).isOff;}catch{return false;}
   }
   releaseQueuedAudio(request) {if(request.queuedAudioBytes){this.queuedAudioBytes-=request.queuedAudioBytes;request.queuedAudioBytes=0;}}
   cancel(request) {if(!request)return;request.controller.abort();clearInterval(request.watch);clearTimeout(request.timeout);this.waiting=this.waiting.filter(value=>value!==request);this.releaseQueuedAudio(request);request.audio=null;this.requests.delete(request.id);}

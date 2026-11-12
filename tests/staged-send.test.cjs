@@ -5,7 +5,8 @@ const tick=()=>new Promise(setImmediate);
 
 test('实际guest拦截分类四平台含汉字才首步翻译，含汉字URL不因TG旧形状规则漏过，双输入保持',()=>{
   const fs=require('node:fs'),vm=require('node:vm'),source=fs.readFileSync(require.resolve('../src/chat-preload.cjs'),'utf8'),begin=source.indexOf('const nativeStagedPlatform='),end=source.indexOf('\nfunction prepare(',begin),native={},aux={};
-  const context={adapterName:'whatsapp',config:{translation:{outgoing:true,prohibitChinese:false,to:'en'}},inspectionOnly:()=>false,readDraft:element=>element.text,auxiliaryInput:aux,pending:null,activeCommit:null};vm.createContext(context);vm.runInContext(source.slice(begin,end)+'\nglobalThis.intercept=shouldIntercept;',context);
+  const policy=source.slice(source.indexOf('function incomingGroupEnabled('),source.indexOf('function incomingAllowed('));
+  const context={adapterName:'whatsapp',context:{conversationType:'private'},config:{translation:{outgoing:true,prohibitChinese:false,to:'en'}},inspectionOnly:()=>false,readDraft:element=>element.text,auxiliaryInput:aux,pending:null,activeCommit:null};vm.createContext(context);vm.runInContext(policy+source.slice(begin,end)+'\nglobalThis.intercept=shouldIntercept;',context);
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){context.adapterName=platform;for(const text of ['English public','12345','😀','https://example.com']){native.text=text;assert.equal(context.intercept(native),false);}for(const text of ['公开中文','https://example.com/中文']){native.text=text;assert.equal(context.intercept(native),true);}}
   aux.text='Public auxiliary English';assert.equal(context.intercept(aux),true);native.text='Prepared English';context.pending={};assert.equal(context.intercept(native),true);context.pending=null;context.activeCommit={};assert.equal(context.intercept(native),true);context.activeCommit=null;context.adapterName='demo';assert.equal(context.intercept(native),true);
 });

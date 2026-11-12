@@ -11,6 +11,9 @@ function installTelegramContextReaderInMainWorld() {
   if(typeof own(window,SLOT)?.read==='function')return {state:'installed'};
   let disposed=false,nativeZ=null,importedURL='',zReason='native-module-not-declared',arrivalState=null;
   const origin=()=>window.top===window&&location.origin==='https://web.telegram.org';
+  // WebK bootstraps asynchronously after document load. A completed document
+  // alone is not evidence that its native managers have finished initializing.
+  const nativeInitializing=()=>!arrivalState?.established&&(document.readyState!=='complete'||performance.now()-(performance.getEntriesByType('navigation')[0]?.domComplete||0)<15000);
   // AppImManager.chat is a documented native prototype getter. Keep this one
   // fixed receiver read separate from field(), which does not run accessors.
   const currentKChat=()=>{const manager=own(window,'appImManager');return manager?Reflect.get(manager,'chat'):undefined;};
@@ -38,20 +41,29 @@ function installTelegramContextReaderInMainWorld() {
     return result('matched',selected);
   };
   function startZ() {
-    // Same deployed pure getters already verified by the native voice adapter.
-    // Import only the module declared by this official page; no extra fetch/RPC.
-    const entry='/a/assets/index-NeLJdjHU.js',module='/a/assets/InputText-uDC29-rO.js';
+    // Official deployed export contracts, verified against their source maps.
+    // Keep the entry, module and aliases together: hashed chunks from different
+    // deployments cannot safely share aliases or be imported as a second graph.
+    const deployments=[
+      {entry:'/a/assets/index-NeLJdjHU.js',module:'/a/assets/InputText-uDC29-rO.js',getGlobal:'Xp',getCurrentList:'Po',subscribe:'qp',clock:'wf'},
+      {entry:'/a/assets/index-4r5-hDP6.js',module:'/a/assets/InputText-Tenhrs74.js',getGlobal:'hh',getCurrentList:'zo',subscribe:'fh',clock:'wp'}
+    ];
     const declared=(selector,attribute,path)=>[...document.querySelectorAll(selector)].some(node=>{
       const value=node.getAttribute(attribute);return value&&new URL(value,location.href).href===location.origin+path;
     });
-    if(!declared('script[type="module"][src]','src',entry)||!declared('link[rel="modulepreload"][href]','href',module)){zReason='native-module-not-declared';return;}
-    const moduleURL=location.origin+module;if(importedURL===moduleURL)return;importedURL=moduleURL;
+    const matches=deployments.filter(value=>declared('script[type="module"][src]','src',value.entry)&&declared('link[rel="modulepreload"][href]','href',value.module));
+    if(matches.length!==1){zReason='native-module-not-declared';return;}
+    const contract=matches[0];
+    // Chromium caches both failed module fetches and evaluation failures in the
+    // document module map. Recovery uses an explicit account reload (new page),
+    // not repeat imports or cache-busting copies of the official module.
+    const moduleURL=location.origin+contract.module;if(importedURL===moduleURL)return;importedURL=moduleURL;
     zReason='native-module-loading';
     (async()=>{
       const namespace=await import(moduleURL);
       if(disposed||!origin()||!/^\/(?:a|z)(?:\/|$)/.test(location.pathname))return;
-      const getGlobal=own(namespace,'Xp'),getCurrentList=own(namespace,'Po');
-      if(typeof getGlobal==='function'&&typeof getCurrentList==='function'){nativeZ={namespace,getGlobal,getCurrentList};zReason='';}
+      const getGlobal=own(namespace,contract.getGlobal),getCurrentList=own(namespace,contract.getCurrentList);
+      if(typeof getGlobal==='function'&&typeof getCurrentList==='function'){nativeZ={namespace,getGlobal,getCurrentList,contract};zReason='';}
       else zReason='native-contract-unavailable';
     })().catch(()=>{zReason='native-module-load-failed';}).finally(()=>{if(!disposed)window.dispatchEvent(new Event('flyme:telegram-context-ready'));});
   }
@@ -207,14 +219,14 @@ function installTelegramContextReaderInMainWorld() {
     const snapshot=(state,reason='')=>({state,reason,sequence:arrivalState?.sequence||0,audibleSequence:arrivalState?.audibleSequence||0});
     if(!enabled||disposed){stopArrivals();return snapshot('unavailable','inspection-paused');}
     if(!origin()||!(k&&/^\/k(?:\/|$)/.test(location.pathname)||z&&/^\/(?:a|z)(?:\/|$)/.test(location.pathname)))return snapshot('unavailable','origin-unconfirmed');
-    if(!arrivalState)arrivalState={platform,sequence:0,audibleSequence:0,epoch:0,bindings:[],seen:new Map(),pending:new Map(),ranges:0,ready:false,checking:false,reason:'sync-pending',owner:'',source:null};
+    if(!arrivalState)arrivalState={platform,sequence:0,audibleSequence:0,epoch:0,bindings:[],seen:new Map(),pending:new Map(),ranges:0,ready:false,established:false,checking:false,reason:'sync-pending',owner:'',source:null};
     const state=arrivalState;
     state.enabled=true;
     if(['dedup-capacity-reached','pending-capacity-reached','event-counter-overflow'].includes(state.reason))return snapshot('unavailable',state.reason);
     try{
       if(k){
         const proxy=own(window,'apiManagerProxy'),root=own(window,'rootScope'),invoke=field(proxy,'invoke'),tab=field(proxy,'getTabState'),getMessage=field(proxy,'getMessageByPeer');
-        if(typeof invoke!=='function'||typeof tab!=='function'||typeof getMessage!=='function'||typeof field(root,'addEventListener')!=='function'||typeof field(root,'removeEventListener')!=='function'){stopArrivals();return snapshot('unavailable','event-contract-unavailable');}
+        if(typeof invoke!=='function'||typeof tab!=='function'||typeof getMessage!=='function'||typeof field(root,'addEventListener')!=='function'||typeof field(root,'removeEventListener')!=='function'){stopArrivals();return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','event-contract-unavailable');}
         const slot=field(Reflect.apply(tab,proxy,[]),'accountNumber'),owner=id(field(root,'myId')),self=field(field(field(proxy,'mirrors'),'peers'),owner);
         if(!owner||!Number.isSafeInteger(slot)||slot<1||field(self,'_')!=='user'||id(field(self,'id'))!==owner||field(field(self,'pFlags'),'self')!==true){stopArrivals();return snapshot('waiting','login-required');}
         const current=()=>{try{return !disposed&&state.enabled&&state===arrivalState&&state.source===proxy&&state.root===root&&id(field(root,'myId'))===owner&&field(Reflect.apply(tab,proxy,[]),'accountNumber')===slot;}catch{return false;}};
@@ -243,18 +255,27 @@ function installTelegramContextReaderInMainWorld() {
         }
         if(!state.ready&&!state.checking){
           state.checking=true;const epoch=state.epoch;
-          Promise.all([manager('rootScope','getMyId',[]),manager('apiUpdatesManager','isInitialSync',[]),manager('apiUpdatesManager','shouldWaitForSync',[undefined,Number.MAX_SAFE_INTEGER]),manager('timeManager','getServerTime',[])]).then(([workerOwner,initial,syncing,serverTime])=>{
+          Promise.all([manager('rootScope','getMyId',[]),manager('apiUpdatesManager','isInitialSync',[]),manager('apiUpdatesManager','shouldWaitForSync',[undefined,Number.MAX_SAFE_INTEGER]),manager('timeManager','getServerTime',[]),manager('timeManager','getServerTimeOffset',[])]).then(([workerOwner,initial,syncing,serverTime,timeOffset])=>{
             if(!current()||state.epoch!==epoch)return;
-            const prior=state.reason;state.checking=false;state.ready=id(workerOwner)===owner&&initial===false&&syncing===false&&Number.isSafeInteger(serverTime)&&serverTime>0;if(state.ready)state.boundary=serverTime;state.reason=state.ready?'':initial===true||syncing===true?'sync-pending':'native-metadata-unavailable';if(state.ready||prior!==state.reason)arrivalChanged();
-          },()=>{if(current()&&state.epoch===epoch){const prior=state.reason;state.checking=false;state.ready=false;state.reason='native-metadata-unavailable';if(prior!==state.reason)arrivalChanged();}});
+            // WebK saveMessage normalizes date by subtracting this native
+            // offset. Compare arrivals against the same clock, not raw server
+            // seconds (positive skew would otherwise drop fresh messages).
+            const boundary=Number.isSafeInteger(serverTime)&&Number.isSafeInteger(timeOffset)?serverTime-timeOffset:NaN;
+            const prior=state.reason;state.checking=false;state.ready=id(workerOwner)===owner&&initial===false&&syncing===false&&Number.isSafeInteger(serverTime)&&serverTime>0&&Number.isSafeInteger(boundary)&&boundary>0;if(state.ready){state.boundary=boundary;state.established=true;}state.reason=state.ready?'':initial===true||syncing===true?'sync-pending':nativeInitializing()?'native-initializing':'native-metadata-unavailable';if(state.ready||prior!==state.reason)arrivalChanged();
+          },()=>{if(current()&&state.epoch===epoch){const prior=state.reason;state.checking=false;state.ready=false;state.reason=nativeInitializing()?'native-initializing':'native-metadata-unavailable';if(prior!==state.reason)arrivalChanged();}});
         }
       }else{
-        if(!nativeZ){startZ();return snapshot('unavailable',zReason==='native-module-loading'?'module-loading':'event-contract-unavailable');}
-        const api=nativeZ.namespace,subscribe=own(api,'qp'),clock=own(api,'wf');
+        if(!nativeZ){
+          startZ();
+          if(zReason==='native-module-loading')return snapshot('waiting','module-loading');
+          if(zReason==='native-module-not-declared')return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','module-not-declared');
+          return snapshot('unavailable',zReason==='native-module-load-failed'?'module-load-failed':'context-contract-unavailable');
+        }
+        const api=nativeZ.namespace,subscribe=own(api,nativeZ.contract.subscribe),clock=own(api,nativeZ.contract.clock);
         if(typeof subscribe!=='function'||typeof clock!=='function')return snapshot('unavailable','event-contract-unavailable');
         const global=Reflect.apply(nativeZ.getGlobal,api,[]),owner=id(field(global,'currentUserId'));
         const ready=global=>{const owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);return field(field(global,'auth'),'state')==='authorizationStateReady'&&field(global,'connectionState')==='connectionStateReady'&&field(global,'isInited')===true&&Array.isArray(field(field(field(global,'chats'),'listIds'),'active'))&&!!owner&&!owner.startsWith('-')&&id(field(self,'id'))===owner&&field(self,'isSelf')===true;};
-        const arm=global=>{if(!ready(global)){state.ready=false;state.reason='sync-pending';return;}const owner=id(field(global,'currentUserId'));if(!state.ready||state.owner!==owner){const now=Reflect.apply(clock,api,[]);if(!Number.isSafeInteger(now)||now<=0){state.ready=false;state.reason='native-metadata-unavailable';return;}if(state.owner!==owner){state.seen.clear();state.ranges=0;}state.pending.clear();state.owner=owner;state.boundary=now;state.ready=true;state.reason='';}};
+        const arm=global=>{if(!ready(global)){state.ready=false;state.reason='sync-pending';return;}const owner=id(field(global,'currentUserId'));if(!state.ready||state.owner!==owner){const now=Reflect.apply(clock,api,[]);if(!Number.isSafeInteger(now)||now<=0){state.ready=false;state.reason=nativeInitializing()?'native-initializing':'native-metadata-unavailable';return;}if(state.owner!==owner){state.seen.clear();state.ranges=0;}state.pending.clear();state.owner=owner;state.boundary=now;state.ready=true;state.established=true;state.reason='';}};
         const admit=(global,value)=>{
           const chats=field(global,'chats'),chat=field(field(chats,'byId'),value.peer);
           if(!chat||id(field(chat,'id'))!==value.peer)return false;
@@ -291,7 +312,7 @@ function installTelegramContextReaderInMainWorld() {
         }
       }
       return snapshot(state.ready?'ready':'waiting',state.reason);
-    }catch{stopArrivals();return snapshot('unavailable','native-metadata-unavailable');}
+    }catch{stopArrivals();return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','native-metadata-unavailable');}
   };
   Object.defineProperty(window,SLOT,{value:Object.freeze({read,messages,unread,arrivals}),configurable:true});
   window.addEventListener('pagehide',()=>{disposed=true;stopArrivals();nativeZ=null;},{once:true});

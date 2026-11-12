@@ -49,12 +49,14 @@ test('渲染端当前有效翻译受账号总开关约束，聊天偏好与独�
 test('标题栏版本与关于页面共用当前运行时版本，后续状态变化同步更新',()=>{
   const renderer=read('src/renderer/app.js'),start=renderer.indexOf('function renderAbout() {'),end=renderer.indexOf('\nfunction viewPayload()',start);
   assert.ok(start>=0&&end>start);
-  const nodes=new Map(),scope={state:{runtime:{}},$:selector=>{if(!nodes.has(selector))nodes.set(selector,{});return nodes.get(selector);},ui:(parts,...values)=>parts.reduce((text,part,index)=>text+part+(values[index]??''),''),escapeHTML:String};
+  const nodes=new Map(),scope={state:{runtime:{}},$:selector=>{if(!nodes.has(selector))nodes.set(selector,{setAttribute(name,value){this[name]=value;}});return nodes.get(selector);},t:(key,values={})=>key.replace(/\{(\w+)\}/g,(whole,name)=>values[name]??whole),ui:(parts,...values)=>parts.reduce((text,part,index)=>text+part+(values[index]??''),''),escapeHTML:String};
   vm.runInNewContext(renderer.slice(start,end)+'\nglobalThis.render=renderAbout;',scope);
   for(const version of ['0.1.16','9.2.7',undefined]){
     scope.state.runtime={version,electron:'public-electron',chrome:'public-chrome',node:'public-node'};scope.render();
     assert.equal(nodes.get('#window-brand-title').textContent,`Flyme ${version||'—'}`);
     assert.equal(nodes.get('#about-version').textContent,`版本 ${version||'—'}`);
+    assert.equal(nodes.get('#restart-update').disabled,true);
+    assert.equal(nodes.get('#restart-update').textContent,'重启更新');
   }
 });
 

@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('free',Object.freeze({
     return ipcRenderer.invoke('free:task-media-drop',{draftId,filePath});
   },
   onState:callback=>subscribe('free:state',callback),
+  onAppUpdate:callback=>subscribe('free:app-update',callback),
   onView:callback=>subscribe('free:view',callback),
   onChat:callback=>subscribe('free:chat',callback),
   onAI:callback=>subscribe('free:ai',callback),

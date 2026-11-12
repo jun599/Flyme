@@ -140,7 +140,7 @@ async function startServer() {
         if(probe?.hold) {probe.received=true;probe.request=entry;probe.release=respond;}else respond();
         return;
       }
-      if(serviceProbe?.path===req.url) {
+      if(serviceProbe?.path===req.url&&(!serviceProbe.text||serviceProbe.text===text)) {
         serviceProbe.received=true;
         serviceProbe.release=()=>{
           if(res.destroyed)return;
@@ -165,7 +165,7 @@ async function serviceQueryRaces() {
   for(const action of ['listModels','testAI','testTranslation']) {
     const kind=action==='testTranslation'?'translation':'ai',oldEndpoint=endpoint+'/old-'+action+'/v1',newEndpoint=endpoint+'/new-'+action+'/v1';
     await page.locator('#setting-'+kind+'-endpoint').fill(oldEndpoint);await page.locator('#setting-'+kind+'-model').fill('old-'+action);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');await saveSettings();
-    serviceProbe={path:'/old-'+action+'/v1/'+(action==='listModels'?'models':'chat/completions'),received:false,release:null};
+    serviceProbe={path:'/old-'+action+'/v1/'+(action==='listModels'?'models':'chat/completions'),...(action==='testTranslation'?{text:'Hello world'}:{}),received:false,release:null};
     await page.evaluate(action=>{
       window.localWorkflowServiceProbe={settled:false};
       window.free.invoke(action,action==='listModels'?{kind:'ai'}:undefined).then(value=>{window.localWorkflowServiceProbe={settled:true,rejected:false,value};},error=>{window.localWorkflowServiceProbe={settled:true,rejected:true,error:error.message};});
@@ -183,9 +183,7 @@ async function serviceQueryRaces() {
   await saveSettings();checked('service-query-race','listModels/testAI/testTranslation在旧服务等待期间经设置UI更换地址与模型，旧IPC结果均拒绝，新配置不被覆盖');
 }
 function smartMessages(request) {
-  const start=request.text.indexOf('[{"sender"');
-  assert.ok(start>=0,'智能回复prompt必须包含结构化上下文');
-  return JSON.parse(request.text.slice(start));
+  return request.text.split('\n').map(line=>{const match=/^([XY])：(.*)$/.exec(line);assert.ok(match,'智能回复必须保留每条消息的双方身份');return {sender:match[1]==='X'?'self':'other',text:match[2]};});
 }
 async function smartReplyWorkflows(b,web) {
   phase='smart-reply';await page.getByTestId('translation-scope').selectOption('account');await page.getByTestId('auto-translation-toggle').uncheck();
@@ -202,7 +200,7 @@ async function smartReplyWorkflows(b,web) {
   await until(()=>b.page.locator('#message').inputValue().then(value=>value==='Smart prefix: Smart contextual reply'));
   const request=requests.slice(beforeRequests).find(request=>request.kind==='smart-reply'),messages=smartMessages(request);
   assert.equal(messages.length,10);assert.equal(messages[0].text,'Context 05');assert.equal(messages.at(-1).text,'Context 14');
-  assert.ok(messages.some(message=>message.sender==='self')&&messages.some(message=>message.sender==='other'));assert.ok(messages.every(message=>message.text.length<=2000&&!message.text.includes('excluded-timestamp')));
+  assert.ok(messages.some(message=>message.sender==='self')&&messages.some(message=>message.sender==='other'));assert.ok(messages.every(message=>!message.text.includes('excluded-timestamp')));assert.ok(request.text.length<=30000);
   assert.equal(request.model,'fixture-ai');assert.equal(request.stream,true);assert.equal(request.authorization,true);assert.equal(await b.page.locator('#messages .mine').count(),beforeSent);
   assert.equal(requests.slice(beforeRequests).filter(request=>request.kind==='smart-reply').length,1);assert.deepEqual(await page.evaluate(()=>window.free.invoke('getAIHistory')),[]);
   await showSmartResult();assert.equal(await page.getByTestId('smart-reply-result-text').inputValue(),'Smart contextual reply');await page.locator('#smart-reply-result-close').click();await page.getByTestId('nav-workspace').click();
