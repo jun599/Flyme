@@ -660,10 +660,10 @@ async function setPage(page, serial = ++pageSerial) {
   if (!pageNames[page] || serial !== pageSerial) return false;
   closeContextMenu(false);
   if (page !== currentPage) {
-    const cancellation = cancelPendingChat();
+    // Local confirmation ownership ends immediately; navigating does not need
+    // the old guest's cancellation acknowledgement. Errors remain reported.
+    void cancelPendingChat();
     currentPage = page;
-    await cancellation;
-    if (serial !== pageSerial) return false;
   }
   if (page === 'home') resetPlatformFilters();
   if (page !== 'workspace' && !(page === 'ai' && isAIPanel())) {
@@ -685,11 +685,8 @@ async function setPage(page, serial = ++pageSerial) {
 async function showModal(title, content, variant = '') {
   accountGroupPrompt?.close();
   closeContextMenu(false);
-  const cancellation = cancelPendingChat();
+  void cancelPendingChat();
   const serial = ++modalSerial;
-  modalActive = true;
-  await cancellation;
-  if (serial !== modalSerial) return false;
   modalActive = true;
   try { await syncView(); } catch (error) { if (serial === modalSerial) modalActive = false; throw error; }
   if (serial !== modalSerial) return false;
@@ -1619,7 +1616,7 @@ function setupEvents() {
     } finally { $('#settings-save').disabled = false; }
   });
   $('#export-config').onclick = run(async () => { const result = await invoke('exportConfig'); if (!result.cancelled) toast('配置已导出' + (result.path ? '：'+result.path : '')); });
-  $('#clear-translation-cache').onclick = run(() => confirmAction('清空翻译缓存','仅清除本地翻译缓存，账号和聊天平台原始数据保留。',async ({closeIfCurrent}) => { await invoke('clearTranslationCache'); closeIfCurrent(); toast('翻译缓存已清空'); },{label:'清空缓存'}));
+  $('#clear-translation-cache').onclick = run(() => confirmAction('清空翻译缓存','仅清除本地翻译缓存，账号和聊天平台原始数据保留。',async ({closeIfCurrent}) => { const result=await invoke('clearTranslationCache'); closeIfCurrent(); toast(result.pendingPageCount?`本地翻译缓存已清空；${result.pendingPageCount}个网页未就绪或已跳转，页面译文尚未确认清除。`:'翻译缓存已清空'); },{label:'清空缓存'}));
   for(const id of ['account-context-menu','account-context-submenu']) {
     const panel=$('#'+id);panel.oncontextmenu=event=>event.preventDefault();
     panel.onpointerover=event=>{if(id==='account-context-menu'){if(event.target.closest('#menu-local-more'))showContextSubmenu();else if(event.target.closest('[role=menuitem]'))hideContextSubmenu();}};

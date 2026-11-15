@@ -51,7 +51,7 @@ function harness() {
   function dispatch(node,type,isTrusted=true){if(type==='input'&&isTrusted)node.focus();for(const listener of node.listeners)if(listener.type===type)listener.callback({isTrusted,target:node,stopPropagation(){}});}
   const click=(node,isTrusted=true)=>dispatch(node,'click',isTrusted);
   function bind(peerId='20001@lid'){const container=new Node('div'),native=new Node('span');native.textContent='平台用户昵称';native.closest=()=>null;container.__reactProps$public=propsFor(peerId);container.setAttribute('aria-selected',rows.length===0&&peerId==='20001@lid'?'true':'false');container.querySelector=()=>native;container.append(native);body.append(container);rows.push(container);sandbox.fixtureContainer=container;sandbox.fixturePeerId=peerId;vm.runInContext('snapshot=readContactMetadata();signature=JSON.stringify(snapshot);bindName(fixtureContainer,fixturePeerId)',sandbox);return{input:vm.runInContext('bindings.get(fixtureContainer).input',sandbox),native,container,reuse:nextPeer=>{container.__reactProps$public=propsFor(nextPeer);}};}
-  return{document,spies,resolve,reject,key,click,dispatch,bind,owner:value=>{owner=value;},run:code=>vm.runInContext(code,sandbox),config:(locale,platform='whatsapp',readOnlyInspection=false)=>callbacks.get('free:chat:config')({}, {platform,settings:{locale,readOnlyInspection}}),open(record){sandbox.record=record;vm.runInContext('openFollow(record)',sandbox);return{input:document.querySelector('.lw-contact-record-value'),confirm:document.querySelector('.app-custom-modal-confirm-btn')};},hasModal:()=>vm.runInContext('modal!==null',sandbox)};
+  return{document,spies,resolve,reject,key,click,dispatch,bind,owner:value=>{owner=value;},run:code=>vm.runInContext(code,sandbox),presentation:active=>callbacks.get('free:chat:presentation')({}, {active}),config:(locale,platform='whatsapp',readOnlyInspection=false)=>callbacks.get('free:chat:config')({}, {platform,settings:{locale,readOnlyInspection}}),open(record){sandbox.record=record;vm.runInContext('openFollow(record)',sandbox);return{input:document.querySelector('.lw-contact-record-value'),confirm:document.querySelector('.app-custom-modal-confirm-btn')};},hasModal:()=>vm.runInContext('modal!==null',sandbox)};
 }
 const flush=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
 
@@ -351,4 +351,56 @@ test('联系人观察器忽略消息正文与自有UI变更，保留列表、hea
 test('消息mutation不排入联系人扫描，原生mutation仍120ms合并且停止状态不排队',()=>{
   const h=harness();h.run(`spies.scheduled=[];spies.scans=0;setTimeout=(fn,ms)=>{spies.scheduled.push({fn,ms});return spies.scheduled.length;};scan=()=>spies.scans++;globalThis.messageRecord={type:'childList',target:{nodeType:1,closest:()=>null},addedNodes:[{nodeType:1,hasAttribute:()=>false,matches:()=>false,querySelector:()=>null}],removedNodes:[]};globalThis.nativeRecord={type:'attributes',target:{nodeType:1,closest:selector=>selector.includes('#pane-side')?{}:null},attributeName:'aria-selected'};for(let i=0;i<100;i++)queueScan([messageRecord]);`);
   assert.equal(h.spies.scheduled.length,0);h.run('queueScan([messageRecord,nativeRecord]);queueScan([nativeRecord])');assert.equal(h.spies.scheduled.length,1);assert.equal(h.spies.scheduled[0].ms,120);h.spies.scheduled[0].fn();assert.equal(h.spies.scans,1);assert.equal(h.run('scanTimer'),null);h.run('active=false;queueScan([nativeRecord])');assert.equal(h.spies.scheduled.length,1);
+});
+
+
+function presentationHarness(){
+  const h=harness();
+  h.run(`spies.scans=0;spies.layouts=0;spies.intervals=new Map();spies.observers=[];spies.resizeObserved=new Set();
+    globalThis.nextInterval=0;setInterval=fn=>{const id=++nextInterval;spies.intervals.set(id,fn);return id;};clearInterval=id=>spies.intervals.delete(id);
+    globalThis.MutationObserver=class{constructor(fn){this.fn=fn;this.connected=false;spies.observers.push(this);}observe(){this.connected=true;}disconnect(){this.connected=false;}};
+    noteResizeObserver.observe=target=>spies.resizeObserved.add(target);noteResizeObserver.unobserve=target=>spies.resizeObserved.delete(target);
+    globalThis.originalMetadataReader=contextBridge.executeInMainWorld;contextBridge.executeInMainWorld=input=>{spies.scans++;return originalMetadataReader(input);};
+    globalThis.originalLayout=layoutBinding;layoutBinding=binding=>{spies.layouts++;return originalLayout(binding);};`);
+  return h;
+}
+
+test('后台停用联系人周期、DOM观察和布局，保留编辑节点草稿，返回前台立即重验同步',async()=>{
+  const h=presentationHarness(),target=h.bind();target.input.value='未提交的公开备注';target.input.focus();
+  h.run('resumeMaintenance()');assert.equal(h.spies.intervals.size,1);assert.ok(h.spies.observers.at(-1).connected);
+  h.presentation(false);const scans=h.spies.scans,layouts=h.spies.layouts;
+  assert.equal(h.spies.intervals.size,0);assert.equal(h.spies.observers.at(-1).connected,false);assert.equal(h.spies.resizeObserved.size,0);
+  h.run(`cache.set('20001@lid',{nickName:'后台缓存更新',remarks:'已存旧值'});syncInline();queueScan([{type:'attributes',target:{nodeType:1,closest:()=>({})},attributeName:'aria-selected'}]);`);
+  await flush();assert.equal(h.spies.scans,scans);assert.equal(h.spies.layouts,layouts);assert.equal(h.run('scanTimer'),null);assert.equal(target.input.isConnected,true);assert.equal(target.input.value,'未提交的公开备注');
+  h.presentation(true);assert.ok(h.spies.scans>scans);assert.ok(h.spies.layouts>layouts);assert.equal(h.spies.intervals.size,1);assert.equal(h.spies.observers.at(-1).connected,true);assert.ok(h.spies.resizeObserved.has(target.container));
+  assert.equal(h.document.activeElement,target.input);assert.equal(target.input.value,'未提交的公开备注');assert.equal(h.run('bindings.get(fixtureContainer).input'),target.input);
+  const count=h.spies.scans;h.presentation(true);assert.equal(h.spies.scans,count);h.presentation(false);
+});
+
+test('前台请求的备注回包在后台抵达只更新缓存，恢复后展示而不在后台布局',async()=>{
+  const h=presentationHarness(),target=h.bind();h.run('refreshVisible=true;loadCurrent=()=>{};invoke=()=>request;resumeMaintenance()');h.presentation(false);const layouts=h.spies.layouts;
+  h.resolve({'20001@lid':{nickName:'公开昵称',remarks:'公开缓存备注'}});await flush();
+  assert.equal(h.spies.layouts,layouts);assert.equal(h.run("cache.get('20001@lid').remarks"),'公开缓存备注');
+  h.presentation(true);assert.equal(target.input.value,'公开缓存备注');assert.ok(h.spies.layouts>layouts);h.presentation(false);
+});
+
+test('后台保存操作仍重读owner与peer，复用行和换号均不能保存到旧目标',()=>{
+  for(const change of ['owner','peer']){
+    const h=presentationHarness(),target=h.bind();h.presentation(false);const before=h.spies.scans;
+    if(change==='owner')h.owner('10002@c.us');else target.reuse('30001@lid');
+    target.input.value='不能落入旧目标';h.dispatch(target.input,'change');assert.ok(h.spies.scans>before);assert.equal(h.spies.requests.some(args=>args[0].startsWith('save-')),false);assert.match(h.spies.errors.at(-1),/旧编辑已失效/);
+  }
+});
+
+test('后台原生行复用后恢复前台重绑正确peer，旧节点不保留为新目标输入',()=>{
+  const h=presentationHarness(),target=h.bind('20002@lid');h.presentation(false);target.reuse('30002@lid');h.presentation(true);
+  assert.equal(target.input.isConnected,false);assert.equal(h.run('bindings.get(fixtureContainer).peerId'),'30002@lid');assert.notEqual(h.run('bindings.get(fixtureContainer).input'),target.input);h.presentation(false);
+});
+
+
+test('前后台通知先于配置也成立，后台仅初始化身份；关闭后迟到通知不重新启动',()=>{
+  const h=presentationHarness();h.run(`active=false;window.top=window;globalThis.location={origin:'https://web.whatsapp.com'};document.head=document.body;document.readyState='complete';`);
+  h.presentation(false);h.config('zh-CN');assert.equal(h.run('active'),true);assert.equal(h.spies.intervals.size,0);assert.equal(h.spies.observers.length,0);assert.equal(h.spies.layouts,0);assert.ok(h.spies.scans>0);
+  h.presentation(true);assert.equal(h.spies.intervals.size,1);assert.equal(h.spies.observers.at(-1).connected,true);
+  h.run('closed=true;stop()');const scans=h.spies.scans;h.presentation(false);h.presentation(true);assert.equal(h.spies.scans,scans);assert.equal(h.spies.intervals.size,0);assert.equal(h.spies.observers.at(-1).connected,false);
 });

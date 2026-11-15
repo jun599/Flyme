@@ -16,6 +16,55 @@ function guest({metadataQueries=false}={}) {
   return {context,counts,sent,invoked,nativeReaders,secretDraft,configure:payload=>ipcListeners.get('free:chat:config')(null,payload),receive:(channel,payload)=>ipcListeners.get(channel)(null,payload),run:source=>vm.runInContext(source,context),event(type,overrides={}){const event={isTrusted:true,key:'Enter',keyCode:13,shiftKey:false,ctrlKey:false,altKey:false,metaKey:false,isComposing:false,target:secretDraft,composedPath:()=>[secretDraft],preventDefault(){counts.prevented++;},stopImmediatePropagation(){counts.stopped++;},...overrides};for(const handler of listeners.get(type)||[])handler(event);return event;}};
 }
 
+test('页面清译文不依赖过期聊天标识，不读取或修改草稿，拒绝旧pageToken',async()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false}};status=()=>{};
+    refreshContext=()=>{throw Error('Must not read current conversation for global cache clear');};
+    checkPending=()=>{throw Error('Must not inspect drafts for global cache clear');};
+    runtimeReason='Public previous send error';publicClearRemovals=0;messages.set('public-record',{generation:incomingGeneration,requestRevision:1,node:{remove(){publicClearRemovals++;}},renderState:'translated',settledResult:{text:'公开译文'},state:'translated',result:'公开译文'});
+    closeTranslationMenu=()=>{};`);
+  await g.run("command({commandId:'clear-old-page',action:'clear-translations',pageToken:'old-page-token',conversationKey:'old-key'})");
+  assert.equal(g.sent.at(-1).payload.ok,false);assert.equal(g.run('publicClearRemovals'),0);
+  await g.run("command({commandId:'clear-current-page',action:'clear-translations',pageToken,conversationKey:'old-key'})");
+  assert.equal(g.sent.at(-1).payload.ok,true);assert.equal(g.run('publicClearRemovals'),1);
+  assert.equal(g.run("messages.get('public-record').settledResult"),undefined);assert.equal(g.run("messages.get('public-record').state"),'cleared');
+  g.run("settleIncomingRequest(messages.get('public-record'),1,{text:'Public late translation'});failIncomingRequest(messages.get('public-record'),1,Error('Public late failure'));");
+  assert.equal(g.run("messages.get('public-record').state"),'cleared');assert.equal(g.run("messages.get('public-record').settledResult"),undefined);
+  assert.equal(g.counts.draftReads,0);assert.equal(g.invoked.length,0);assert.equal(g.run('pending.draftId'),'unit-draft');
+  assert.equal(g.run('runtimeReason'),'Public previous send error');
+  const clearedGeneration=g.run('incomingGeneration');g.run("messages.set('new-after-clear',{state:'loading',result:'',node:{remove(){throw Error('Duplicate clear must not clear a new message');}}});");
+  await g.run("command({commandId:'clear-current-page',action:'clear-translations',pageToken,conversationKey:'old-key'})");
+  assert.equal(g.sent.at(-1).payload.ok,true);assert.equal(g.run('incomingGeneration'),clearedGeneration);assert.equal(g.run("messages.get('new-after-clear').state"),'loading');
+});
+
+for(const action of ['show-translations','hide-translations','get-diagnostics'])test(`页面维护 ${action} 不检查或取消草稿，也不清发送错误`,async()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false}};status=()=>{};runtimeReason='Public send failure';
+    refreshContext=()=>{throw Error('Page maintenance must not refresh chat context');};checkPending=()=>{throw Error('Page maintenance must not inspect draft');};
+    readDiagnostics=()=>({adapter:'unsupported',supported:false});messages.set('public-result',{node:{hidden:false,style:{}}});`);
+  g.context.publicAction=action;await g.run("command({commandId:'public-page-maintenance',pageToken,action:publicAction,conversationKey:'old-peer'})");
+  assert.equal(g.sent.at(-1).payload.ok,true);assert.equal(g.run('pending.draftId'),'unit-draft');assert.equal(g.run('runtimeReason'),'Public send failure');assert.equal(g.counts.draftReads,0);assert.equal(g.invoked.length,0);
+  if(action!=='get-diagnostics'){
+    const visible=action==='show-translations';assert.equal(g.run('translationsVisible'),visible);
+    const otherAction=visible?'hide-translations':'show-translations';g.context.publicOtherAction=otherAction;
+    await g.run("command({commandId:'public-stale-page',pageToken:'old-page',action:publicOtherAction})");
+    assert.equal(g.sent.at(-1).payload.ok,false);assert.equal(g.run('translationsVisible'),visible);
+    await g.run("command({commandId:'public-later-maintenance',pageToken,action:publicOtherAction})");
+    assert.equal(g.run('translationsVisible'),!visible);
+    await g.run("command({commandId:'public-page-maintenance',pageToken,action:publicAction})");
+    assert.equal(g.sent.at(-1).payload.ok,true);assert.equal(g.run('translationsVisible'),!visible,'Duplicate commands cannot undo a later explicit operation');
+    assert.equal(g.run('pending.draftId'),'unit-draft');assert.equal(g.counts.draftReads,0);
+  }
+});
+
+test('无关控件的点击和中文输入不取消草稿，原生外部动作与源输入仍使确认失效',()=>{
+  for(const mode of ['translation','contacts','voice','search','other-ime','source-ime','native-action']){
+    const g=guest();g.run(`config={settings:{readOnlyInspection:false}};status=()=>{};resolveSend=()=>null;document.querySelectorAll=()=>[];`);
+    const target=mode==='source-ime'?g.secretDraft:{matches:selector=>mode==='search'&&selector.includes('[role="searchbox"]'),closest:selector=>mode==='translation'&&selector.includes('[data-free-translation]')||mode==='contacts'&&selector.includes('[data-free-contacts]')||mode==='voice'&&selector.includes('[data-free-voice-ui]')?{}:null};
+    g.event(mode.endsWith('ime')?'compositionstart':'click',{target,composedPath:()=>[target]});
+    const invalid=mode==='source-ime'||mode==='native-action';assert.equal(g.run('pending===null'),invalid,mode);assert.equal(g.sent.filter(x=>x.channel==='free:chat:draft-invalidated').length,invalid?1:0,mode);
+    assert.equal(g.counts.prevented,0);assert.equal(g.invoked.length,0);
+  }
+});
+
 function twoStepGuest() {
   const g=guest();g.context.setTimeout=setTimeout;g.context.clearTimeout=clearTimeout;
   g.run(`config={settings:{readOnlyInspection:false,doubleInput:true},translation:{outgoing:true,to:'zh',outgoingTo:'en'}};

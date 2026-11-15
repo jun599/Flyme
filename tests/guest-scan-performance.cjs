@@ -24,7 +24,7 @@ fs.writeFileSync(path.join(appDirectory, 'package.json'), JSON.stringify({ name:
 const probe = `
 let fixtureScanCount = 0, fixtureLegacyFilter = false;
 const fixtureOriginalScan = scan, fixtureOriginalMutationFilter = mutationNeedsScan;
-scan = function() { fixtureScanCount++; return fixtureOriginalScan(); };
+scan = function(...args) { fixtureScanCount++; return fixtureOriginalScan(...args); };
 mutationNeedsScan = record => fixtureLegacyFilter
   ? !(record.target.nodeType === 1 && record.target.closest('[data-free-translation], [data-free-draft-controls]') || record.target.parentElement?.closest('[data-free-translation], [data-free-draft-controls]'))
   : fixtureOriginalMutationFilter(record);

@@ -377,6 +377,61 @@ async function main() {
   // 真实网页中的任意脚本无法获得桌面 bridge。
   assert.deepEqual(await demoA.evaluate(()=>({node:typeof require,bridge:typeof window.free})),{node:'undefined',bridge:'undefined'});
   checks.push('第三方网页无 Node 和桌面 IPC 权限');
+  // Exercise the real clear button and host/guest ACK path. The first guest
+  // deliberately drops only this command; all fixture messages remain local.
+  for(const [id,guest,label]of [[accountA,demoA,'A'],[accountB,demoB,'B']]){
+    await page.evaluate(id=>free.invoke('saveAccount',{id,translation:{incoming:true,outgoing:false}}),id);
+    await page.getByTestId('nav-workspace').click();await page.locator(`[data-select-account="${id}"]`).click();await until(()=>page.evaluate(id=>currentView?.accountId===id&&currentView.chatStatus?.canRead,id));await wait(350);
+    await guest.evaluate(label=>{window.publicCacheClearAccount=label;const node=document.createElement('div');node.className='message';node.dataset.id='public-cache-clear';node.textContent='Public cache clear '+label;document.querySelector('#messages').append(node);document.querySelector('#message').value='Public retained draft '+label;},label);
+    await guest.locator('[data-id="public-cache-clear"] + [data-free-translation] .hg-translate-res').waitFor();
+  }
+  const nativeSnapshot=guest=>guest.evaluate(()=>({draft:document.querySelector('#message').value,messages:[...document.querySelectorAll('#messages>.message')].map(node=>{const copy=node.cloneNode(true);copy.querySelectorAll('[data-free-translation]').forEach(owned=>owned.remove());return copy.textContent;}),storage:Object.fromEntries(Object.entries(localStorage))}));
+  const cacheBeforeA=await nativeSnapshot(demoA),cacheBeforeB=await nativeSnapshot(demoB);
+  await electronApp.evaluate(async({webContents})=>{
+    for(const contents of webContents.getAllWebContents())if(contents.getURL().endsWith('/demo.html')&&await contents.executeJavaScript('window.publicCacheClearAccount')==='A'){
+      globalThis.publicCacheClearStall={contents,send:contents.send};const send=contents.send;
+      contents.send=function(channel,payload,...args){if(channel==='free:chat:command'&&payload?.action==='clear-translations')return;return send.call(this,channel,payload,...args);};return;
+    }
+    throw Error('Public cache-clear fixture target not found');
+  });
+  await page.getByTestId('nav-settings').click();await page.locator('#clear-translation-cache').click();await page.locator('#confirm-accept').click();
+  await until(async()=>/本地翻译缓存已清空.*1个账号网页.*离线账号 A.*未确认/.test(await page.locator('#modal-error').innerText()),12000);
+  assert.equal(await demoB.locator('[data-free-translation]').count(),0,'a stalled first account must not block the other account');
+  assert.ok(await demoA.locator('[data-free-translation]').count()>0);assert.deepEqual(await nativeSnapshot(demoA),cacheBeforeA);assert.deepEqual(await nativeSnapshot(demoB),cacheBeforeB);
+  await page.locator('#modal').screenshot({path:path.join(output,'cache-clear-partial.png')});
+  checks.push('清缓存真实按钮：单网页8秒无回执时仍清其他网页，明确部分失败，保留消息和草稿');
+  await electronApp.evaluate(()=>{const fixture=globalThis.publicCacheClearStall;fixture.contents.send=fixture.send;delete globalThis.publicCacheClearStall;});
+  const cacheRetryRequests=requests.length;await page.locator('#confirm-accept').click();await until(()=>page.locator('#modal').evaluate(element=>!element.open));
+  assert.match(await page.locator('#toast').innerText(),/翻译缓存已清空/);await wait(1100);
+  for(const guest of[demoA,demoB])assert.equal(await guest.locator('[data-free-translation]').count(),0);
+  assert.deepEqual(await nativeSnapshot(demoA),cacheBeforeA);assert.deepEqual(await nativeSnapshot(demoB),cacheBeforeB);assert.equal(requests.length,cacheRetryRequests,'clearing must not reupload history');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(profile,'translation-cache.json'),'utf8')),{});
+  checks.push('清缓存显式重试成功：缓存落盘与所有页面译文清空，原消息/草稿/session保留，无历史重新上传');
+  for(const target of ['settings','dialog']){
+    await page.getByTestId('nav-workspace').click();await page.locator(`[data-select-account="${accountA}"]`).click();
+    await page.evaluate(id=>free.invoke('saveAccount',{id,translation:{incoming:true,outgoing:true}}),accountA);
+    await until(()=>page.evaluate(()=>currentView?.effectiveTranslation?.outgoing&&currentView.chatStatus?.canCompose));
+    const draftText='公开导航验证 '+target,sentBefore=await demoA.locator('#messages .mine').count();await demoA.locator('#message').fill(draftText);await demoA.locator('#message').press('Enter');
+    await page.getByTestId('chat-send-confirm').waitFor();await until(()=>page.getByTestId('chat-send-confirm').isEnabled());
+    await electronApp.evaluate(async({webContents})=>{
+      for(const contents of webContents.getAllWebContents())if(contents.getURL().endsWith('/demo.html')&&await contents.executeJavaScript('window.publicCacheClearAccount')==='A'){
+        const send=contents.send,hold={contents,send,pending:null};globalThis.publicCancelHold=hold;
+        contents.send=function(channel,payload,...args){if(channel==='free:chat:command'&&payload?.action==='cancel'){hold.pending={channel,payload,args};return;}return send.call(this,channel,payload,...args);};return;
+      }throw Error('Public cancellation fixture target not found');
+    });
+    // Dispatch the actual desktop button handler beneath the existing dialog;
+    // no physical focus routing or production account is used by this fixture.
+    if(target==='settings')await page.getByTestId('nav-settings').evaluate(button=>button.click());
+    else await page.locator('#clear-translation-cache').evaluate(button=>button.click());
+    await until(()=>page.evaluate(target=>chatRequest===null&&(target==='settings'?currentPage==='settings'&&!modalActive:modalActive&&document.querySelector('#modal-title').textContent==='清空翻译缓存'),target),2500);
+    assert.equal(await electronApp.evaluate(()=>!!globalThis.publicCancelHold.pending),true,'UI proceeds while the original guest cancellation is still held');
+    assert.equal(await demoA.locator('#message').inputValue(),draftText);assert.equal(await demoA.locator('#messages .mine').count(),sentBefore);
+    const serial=await page.evaluate(()=>modalSerial);
+    await electronApp.evaluate(()=>{const hold=globalThis.publicCancelHold;hold.contents.send=hold.send;hold.send.call(hold.contents,hold.pending.channel,hold.pending.payload,...hold.pending.args);delete globalThis.publicCancelHold;});
+    await wait(250);assert.equal(await page.evaluate(()=>chatRequest),null);assert.equal(await page.evaluate(()=>modalSerial),serial);
+    if(target==='dialog'){assert.equal(await page.locator('#modal-title').innerText(),'清空翻译缓存');await page.locator('#modal-close').click();}
+    checks.push(target==='settings'?'真实桌面导航不等待取消回执：原确认立即失效，设置页及时出现，迟到回包不拉回旧页面':'普通新弹窗不等待取消回执：保留原草稿、不发送，旧回包不关闭新弹窗');
+  }
   await page.getByTestId('nav-settings').click();await page.locator('#setting-theme').selectOption('light');await page.getByTestId('save-settings').click();
   await page.getByTestId('nav-workspace').click();await wait(300);
   await page.screenshot({path:path.join(output,'workspace.png')});

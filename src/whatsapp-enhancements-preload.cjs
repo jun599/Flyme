@@ -14,6 +14,7 @@ const { ipcRenderer, contextBridge } = require('electron');
   const pageToken = crypto.randomUUID();
   const dividerCss = '.hg-drag-cloumn{position:absolute;top:0;bottom:0;width:6px;z-index:99999;right:0;cursor:col-resize;transition:all .3s;border-radius:100%;}.hg-drag-cloumn:hover{background:#1fa855;}.hg-drag-cloumn:hover::after{content:"";position:absolute;left:2px;top:0;width:2px;height:100%;background-color:#fff;}';
   let enabled = false, stopped = false, readOnlyInspection = true, lastStatus = '', timer = null;
+  let presentationActive = true;
   let pinState = { pinHook: 'waiting', listHook: 'waiting', reasonCodes: ['configuration-pending'] };
   let dividerState = 'waiting', dividerReasons = [], divider = null, style = null, dragging = false;
   const changedStyles = new Map();
@@ -47,7 +48,7 @@ const { ipcRenderer, contextBridge } = require('electron');
   }
 
   function moveDivider(event) {
-    if (!enabled || !dragging) return;
+    if (!enabled || !presentationActive || !dragging) return;
     const targets = dividerTargets();
     if (!targets || !Number.isFinite(event.clientX)) { endDrag(); dividerState = 'unavailable'; dividerReasons = ['divider-layout-unavailable']; publish(); return; }
     // iTrema: clientX - #side.parentElement.left + the original 6 px grip.
@@ -64,7 +65,7 @@ const { ipcRenderer, contextBridge } = require('electron');
   }
 
   function beginDrag() {
-    if (!enabled) return;
+    if (!enabled || !presentationActive) return;
     dragging = true;
     document.addEventListener('mousemove', moveDivider, { capture: true });
     document.addEventListener('mouseup', endDrag);
@@ -116,7 +117,8 @@ const { ipcRenderer, contextBridge } = require('electron');
   function reconcile() {
     if (!enabled || stopped) return;
     pinState = updateNativeHooks(true);
-    reconcileDivider(); publish();
+    if (presentationActive) reconcileDivider();
+    publish();
   }
 
   ipcRenderer.on('free:chat:config', (_event, payload) => {
@@ -132,6 +134,13 @@ const { ipcRenderer, contextBridge } = require('electron');
     }
     if (enabled) return;
     enabled = true; reconcile(); timer = setInterval(reconcile, 200);
+  });
+
+  ipcRenderer.on('free:chat:presentation', (_event, payload) => {
+    if (stopped || typeof payload?.active !== 'boolean' || presentationActive === payload.active) return;
+    presentationActive = payload.active;
+    if (!presentationActive) endDrag();
+    else if (enabled) { reconcileDivider(); publish(); }
   });
 
   window.addEventListener('pagehide', () => {

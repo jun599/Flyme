@@ -24,10 +24,10 @@ function harness({ mainFrame = true, stored = null } = {}) {
   parent.previousElementSibling = { firstElementChild: drawer }; parent.appendChild(side);
   parent.setAttribute('style', 'min-width:20px'); drawer.setAttribute('style', 'position:absolute');
   const callbacks = new Map(), events = [], pageEvents = new Map(), listeners = new Map(), storage = new Map(stored ? [['hg-drag-position', stored]] : []);
-  const reads = [], writes = [], worldCalls = [], intervals = new Map(); let nextTimer = 0, currentSide = side;
+  const reads = [], writes = [], worldCalls = [], queries = [], intervals = new Map(); let nextTimer = 0, currentSide = side;
   const window = { addEventListener: (name, fn) => pageEvents.set(name, fn) }; window.top = window;
   const document = {
-    head, documentElement: head, querySelector: selector => selector === '#side' ? currentSide : null,
+    head, documentElement: head, querySelector: selector => { queries.push(selector); return selector === '#side' ? currentSide : null; },
     createElement: name => new Element(name),
     addEventListener: (name, fn, options) => listeners.set(name, { fn, capture: options?.capture === true }),
     removeEventListener: (name, fn, capture) => { const entry = listeners.get(name); if (entry?.fn === fn && entry.capture === (capture === true)) listeners.delete(name); }
@@ -42,7 +42,8 @@ function harness({ mainFrame = true, stored = null } = {}) {
     }; }
   };
   vm.runInNewContext(source, context, { timeout: 1000 });
-  return { parent, drawer, side, head, listeners, events, reads, writes, worldCalls, intervals, storage,
+  return { parent, drawer, side, head, listeners, events, reads, writes, worldCalls, queries, intervals, storage,
+    presentation: active => callbacks.get('free:chat:presentation')?.({}, { active }),
     config: (platform, readOnlyInspection) => callbacks.get('free:chat:config')?.({}, { platform, settings: { readOnlyInspection } }),
     status: () => events.filter(event => event.channel === 'free:wa:enhancements-status').at(-1)?.payload,
     handle: () => parent.children.find(child => child.className === 'hg-drag-cloumn'),
@@ -93,6 +94,25 @@ test('损坏的保存值不能注入任意CSS，也不能伪报拖线就绪', ()
   const h = harness({ stored: 'flex:0 0 375px;position:fixed' }); h.config('whatsapp', false);
   assert.equal(h.status().divider, 'unavailable'); assert.ok(h.status().reasonCodes.includes('divider-saved-width-invalid')); assert.equal(h.handle(), undefined);
   assert.equal(h.parent.getAttribute('style'), 'min-width:20px'); assert.deepEqual(h.writes, []);
+});
+
+test('后台不读取拖线布局，原生hook继续核对；切回立即恢复且不销毁现有拖线', () => {
+  const h=harness();h.config('whatsapp',false);const handle=h.handle();
+  handle.listeners.get('mousedown')();assert.ok(h.listeners.has('mousemove'));
+  h.presentation(false);assert.equal(h.listeners.size,0);const queries=h.queries.length,calls=h.worldCalls.length;
+  for(let i=0;i<100;i++)h.tick();
+  assert.equal(h.queries.length,queries);assert.equal(h.worldCalls.length,calls+100);assert.ok(h.worldCalls.every(Boolean));assert.equal(h.handle(),handle);
+  handle.listeners.get('mousedown')();assert.equal(h.listeners.size,0);
+  h.presentation(true);assert.equal(h.queries.length,queries+1);assert.equal(h.handle(),handle);
+  h.presentation(true);assert.equal(h.queries.length,queries+1);
+  handle.listeners.get('mousedown')();assert.ok(h.listeners.has('mousemove'));h.pagehide();
+});
+
+test('后台标记先于配置时仍安装原生hook，前台才构建拖线；导航后旧通知无效', () => {
+  const h=harness();h.presentation(false);h.config('whatsapp',false);h.tick();
+  assert.deepEqual(h.worldCalls,[true,true]);assert.equal(h.queries.length,0);assert.equal(h.handle(),undefined);
+  h.presentation('true');assert.equal(h.handle(),undefined);h.presentation(true);assert.ok(h.handle());
+  h.pagehide();const count=h.queries.length;h.presentation(false);h.presentation(true);h.tick();assert.equal(h.queries.length,count);assert.equal(h.handle(),undefined);
 });
 
 function nativeHarness({ stored = '{}', shape = 'plain', storageFails = false } = {}) {

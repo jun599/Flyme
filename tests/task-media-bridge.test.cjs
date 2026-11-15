@@ -169,7 +169,12 @@ test('缓存反馈不能绕过文件变化、任务引用变化或取消，未�
   for(const changed of ['file','references','cancel']){
     const h=await submissionFixture(),controller=new AbortController();h.input.signal=controller.signal;h.store.submissionChunks=async function*(){throw Error('Cache hit must not read bytes');};
     const events=h.bridge.submissionChunks(h.input);await events.next();
-    if(changed==='file'){const file=h.store.assetPath(h.input.mediaList[0].assetId),bytes=Buffer.from(PNG);bytes[bytes.length-1]^=1;fs.writeFileSync(file,bytes);}
+    if(changed==='file'){
+      const file=h.store.assetPath(h.input.mediaList[0].assetId),before=fs.statSync(file),bytes=Buffer.from(PNG);bytes[bytes.length-1]^=1;fs.writeFileSync(file,bytes);
+      // Windows may coalesce an immediate same-size rewrite into the same
+      // timestamp. This case exercises the stat-identity contract explicitly.
+      fs.utimesSync(file,before.atime,new Date(before.mtimeMs+1000));assert.notEqual(fs.statSync(file).mtimeMs,before.mtimeMs);
+    }
     if(changed==='references')h.jobs[0].mediaList=[];
     if(changed==='cancel')controller.abort();
     await assert.rejects(events.next({reuse:true}),changed==='cancel'?{code:'cancelled-before-submit'}:/发生变化|发送意图已变化/);assert.equal(h.store.submitLeases.size,0);

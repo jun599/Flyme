@@ -155,6 +155,15 @@ function sendState() {
   return snapshot;
 }
 function accountById(id) { const a=store.state.accounts.find(a=>a.id===id); if (!a) throw new Error('账号不存在');return a; }
+// Presentation only: hidden accounts keep their native connections, messages,
+// translation queues and identity checks. Do not resend translation configuration.
+function publishViewPresentation(record,force=false) {
+  if(!record||!win||win.isDestroyed()||views.get(record.id)!==record||record.view.webContents.isDestroyed())return;
+  const active=currentView===record&&shown&&!nativeModalDepth&&win.isVisible()&&!win.isMinimized();
+  if(!force&&record.presentationActive===active)return;
+  record.presentationActive=active;
+  record.view.webContents.send('free:chat:presentation',{active});
+}
 function reportView(record,extra={},force=false) {
   if (!win||win.isDestroyed()||views.get(record.id)!==record||!store.state.accounts.some(account=>account.id===record.id)||record.view.webContents.isDestroyed()) return;
   const contents=record.view.webContents;
@@ -167,6 +176,7 @@ function reportView(record,extra={},force=false) {
 }
 function detachView() {
   const previous=currentView;currentView=null;
+  publishViewPresentation(previous);
   if (previous&&win&&!win.isDestroyed()) win.contentView.removeChildView(previous.view);
 }
 function beginNativeModal() {
@@ -396,7 +406,7 @@ async function activate(id) {
   const preparation=getView(id);operation=viewOperations.get(id);const record=await preparation;
   if (quitting||!win||win.isDestroyed()) {if(record&&views.get(id)===record)destroyView(id);return;}
   if (!record||nativeModalDepth||ticket!==activationTicket||!shown||store.state.selectedId!==id||win.isDestroyed()||record.view.webContents.isDestroyed()) return;
-  win.contentView.addChildView(record.view);currentView=record;fitView();reportView(record,{},true);schedulePlatformBackground(record);
+  win.contentView.addChildView(record.view);currentView=record;publishViewPresentation(record);fitView();reportView(record,{},true);schedulePlatformBackground(record);
   clearForegroundMessages();
   }catch(error){
     if(error?.code==='PLATFORM_UNAVAILABLE'&&store.state.selectedId===id)detachView();
@@ -1081,7 +1091,7 @@ const actions={
     }catch(error){const failure=controller.signal.aborted?smartReplyError({code:'SMART_REPLY_CANCELLED'}):smartReplyError(error);recordDiagnostic('warn','smart-reply-failed',id,diagnosticErrorCode(failure));throw failure;}
     finally{record.smartReplyController=null;}
   },
-  clearTranslationCache:async()=>{await voiceBridge?.clearCache();await chatBridge.clearCache();for(const record of views.values())await chatBridge.contextCommand(record.id,'clear-translations');return {ok:true};},
+  clearTranslationCache:async()=>{await voiceBridge?.clearCache();await chatBridge.clearCache();return {ok:true,...await chatBridge.clearPageTranslations()};},
   accountAction:async input=>{
     const platform=input.platform??store.state.currentPlatform;
     const peers=store.state.accounts.filter(a=>!platform||platform==='all'||a.platform===platform);
@@ -1097,7 +1107,7 @@ const actions={
       return {...result,closedWindowIds,skippedWindowIds:input.ids.filter(id=>!closedWindowIds.includes(id))};
     }
     else if(input.command==='home') return actions.navigate({command:'home',accountId:input.accountId??store.state.selectedId});
-    else if(input.command==='toggleTranslations') {const id=input.accountId??store.state.selectedId;if(id!==store.state.selectedId)throw new Error('当前账号已变化，请重新操作目标窗口');const record=views.get(id);if(!record)throw new Error('请先打开账号');record.hideTranslations=!record.hideTranslations;await chatBridge.contextCommand(record.id,record.hideTranslations?'hide-translations':'show-translations');}
+    else if(input.command==='toggleTranslations') {const id=input.accountId??store.state.selectedId;if(id!==store.state.selectedId)throw new Error('当前账号已变化，请重新操作目标窗口');await chatBridge.togglePageTranslations(id);}
     else if(input.command==='openLogDir') {
       const id=input.accountId??store.state.selectedId;
       if(id!==store.state.selectedId)throw new Error('当前账号已变化，请重新采集目标窗口日志');
@@ -1310,9 +1320,11 @@ app.whenReady().then(async()=>{
   contactBridge=new ContactBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,getSelectedId:()=>store.state.selectedId,store:new ContactStore(path.join(dataDir,'contact-notes.json'))});
   contactExportBridge=new ContactExportBridge({ipcMain,views,getAccount:accountById,isReadOnly:()=>readOnlyInspection,getSelectedId:()=>store.state.selectedId,openBroadcast:async({record,validate,isCurrent})=>{await validate();if(!isCurrent()||!win||win.isDestroyed())throw new Error('群发目标或页面已变化');win.webContents.send('free:chat',{stage:'open-broadcast',accountId:record.id});return{requested:true};},saveExport:input=>saveContactExport(input,{'en-US':'Export',vi:'Xuất'}[startupLocale]||'导出'),verifyOwner:record=>record.view.webContents.executeJavaScript(`(()=>{let value=Storage.prototype.getItem.call(localStorage,'last-wid-md');try{value=JSON.parse(value);}catch{}const match=typeof value==='string'&&value.match(/^(\\d{1,64})(?::\\d{1,6})?@(c\\.us|s\\.whatsapp\\.net|lid)$/);return match?match[1]+'@'+(match[2]==='s.whatsapp.net'?'c.us':match[2]):'';})()`),runTool:async({record,command,ownerId,phone,targetId,validate,isCurrent})=>{if(await validate()!==true||!isCurrent())throw new Error('工具目标或页面已变化');return record.view.webContents.executeJavaScript('('+runWhatsAppTool.toString()+')('+JSON.stringify({command,ownerId,phone,targetId})+')');}});
   const ordinaryGuest=event=>{const record=chatBridge.record(event);if(!record||store.state.accounts.find(account=>account.id===record.id)?.platform!=='whatsapp')return null;try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')return null;}catch{return null;}return record;};
+  ipcMain.on('free:chat:ready',(event,payload)=>{const record=chatBridge.record(event);if(record&&record.pageToken&&payload?.pageToken===record.pageToken)publishViewPresentation(record,true);});
   ipcMain.on('free:wa:enhancements-ready',(event,payload)=>{const record=ordinaryGuest(event);if(!record||typeof payload?.pageToken!=='string'||!/^[\w-]{8,100}$/.test(payload.pageToken))return;record.waEnhancementsToken=payload.pageToken;record.waEnhancements=null;});
   ipcMain.on('free:wa:enhancements-status',(event,payload)=>{const record=ordinaryGuest(event);if(!record||!record.waEnhancementsToken||payload?.pageToken!==record.waEnhancementsToken)return;const states=['waiting','ready','unavailable'];if(!states.includes(payload.pinHook)||!states.includes(payload.listHook)||!states.includes(payload.divider)||!Array.isArray(payload.reasonCodes)||payload.reasonCodes.length>12||payload.reasonCodes.some(code=>typeof code!=='string'||!/^[a-z0-9-]{1,60}$/.test(code)))return;record.waEnhancements={pinHook:payload.pinHook,listHook:payload.listHook,divider:payload.divider,reasonCodes:payload.reasonCodes,readOnlyInspection};reportView(record);});
   win.on('resize',fitView);
+  for(const event of ['show','hide','minimize','restore'])win.on(event,()=>publishViewPresentation(currentView));
   win.on('focus',clearForegroundMessages);
   win.on('close',event=>{
     if(!quitting&&store.state.settings.clientCloseType===1){event.preventDefault();if(store.state.settings.legacyCloseToTray&&tray&&!tray.isDestroyed())win.hide();else win.minimize();}

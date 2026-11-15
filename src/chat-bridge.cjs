@@ -74,6 +74,8 @@ const normalizeChineseSymbols=text=>text.replace(/[！（）【】：；“”�
 // proven TG K text caller and manual media-caption callers use it on send.
 const skipOutgoingTranslation=text=>{const value=String(text??'').trim();return !value||/^[~|$￥^=><\s\d+\-*/.😀-🙏\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1F018}-\u{1F270}\u{1F300}-\u{1F5FF}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1FA70}-\u{1FAFF}\u{1F3FB}-\u{1F3FF}]+$/u.test(value)||/^[\s\d\p{P}\p{Emoji}❤️^]+$/u.test(value)||/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(value)||/^https?:\/\/[^\s/$.?#].[^\s]*$/.test(value)||/^(?=.*\d)(?=.*[a-zA-Z])[\da-zA-Z]{10,}$/.test(value);};
 const waConversation=value=>typeof value==='string'&&value.length<=150&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(value);
+const PAGE_CONTEXT_ACTIONS=new Set(['clear-translations','show-translations','hide-translations','get-diagnostics']);
+const CONTEXT_ACTION_LABELS=Object.freeze({'clear-translations':'清除网页译文','show-translations':'显示译文','hide-translations':'隐藏译文','get-diagnostics':'采集聊天诊断','get-context':'读取聊天上下文','fill-draft':'填入草稿','fill-smart-reply':'填入智能回复'});
 
 // 可信主窗口与隔离聊天 preload 之间的有限消息协议。
 class ChatBridge {
@@ -92,7 +94,7 @@ class ChatBridge {
       this.translationQueue.cancel(record,'网页已变化，旧翻译已取消');
       this.invalidate(record.id,'网页已更新，旧的发送确认已取消');
       record.context=null;record.chatStatus=null;record.captionAttempt=null;
-      if(record.pageToken!==payload?.pageToken){record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;}
+      if(record.pageToken!==payload?.pageToken){record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;record.hideTranslations=false;}
       this.resetUnread(record);
       record.pageToken=typeof payload?.pageToken==='string'&&/^[\w-]{8,100}$/.test(payload.pageToken)?payload.pageToken:'';
       const boundary=payload?.historyBoundary,day=new Date(boundary);
@@ -110,7 +112,7 @@ class ChatBridge {
       record.smartReplyController?.abort();
       this.invalidate(record.id,'当前聊天对象已变化，旧发送确认已取消');
       record.contextRevision=(record.contextRevision??0)+1;
-      for (const [id,command] of this.commands) if(command.accountId===record.id&&!command.requestId) {this.commands.delete(id);clearTimeout(command.timer);command.reject(new Error('聊天对象已变化，草稿操作已失效'));}
+      for (const [id,command] of this.commands) if(command.accountId===record.id&&!command.requestId&&!PAGE_CONTEXT_ACTIONS.has(command.action)) {this.commands.delete(id);clearTimeout(command.timer);command.reject(new Error(`聊天对象已变化，${CONTEXT_ACTION_LABELS[command.action]}已失效`));}
       record.context=context;record.chatStatus=null;record.captionAttempt=null;this.configure(record,{contextOnly:true});this.report(record);
     });
     ipcMain.on('free:chat:new-message',(event,payload)=>{
@@ -264,6 +266,7 @@ class ChatBridge {
       const record=this.record(event),command=this.commands.get(payload?.commandId);
       if (!record||!command||command.accountId!==record.id) return;
       this.commands.delete(payload.commandId);clearTimeout(command.timer);
+      if(PAGE_CONTEXT_ACTIONS.has(command.action)&&(!command.pageToken||payload.pageToken!==command.pageToken||record.pageToken!==command.pageToken||!this.valid(record,command.revision))){command.reject(new Error(`${CONTEXT_ACTION_LABELS[command.action]}的目标页面已变化，未确认完成`));return;}
       if (payload.ok===true) {
         const result={ok:true};
         if(command.action==='get-context') {
@@ -278,7 +281,6 @@ class ChatBridge {
           }
         }
         if(command.action==='get-diagnostics') {
-          if(!command.pageToken||payload.pageToken!==command.pageToken||record.pageToken!==command.pageToken){command.reject(new Error('诊断页面已变化或标识无效'));return;}
           try {result.diagnostics=normalizeGuestDiagnostics(payload.diagnostics);}catch(error){command.reject(error);return;}
         }
         command.resolve(result);
@@ -619,9 +621,12 @@ class ChatBridge {
     }
   }
   async contextCommand(id,action,text='',expectedKey,options={}) {
+    if(!Object.hasOwn(CONTEXT_ACTION_LABELS,action))throw new Error('未知聊天操作');
+    const label=CONTEXT_ACTION_LABELS[action],pageScoped=PAGE_CONTEXT_ACTIONS.has(action);
     if(this.getSettings().readOnlyInspection&&action!=='get-diagnostics')throw new Error('只读结构检查期间仅允许控件诊断');
     const record=this.views.get(id);
     if (!record||record.view.webContents.isDestroyed()) throw new Error('请先打开账号会话');
+    if(pageScoped&&!record.pageToken)throw new Error(`账号网页尚未就绪，无法${label}`);
     if(action==='clear-translations')this.translationQueue.cancel(record,'译文已清除，旧接收翻译已取消','incoming');
     const key=record.context?.conversationKey??'';
     if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(key=>key!=='replyId')||options.replyId!==undefined&&(!['get-context','fill-smart-reply'].includes(action)||typeof options.replyId!=='string'||!/^[-\w]{8,100}$/.test(options.replyId)))throw new Error('智能回复消息锚点无效');
@@ -630,13 +635,51 @@ class ChatBridge {
     if (['fill-draft','fill-smart-reply'].includes(action)) this.input(text,'草稿');
     const revision=record.chatRevision,contextRevision=record.contextRevision??0,commandId=randomUUID();
     const result=await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{this.commands.delete(commandId);reject(new Error('网页没有确认草稿操作'));},8000);
+      const timer=setTimeout(()=>{this.commands.delete(commandId);reject(new Error(`${label}超时，网页尚未确认完成`));},8000);
       this.commands.set(commandId,{accountId:id,action,text,pageToken:record.pageToken,conversationKey:key,revision,contextRevision,...options,resolve,reject,timer});
       try {record.view.webContents.send('free:chat:command',{commandId,action,text,conversationKey:key,pageToken:record.pageToken,...options});}
       catch(error){clearTimeout(timer);this.commands.delete(commandId);reject(error);}
     });
-    if (!this.valid(record,revision)||(record.contextRevision??0)!==contextRevision||(record.context?.conversationKey??'')!==key) throw new Error('聊天对象已经变化，请检查草稿');
+    if(!this.valid(record,revision))throw new Error(`${label}期间网页已变化，请重新操作`);
+    if(!pageScoped&&((record.contextRevision??0)!==contextRevision||(record.context?.conversationKey??'')!==key))throw new Error(`${label}期间聊天对象已变化，请重新操作`);
     return result;
+  }
+  async togglePageTranslations(id) {
+    const record=this.views.get(id);
+    if(!record||record.view.webContents.isDestroyed()||!record.pageToken)throw new Error('账号网页尚未就绪，无法切换译文显示');
+    const pageToken=record.pageToken,revision=record.chatRevision;
+    // An explicit later click may recover a failed toggle. Serialize only this
+    // page's toggles; translations, sending and navigation never await this lane.
+    const task=Promise.resolve(record.translationVisibilityTask).catch(()=>{}).then(async()=>{
+      if(!this.valid(record,revision)||record.pageToken!==pageToken)throw new Error('译文显示目标页面已变化，请重新操作');
+      const hidden=!record.hideTranslations;
+      await this.contextCommand(id,hidden?'hide-translations':'show-translations');
+      record.hideTranslations=hidden;
+    });
+    record.translationVisibilityTask=task;
+    try{await task;}finally{if(record.translationVisibilityTask===task)delete record.translationVisibilityTask;}
+  }
+  async clearPageTranslations() {
+    // Clear registered pages independently. Unready/navigating documents have
+    // no trustworthy command target; report them without claiming DOM cleanup.
+    const pages=[...this.views.values()].filter(record=>!record.view.webContents.isDestroyed()).map(record=>({record,name:this.getAccount(record.id).name}));
+    const results=await Promise.allSettled(pages.map(async({record})=>{
+      const pageToken=record.pageToken,revision=record.chatRevision;
+      if(!pageToken)return false;
+      try{await this.contextCommand(record.id,'clear-translations');return true;}
+      catch(error){
+        // Do not send an old command into the replacement document. During
+        // navigation the old DOM may still be visible; its clear is unconfirmed.
+        if(this.valid(record,revision)&&record.pageToken===pageToken)throw error;
+        return false;
+      }
+    }));
+    const failed=pages.filter((_record,index)=>results[index].status==='rejected');
+    if(failed.length){
+      const names=failed.slice(0,3).map(page=>page.name).join('、');
+      throw new Error(`本地翻译缓存已清空，但${failed.length}个账号网页（${names}${failed.length>3?'等':''}）的旧译文未确认清除；请刷新这些账号网页后重试。`);
+    }
+    return {pendingPageCount:results.filter(result=>result.value===false).length};
   }
   command(request,action,text) {
     if(this.getSettings().readOnlyInspection)return Promise.reject(new Error('只读结构检查期间不修改草稿或提交消息'));

@@ -368,6 +368,51 @@ test('插入草稿只发fill命令，聊天变化后回执不得假成功',async
   const next=h.commands('fill-draft').at(-1);h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});h.ack(next);
   await assert.rejects(stale,/变化/);
 });
+test('页面清译文不绑定聊天对象，但草稿操作仍随聊天变化失效',async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-clear-page'});
+  const clear=h.bridge.contextCommand(h.account.id,'clear-translations'),command=h.commands('clear-translations').at(-1);
+  const filling=h.bridge.contextCommand(h.account.id,'fill-draft','public draft','conversation-a'),rejected=assert.rejects(filling,/变化/);
+  h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});
+  h.emit('command-result',{commandId:command.commandId,pageToken:command.pageToken,ok:true});
+  assert.equal((await clear).ok,true);await rejected;assert.equal(h.nativeWrites.length,0);
+});
+
+test('页面清译文只接受原账号主frame及同一页面代次的回执',async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-clear-page'});
+  const clear=h.bridge.contextCommand(h.account.id,'clear-translations'),command=h.commands('clear-translations').at(-1),rejected=assert.rejects(clear,/页面/);
+  h.emit('command-result',{commandId:command.commandId,pageToken:command.pageToken,ok:true},{sender:h.webContents,senderFrame:{}});assert.equal(h.bridge.commands.size,1);
+  h.emit('command-result',{commandId:command.commandId,pageToken:'different-page-token',ok:true});await rejected;
+});
+
+test('全局清缓存跳过未ready网页；一个网页超时仍清其余网页并明确部分失败',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness(t);h.emit('ready',{pageToken:'public-clear-page'});
+  const commands=[];
+  const other={id:'other',pageToken:'public-other-page',chatRevision:1,context:null,view:{webContents:{mainFrame:{},isDestroyed:()=>false,send(channel,payload){commands.push({channel,payload});queueMicrotask(()=>h.emit('command-result',{commandId:payload.commandId,pageToken:payload.pageToken,ok:true},{sender:this,senderFrame:this.mainFrame}));}}}};
+  h.views.set(other.id,other);h.views.set('loading',{id:'loading',view:{webContents:{isDestroyed:()=>false,send(){assert.fail('Unready page has no translations to clear');}}}});
+  h.bridge.getAccount=id=>({id,name:id==='other'?'公开账号B':'公开账号A'});
+  const clearing=h.bridge.clearPageTranslations(),rejected=assert.rejects(clearing,/本地翻译缓存已清空.*1.*公开账号A.*未确认/);
+  await new Promise(setImmediate);assert.equal(commands.length,1,'a stalled first page must not block other pages');
+  t.mock.timers.tick(8000);await rejected;assert.equal(h.bridge.commands.size,0);
+});
+
+test('全局清缓存期间旧网页导航无需等待旧回执，报告未确认且不清除新页面',async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-clear-page'});
+  const clearing=h.bridge.clearPageTranslations();assert.equal(h.commands('clear-translations').length,1);
+  h.bridge.beginNavigation(h.record);h.emit('ready',{pageToken:'public-next-page'});assert.equal((await clearing).pendingPageCount,1);
+  assert.equal(h.commands('clear-translations').length,1);assert.equal(h.bridge.commands.size,0);
+});
+
+test('全局清缓存未ready页面不等待8秒，结果明确不是已清网页译文',async t=>{
+  const h=harness(t);assert.deepEqual(await h.bridge.clearPageTranslations(),{pendingPageCount:1});assert.equal(h.commands().length,0);
+});
+
+test('页面清译文超时明确指向译文，不提示草稿错误',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});const h=harness(t);h.emit('ready',{pageToken:'public-clear-page'});
+  const rejected=assert.rejects(h.bridge.contextCommand(h.account.id,'clear-translations'),error=>/译文.*超时/.test(error.message)&&!error.message.includes('草稿'));
+  t.mock.timers.tick(8000);await rejected;
+});
+
 test('动态提示使用独立账号作用域，不借用上一次聊天；严格验证来源和修订',t=>{
   const h=harness(t);h.account.platform='whatsapp';h.account.translation.prohibitChinese=false;h.webContents.mainFrame.url='https://web.whatsapp.com/';
   h.bridge.getTranslation=()=>({...h.account.translation,prohibitChinese:true});h.emit('ready',{pageToken:'public-status-page'});
@@ -421,6 +466,44 @@ test('无稳定会话也可取白名单诊断，主frame和页面token不匹配�
   const invalid=h.bridge.contextCommand(h.account.id,'get-diagnostics'),rejected=assert.rejects(invalid,/页面|标识/);
   h.emit('command-result',{commandId:h.commands('get-diagnostics').at(-1).commandId,ok:true,pageToken:'old-page-token',diagnostics});await rejected;
   assert.equal(h.calls.length,0);assert.equal(h.commands('send').length,0);
+});
+
+for(const action of ['show-translations','hide-translations','get-diagnostics'])test(`页面维护 ${action} 跨聊天变化完成，仍拒绝旧页面回执`,async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-page-maintenance'});
+  const diagnostics={adapter:'unsupported',supported:false,canRead:false,canCompose:false,conversationType:'unknown',hasStableConversation:false,translatedCount:0,pendingCount:0,observedNewMessages:0,events:[]};
+  const work=h.bridge.contextCommand(h.account.id,action),command=h.commands(action).at(-1);
+  h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});
+  h.emit('command-result',{commandId:command.commandId,ok:true,pageToken:command.pageToken,diagnostics});assert.equal((await work).ok,true);
+  const stale=h.bridge.contextCommand(h.account.id,action),rejected=assert.rejects(stale,/页面/);
+  h.emit('command-result',{commandId:h.commands(action).at(-1).commandId,ok:true,pageToken:'replaced-page',diagnostics});await rejected;
+  assert.equal(h.commands('send').length,0);assert.equal(h.nativeWrites.length,0);
+});
+
+test('页面维护超时和上下文读取超时不借用草稿错误文案',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});const h=harness(t);h.emit('ready',{pageToken:'public-page-maintenance'});
+  for(const action of ['show-translations','hide-translations','get-diagnostics','get-context']){
+    const rejected=assert.rejects(h.bridge.contextCommand(h.account.id,action),error=>/超时/.test(error.message)&&!error.message.includes('草稿'));
+    t.mock.timers.tick(8000);await rejected;
+  }
+});
+
+test('页面维护显隐失败不翻转状态，连续操作串行且只提交已确认结果',async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-page-maintenance'});
+  const failed=h.bridge.togglePageTranslations(h.account.id),rejected=assert.rejects(failed,/public failure/);await new Promise(setImmediate);
+  let command=h.commands('hide-translations').at(-1);assert.ok(command);h.emit('command-result',{commandId:command.commandId,pageToken:command.pageToken,ok:false,error:'public failure'});await rejected;assert.equal(h.record.hideTranslations,false);
+  const first=h.bridge.togglePageTranslations(h.account.id),second=h.bridge.togglePageTranslations(h.account.id);await new Promise(setImmediate);
+  command=h.commands().at(-1);assert.equal(command.action,'hide-translations');assert.equal(h.commands('show-translations').length,0);
+  h.emit('command-result',{commandId:command.commandId,ok:true,pageToken:command.pageToken});await first;await new Promise(setImmediate);
+  assert.equal(h.record.hideTranslations,true);command=h.commands().at(-1);assert.equal(command.action,'show-translations');
+  h.emit('command-result',{commandId:command.commandId,ok:true,pageToken:command.pageToken});await second;assert.equal(h.record.hideTranslations,false);
+});
+
+test('页面维护排队显隐不能进入替换后的网页，新文档恢复默认显示',async t=>{
+  const h=harness(t);h.emit('ready',{pageToken:'public-page-maintenance'});h.record.hideTranslations=true;
+  const work=h.bridge.togglePageTranslations(h.account.id),queued=h.bridge.togglePageTranslations(h.account.id);
+  const rejected=Promise.all([assert.rejects(work,/变化|跳转/),assert.rejects(queued,/变化|跳转/)]);await new Promise(setImmediate);
+  const count=h.commands().length;h.bridge.beginNavigation(h.record);h.emit('ready',{pageToken:'public-new-page-maintenance'});await rejected;
+  assert.equal(h.record.hideTranslations,false);assert.equal(h.commands().length,count);
 });
 test('顶层导航开始立即废弃旧页诊断回执，新ready前不得写成complete',async t=>{
   const h=harness(t);h.record.pageToken='old-page-token';

@@ -104,6 +104,14 @@ async function run() {
     await delay(150); assert.equal((await translations(id)).length, beforePrepend);
     const outgoing = await draft(page, id, '中文 Draft to translate');
     assert.deepEqual(await page.evaluate(() => fixture.sent), []);
+    const invalidations=(await hostEvents(id,'draft-invalidated')).length;
+    await page.locator('[data-free-translation] .hg-translate-res').first().click();
+    for(const action of ['hide-translations','show-translations','get-diagnostics'])assert.equal((await command(id,null,action,undefined,'stale-maintenance-key',pageToken)).ok,true,action+' must not depend on the send draft');
+    await page.evaluate(()=>{const input=document.createElement('input');input.id='public-maintenance-search';input.type='search';input.setAttribute('role','searchbox');document.body.append(input);});
+    const search=page.locator('#public-maintenance-search');await search.click();await search.dispatchEvent('compositionstart',{data:'公'});await search.fill('公开搜索');await search.dispatchEvent('compositionend',{data:'公开搜索'});
+    assert.equal((await hostEvents(id,'draft-invalidated')).length,invalidations,'translation controls and unrelated search must preserve the pending confirmation');
+    assert.equal(await page.evaluate(()=>fixture.value()),'中文 Draft to translate');assert.deepEqual(await page.evaluate(()=>fixture.sent),[]);
+    await page.evaluate(()=>document.querySelector('#public-maintenance-search').remove());
     const filled = await command(id, outgoing.draftId, 'fill', 'Confirmed translation');
     assert.equal(filled.ok, true, filled.error);
     assert.equal(await page.evaluate(() => fixture.value()), 'Confirmed translation');
@@ -286,6 +294,8 @@ async function run() {
     await page.evaluate(() => fixture.conversation('unknown', 'NoStableKey', false));
     await until(async () => (await hostEvents(id, 'context')).at(-1)?.conversationKey === '');
     await page.evaluate(() => fixture.append('Business original stays'));
+    assert.equal((await command(id, null, 'clear-translations', undefined, contextKey, pageToken)).ok,true,'document cache clear must accept an old conversation key while preserving page identity');
+    assert.equal((await command(id, null, 'clear-translations', undefined, '', 'old-page-token')).ok,false,'cache clear must reject a replaced document token');
     for (const action of ['clear-translations', 'hide-translations', 'show-translations']) assert.equal((await command(id, null, action, undefined, '')).ok, true);
     assert.match(await page.locator('#messages').innerText(), /Business original stays/);
     assert.equal((await command(id, null, 'get-context', undefined, '')).ok, false, 'context collection always requires a reliable key');

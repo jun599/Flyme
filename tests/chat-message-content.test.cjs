@@ -226,6 +226,18 @@ test('超过展示翻译长度的新正文不上传翻译，仍保留原有来�
 test('多层重叠选择器只包含外层清洗结果，引用/元数据根节点不进入正文',()=>{
   const g=guest(),inner=g.body('Public nested text'),outer=g.body('',[inner]),quote=g.body('PRIVATE QUOTE MUST STAY LOCAL'),meta=g.body('PRIVATE META MUST STAY LOCAL'),last=g.body('Public sibling');quote.excluded=meta.excluded=true;g.add([quote,meta,outer,inner,last]);g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public nested text\nPublic sibling');
 });
+for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' 附言根自身匹配且含嵌套候选时，完整与增量扫描均保留根直接正文',async()=>{
+  const g=guest(platform),child=g.body('Public nested caption'),root=g.add([child]),query=g.context.document.querySelectorAll;
+  root.nodeType=1;root.compareDocumentPosition=()=>4;child.compareDocumentPosition=other=>other===root?2:4;
+  root.cloneNode=()=>({textContent:'Public direct caption '+child.text,querySelectorAll:()=>[]});
+  g.context.document.querySelectorAll=selector=>selector.includes('selectable-text')?[root,child]:query(selector);
+  g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public direct caption Public nested caption');
+  await g.resolve(0,{text:'Public complete root translation'});g.scan();assert.equal(g.shown.at(-1).element,root);
+  child.text='Public changed nested caption';g.context.publicCaptionRoot=root;
+  g.run('fullMessageScan=false;dirtyMessageScopes.clear();scheduleMessageScan([publicCaptionRoot]);scan(true)');
+  assert.equal(g.requests.length,2);assert.equal(g.requests[1].text,'Public direct caption Public changed nested caption');
+  await g.resolve(1,{text:'Public complete changed root translation'});g.scan();assert.equal(g.shown.at(-1).element,root);assert.equal(g.records().length,1);
+});
 for(const changed of ['edit','remove','insert'])test('异步翻译期间中段'+changed+'、末锚点存活时丢弃旧结果',async()=>{
   const g=guest(),first=g.body('Public first'),middle=g.body('Public middle'),last=g.body('Public last'),row=g.add([first,middle,last]);g.scan();assert.equal(g.requests.length,1);
   if(changed==='edit')middle.text='Changed public middle';else if(changed==='remove')row.parts.splice(1,1);else{const part=g.body('Inserted public middle');part.row=row;row.parts.splice(1,0,part);}
@@ -307,6 +319,32 @@ function nativeFailureGuest(platform='whatsapp'){
   const fail=async()=>{g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].sourceKind,'native-message');await g.reject(0);g.scan();assert.equal(g.records()[0].state,'failed');return g.records()[0];};
   return{...g,metadata,lose,addNative:add,fail};
 }
+
+for(const platform of ['whatsapp','whatsapp-pure'])for(const phase of ['queued','loading','settled','failed'])test(platform+' 空dirty增量扫描遇到原生来源暂失仍保留'+phase+'操作，恢复不自动重试',async()=>{
+  const g=nativeFailureGuest(platform);g.addNative();
+  if(phase==='queued')g.run('activeTranslations=2');
+  g.scan();
+  if(phase==='settled')await g.resolve(0,{text:'Public held incremental result'});
+  if(phase==='failed'){await g.reject(0);g.scan();}
+  const original=g.records()[0],before=g.requests.length;
+  assert.equal(original.state,phase);assert.equal(original.sourceKind,'native-message');
+  g.lose();
+  for(let cycle=0;cycle<2;cycle++){
+    g.run('fullMessageScan=false;dirtyMessageScopes.clear();scan(true)');
+    assert.equal(g.requests.length,before,'Missing metadata cannot recreate or automatically retry a native message');
+    assert.equal(g.records()[0],original);assert.equal(original.disposed,undefined);assert.equal(original.state,phase);assert.equal(original.node?.isConnected===true,false);
+  }
+  g.metadata();if(phase==='queued')g.run('activeTranslations=0');
+  g.run('fullMessageScan=false;dirtyMessageScopes.clear();scan(true)');
+  assert.equal(g.records()[0],original);assert.equal(g.requests.length,phase==='queued'?1:before);
+  if(phase==='failed'){assert.equal(original.state,'failed');assert.equal(original.node.isConnected,true);}
+  else if(phase==='settled'){assert.equal(original.state,'done');assert.equal(g.shown.at(-1).result,'Public held incremental result');}
+  else{
+    assert.equal(original.state,'loading');await g.resolve(0,{text:'Public resumed incremental result'});
+    g.run('fullMessageScan=false;dirtyMessageScopes.clear();scan(true)');
+    assert.equal(original.state,'done');assert.equal(g.shown.at(-1).result,'Public resumed incremental result');assert.equal(g.requests.length,1);
+  }
+});
 
 test('容量条目进入重试失败状态后不再显示过期容量说明',()=>{
   const g=guest(),createNode=tag=>({tag,children:[],style:{},attributes:{},classList:{add(){}},append(...children){this.children.push(...children);},setAttribute(name,value){this.attributes[name]=value;},addEventListener(){}});

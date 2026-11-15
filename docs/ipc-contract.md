@@ -144,7 +144,7 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 | navigate | `{accountId?,command:'back'|'forward'|'reload'|'stop'|'home'|'ip'|'openExternal'|'zoomIn'|'zoomOut'|'resetZoom',requireOpen?:boolean}`；显式目标的home/back/forward/ip可作用于非当前已打开账号，其余操作要求目标仍为当前。ip在捕获账号的原session/代理网页中打开固定IP站点。普通reload重建WebContentsView，保留分区/缩放，闭态重开；`requireOpen:true`仅用于reload，要求原视图仍打开且未销毁，不复活已关闭账号。已打开Telegram Z按用户明确授权注销当前origin的ServiceWorker再原view重载，异步返回也复核账号未关闭，返回`refreshMode:'service-workers-reset',resetCount`。缩放每步10%，边界10%–200% |
 | window | `{command:'minimize'|'maximize'|'close'|'restart'}` |
 | accountAction | `{command:'reloadAll'|'suspendAll'|'closeWindows'|'home'|'toggleTranslations'|'openLogDir',platform?,accountId?,ids?}`；reloadAll只刷新现存客体，suspendAll为暂停会话；closeWindows另见下述固定集合契约 |
-| clearTranslationCache | 无payload；取消语音任务并清 `voice-cache.json`、语音内存文字与自有语音结果，再清宿主文字内存、`translation-cache.json`及合法提示词sidecar，逐网页清自有文字译文。包含重启后尚未加载的sidecar；持久失败或文字网页回执失败须reject，不能假称全部清完。旧在途结果不得回写，保留平台消息、账号及登录目录 |
+| clearTranslationCache | 无payload；取消语音任务并清 `voice-cache.json`、语音内存文字与自有语音结果，再清宿主文字内存、`translation-cache.json`及合法提示词sidecar，包含重启后尚未加载的sidecar。持久化成功后，并行清所有已ready网页的自有文字译文，单网页失败不阻断其余网页；持久化失败或仍有效网页的回执失败须reject，后者明确本地缓存已清空及未确认的账号。返回`{ok:true,pendingPageCount}`；未ready或清理中导航的网页计入pending，桌面明确其页面译文未确认，不假称全部清完。不自动刷新或重试。旧在途结果不得回写，保留平台消息、草稿、账号及登录目录 |
 | getMessageJobs / messageTargets | 无payload读带revision的本地快照；可传`{subscriptionId}`建立本次工具增量订阅 / `{accountId}`取固定平台reader当前允许的候选；后者只读不发送。TGK按实际槽位及页面/worker owner互证，返回ownerId/sessionId与已核权限的候选或明确失败 |
 | openTaskMediaDraft / addTaskMedia | `{accountId,jobId?}`建立独立草稿 / `{draftId}`由宿主原生选择器添加一项；不接收文件路径，返回媒体草稿快照，详见本地任务媒体契约 |
 | removeTaskMedia / closeTaskMediaDraft | `{draftId,itemId}`移除当前草稿项并返回快照 / `{draftId}`关闭并取消在途导入，返回`{closed:true}` |
@@ -191,6 +191,10 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 `onNotice`的声音事件为宿主固定`{type:'message-sound',accountId}`，不接受音频URL/路径或网页正文；无账号归属的`app-error`另见桌面操作。宿主先同步状态/计数，再依据`messageSound`及账号静音发事件；与`messageNotice`、系统通知支持与否无关。可信renderer复核账号/开关后播放固定本地`assets/message.wav`原静态提示音，播放失败明确提示。系统通知固定`silent:true`，避免同一条消息重复播放两种提示音。guest不暴露此订阅或播放桥。
 
 两种 WhatsApp 新增只读 `free:chat:unread`：guest 主frame、精确 `https://web.whatsapp.com` 来源、当前pageToken及平台均须通过校验。payload只允许 `{pageToken,source:'whatsapp-native',state:'ready',count}`（整数0至10亿），或 `state:'unavailable',reason:<固定错误码>`，不接受正文、联系人、会话ID或“新消息”标志。独立读取当前已加载 ChatCollection 的未读字段和原列表可见性getter，过滤归档、社区及有效静音；不写原生未读。`runtime.nativeUnread` 与 `runtime.newMessages` 分开，前者ready时优先显示，选中/聚焦账号不清除；unavailable不能解释为确认零未读。首次、历史或模块重建的汇总不触发声音/系统通知；页级可靠到达另走下述ActivityBridge，不由此汇总推断。
+
+2026-11-15 调度调整：健康 WhatsApp 原生集合事件只标记变化模型，来信快速读取仍为最多每100ms一次，普通已读/归档等同步仍每1秒读取；完整核对改为每3秒，静音到期可提前。集合增删/重置、身份替换、时钟回拨及元数据异常走完整读取或明确不可用，释放旧监听器；没有事件接口时仍每1秒完整读取。没有修改原生未读值或消息到达的授权契约。
+
+内部 main→guest `free:chat:presentation({active:boolean})` 只控制普通 WhatsApp 备注/分隔线的可见界面维护。宿主依据当前挂载视图、工作区、原生弹窗与窗口显示/最小化状态发送；有效新文档ready后强制重送，切换时仅通知变化账号。该通道不向网页主世界暴露，不重发翻译配置，不暂停原生连接、来信、翻译或任务，不授予保存/发送权限。回前台重新读取联系人身份；任何备注保存仍强制核对owner、peer、revision及原生行绑定。
 
 Telegram K/Z 复用同一只读未读协议，source 固定为 `telegram-native`，要求账号平台与官方 `https://web.telegram.org` 来源及版本路径匹配：K 仅 `/k`，Z 仅 `/a` 或 `/z`。ready/count 范围与字段白名单不变；unavailable 原因仅 `origin-unconfirmed/module-unavailable/models-unconfirmed/inspection-paused`。导航重置保留原平台source，以失效状态清除旧ready来源。Telegram 界面说明为“Telegram 未读计数”，按平台口径展示，不混称消息条数或对话数。原生计数与当前会话及收发翻译开关独立；前台查看账号不清原生计数，初始、历史和增减同步不制造新来信、提示音或系统弹窗。
 
@@ -241,6 +245,8 @@ K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频
 两种只读启动还跳过环境pending处理；如存在未完成环境journal则拒绝本次只读启动，不能为了检查未读而自动恢复/替换目录。MessageJobs以readOnly加载，仅校验读取，不执行重启恢复写入或启动调度，commit/mutate/tick禁用；因此只读/元数据检查不改任务文件、环境模板或pending状态。退出清理不把这些只读加载项变成写操作。
 
 command仅固定动作：fill-draft/fill-smart-reply/get-context/get-diagnostics/clear-translations/show-translations/hide-translations，以及受draftId约束的stage/fill/send/cancel。`get-context`必须同key/编辑器/页面代次，回执`{messages:[{sender:'self'|'other',text}],scope,scopeReason}`，最多10条完整消息，最终X/Y标记及换行文本合计不超过30000个UTF-16码元；incoming-only不得混入self。通用读取没有消息时成功返回空列表，由主进程提示无上下文。WA/TG K/Z/demo提供可识别双向；TG K/Z 逐消息入口按原生元数据读取双方上下文，并以点击的消息为终点，不读其后消息。custom旧宿主入口只承诺来信。Google三项、LINE Business、Zoom为已确认静态合同的有界适配，可靠方向/消息标识不足时仍须暂停相应能力，不据此宣称真实站点已支持；其余Meta/TikTok/Teams/Max等没有聊天适配。读取本身无API请求。
+
+页面级动作 `clear-translations/show-translations/hide-translations/get-diagnostics` 绑定账号 WebContents、主 frame、pageToken 和页面代次，不绑定当前 conversationKey，也不读取或取消待发送草稿。未就绪、页面变化及真实超时仍明确失败，超时文案说明具体动作；只读检查仍只允许诊断。显隐命令按同一页面的点击顺序执行，仅成功回执后更新宿主显示状态；新页面重置状态，旧排队命令不能作用于新页面。`get-context` 继续绑定会话与来源快照，`fill-draft/fill-smart-reply` 及实际提交继续保留相应草稿、编辑器和会话校验。切换工作区／打开普通弹窗会立即关闭旧发送确认并发出取消，不等待旧网页取消回执；取消失败仍报告，迟到回包不得恢复旧确认或替换新弹窗。
 
 逐消息入口为`free:chat:smart-reply({pageToken,configRevision,conversationId,conversationKey,replyId})`。只接受当前选中、登记guest主frame、当前token/配置修订/对象及精确字段，不接受正文、地址、模型或任意提示。客体仅真实点击已翻译的对方消息按钮时创建replyId，绑定锚点DOM/稳定ID/原文、页面代次、对象、原生和辅助草稿以及情绪快照。宿主回调只接`{accountId,conversationKey,replyId}`，用带该ID的`get-context`取正文；不是由网页invoke直接上传任意上下文。
 

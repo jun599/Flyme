@@ -87,6 +87,53 @@ test('取消回执延迟或失败均不覆盖新页面，不重复取消、不�
     assert.equal(h.toasts.length,fail?1:0);if(fail)assert.match(h.toasts[0][0],/public cancellation failure/);
   }
 });
+
+test('切换普通页面立即完成，不等待旧草稿的网页取消回执',async()=>{
+  const gate=deferred(),h=harness({invoke:action=>action==='confirmChatSend'?gate.promise:Promise.resolve({ok:true})});h.scope.pending();
+  let finished=false;const navigation=h.clickPage('settings').then(()=>{finished=true;});
+  try{
+    await tick();assert.equal(finished,true,'settings navigation must finish while cancellation is pending');
+    visible(h,'settings');assert.equal(h.inspect().chatRequest,null);assert.equal(h.node('modal').open,false);
+    assert.deepEqual(h.calls.filter(call=>call.action==='confirmChatSend').map(call=>call.input.action),['cancel']);
+    assert.equal(h.node('message').value,'public untouched draft');
+  }finally{gate.resolve({ok:true});await navigation;}
+});
+
+test('打开普通弹窗立即完成，取消旧确认失败也不关闭新弹窗',async()=>{
+  const gate=deferred(),h=harness({invoke:action=>action==='confirmChatSend'?gate.promise:Promise.resolve({ok:true})});h.scope.pending();
+  let finished=false;const opening=h.scope.showModal('Public new dialog','Public new content').then(result=>{finished=result;});
+  try{
+    await tick();assert.equal(finished,true,'new dialog must open while cancellation is pending');
+    assert.equal(h.inspect().chatRequest,null);assert.equal(h.node('modal').open,true);assert.equal(h.node('modal-content').innerHTML,'Public new content');
+    const serial=h.inspect().modalSerial;gate.reject(Error('PUBLIC_CANCEL_NOT_CONFIRMED'));await tick();
+    assert.equal(h.inspect().modalSerial,serial);assert.equal(h.node('modal').open,true);assert.equal(h.node('modal-content').innerHTML,'Public new content');
+    assert.match(h.toasts[0][0],/PUBLIC_CANCEL_NOT_CONFIRMED/);assert.equal(h.node('message').value,'public untouched draft');
+  }finally{gate.resolve({ok:true});await opening;}
+});
+
+test('已取消确认的迟到译文与取消事件不重新打开确认或关闭新弹窗',async()=>{
+  const gate=deferred(),h=harness({invoke:action=>action==='confirmChatSend'?gate.promise:Promise.resolve({ok:true})});h.scope.pending();
+  h.scope.renderChatDialog=()=>h.effects.push('render-old-chat');vm.runInContext(production('handleChatEvent'),h.scope);
+  const cancellation=h.scope.cancelPendingChat();await h.scope.showModal('Public new dialog','Public new content');const serial=h.inspect().modalSerial;
+  for(const stage of ['ready','error','cancelled','cancel-failed'])await h.scope.handleChatEvent({stage,requestId:'public-request',accountId:'public-account',text:'Public late translation',error:'PUBLIC_LATE_CANCEL_FAILURE'});
+  assert.equal(h.inspect().chatRequest,null);assert.equal(h.inspect().modalSerial,serial);assert.equal(h.node('modal').open,true);assert.equal(h.node('modal-content').innerHTML,'Public new content');assert.equal(h.effects.includes('render-old-chat'),false);
+  assert.equal(h.toasts.length,1);assert.match(h.toasts[0][0],/PUBLIC_LATE_CANCEL_FAILURE/);
+  gate.resolve({ok:true});await cancellation;
+});
+
+test('取消与已开始的提交竞态保留真实结果，旧提交完成不抢回或关闭新弹窗',async()=>{
+  for(const fail of [false,true]){
+    const cancel=deferred(),submit=deferred(),h=harness({invoke:(action,input)=>action==='confirmChatSend'?(input.action==='cancel'?cancel.promise:submit.promise):Promise.resolve({ok:true})});h.scope.pending();
+    h.scope.modalError=()=>{throw Error('old submit must not write into new modal');};vm.runInContext(production('submitChatSend'),h.scope);
+    const sending=h.scope.submitChatSend('send');assert.equal(h.inspect().chatRequest.busy,true);
+    const cancelling=h.scope.cancelPendingChat();await h.scope.showModal('Public new dialog','Public new content');const serial=h.inspect().modalSerial;
+    if(fail)submit.reject(Error('PUBLIC_SUBMISSION_NOT_CONFIRMED'));else submit.resolve({ok:true});await sending;
+    cancel.reject(Error('PUBLIC_CANCEL_NOT_CONFIRMED'));await cancelling;
+    assert.equal(h.inspect().chatRequest,null);assert.equal(h.inspect().modalSerial,serial);assert.equal(h.node('modal').open,true);assert.equal(h.node('modal-content').innerHTML,'Public new content');assert.equal(h.node('message').value,'public untouched draft');
+    assert.deepEqual(h.calls.filter(call=>call.action==='confirmChatSend').map(call=>call.input.action),['send','cancel']);
+    assert.match(h.toasts[0][0],fail?/PUBLIC_SUBMISSION_NOT_CONFIRMED/:/已提交到网页/);assert.match(h.toasts[1][0],/PUBLIC_CANCEL_NOT_CONFIRMED/);
+  }
+});
 test('旧页面等待隐藏网页时被新导航取代；立即提交最新可见性且实际IPC失败仍报错',async()=>{
   for(const fail of [false,true]){
     const gate=deferred();let shows=0;const h=harness({invoke:action=>action==='showView'&&++shows===1?gate.promise:Promise.resolve({ok:true})});

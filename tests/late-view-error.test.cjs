@@ -12,7 +12,7 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 // Execute production creation, activation, reporting, state and navigation code.
 // Only native Electron/session/proxy effects are fixed in-memory fixtures.
 function harness(){
-  const events=[],diagnostics=[],loads=[],records=[],sessions=new Map(),proxies=new Map(),releases=new Map(),attached=new Set();
+  const events=[],guestEvents=[],diagnostics=[],loads=[],records=[],sessions=new Map(),proxies=new Map(),releases=new Map(),attached=new Set();
   const accounts=[A,B].map(id=>({id,name:id,platform:'custom',url:'https://public-fixture.invalid/'+id,proxy:{enabled:false},muted:false,zoomLevel:100,isOff:false}));
   const queue=(map,id,value)=>{const values=map.get(id)||[];values.push(value);map.set(id,values);return value;};
   let nextContentsId=1;
@@ -23,6 +23,7 @@ function harness(){
     isLoading(){return false;}
     getURL(){return this.url;}
     getTitle(){return this.accountId;}
+    send(channel,payload){guestEvents.push({id:this.accountId,channel,payload:JSON.parse(JSON.stringify(payload))});}
     getUserAgent(){return'Public fixture browser';}
     setAudioMuted(){} setUserAgent(){} setWindowOpenHandler(){} setZoomFactor(){}
     loadURL(url){this.url=url;loads.push({id:this.accountId,url});return Promise.resolve();}
@@ -32,7 +33,7 @@ function harness(){
     store:{state:{selectedId:A,accounts,settings:{spellcheck:false}},public(){return structuredClone(this.state);},effectiveTranslation:()=>({})},
     session:{fromPartition(partition){const id=partition.replace('persist:free-rebuild-','');if(!sessions.has(id)){const ses=new EventEmitter();ses.accountId=id;ses.setPermissionCheckHandler=()=>{};ses.setPermissionRequestHandler=()=>{};sessions.set(id,ses);}return sessions.get(id);}},
     WebContentsView:class{constructor({webPreferences}){const id=webPreferences.session.accountId;if(scope.constructorFailure)throw scope.constructorFailure;this.webContents=new Contents(id);records.push(this);}setBounds(){}},
-    win:{isDestroyed:()=>false,getContentSize:()=>[1000,800],webContents:{send(channel,payload){events.push({channel,payload:JSON.parse(JSON.stringify(payload))});}},contentView:{addChildView(view){if(scope.attachFailure)throw scope.attachFailure;attached.add(view.webContents.id);},removeChildView(view){attached.delete(view.webContents.id);}}},
+    win:{isDestroyed:()=>false,isVisible:()=>true,isMinimized:()=>false,getContentSize:()=>[1000,800],webContents:{send(channel,payload){events.push({channel,payload:JSON.parse(JSON.stringify(payload))});}},contentView:{addChildView(view){if(scope.attachFailure)throw scope.attachFailure;attached.add(view.webContents.id);},removeChildView(view){attached.delete(view.webContents.id);}}},
     configureProxy:(_ses,account)=>proxies.get(account.id)?.shift()?.promise||Promise.resolve(account.proxy),
     proxyRouter:{release:ses=>releases.get(ses.accountId)?.shift()?.promise||Promise.resolve()},
     nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){},beginNavigation(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,mediaLocalSync:null,telegramLocalization:null,backgroundViews:{reset(){},visit(){}},
@@ -43,7 +44,7 @@ function harness(){
   const code=section('function accountState(','function schedulePlatformBackground(')+section('function schedulePlatformBackground(','function state(')+section('function state(','async function captureCurrentView(')+section('async function createView(','function beginShutdown(')+section('async function messageJobBinding(','function applyTheme(')+
     '\nconst actions={'+section('  showView:async input=>{','  copyText:')+'};\nglobalThis.api={getView,activate,destroyView,showError,reportBackgroundError,messageJobBinding,state,orderedBackgroundAccounts,...actions};';
   vm.runInNewContext(code,scope);
-  return{scope,events,diagnostics,loads,records,accounts,attached,api:scope.api,
+  return{scope,events,guestEvents,diagnostics,loads,records,accounts,attached,api:scope.api,
     proxy:id=>queue(proxies,id,deferred()),release:id=>queue(releases,id,deferred()),
     errors:()=>events.filter(event=>event.channel==='free:view'&&event.payload.error),
     states:()=>events.filter(event=>event.channel==='free:state').map(event=>event.payload),
@@ -340,11 +341,11 @@ test('退出同时等待导航、文字及语音缓存、任务与代理；任�
 
 test('清除译文缓存必须等待持久化完成才清网页，失败不回报成功',async()=>{
   for(const fail of[false,true]){
-    const gate=deferred(),calls=[],scope={voiceBridge:{clearCache:async()=>calls.push('voice')},chatBridge:{clearCache:()=>{calls.push('cache');return gate.promise;},contextCommand:async id=>calls.push(id)},views:new Map([['fixture',{id:'fixture'}]])};
+    const gate=deferred(),calls=[],scope={voiceBridge:{clearCache:async()=>calls.push('voice')},chatBridge:{clearCache:()=>{calls.push('cache');return gate.promise;},clearPageTranslations:async()=>{calls.push('pages');return{pendingPageCount:2};}}};
     const line=source.split('\n').find(line=>line.includes('clearTranslationCache:async'));assert.ok(line);vm.runInNewContext('globalThis.action=({'+line+'}).clearTranslationCache',scope);
     const result=scope.action();await settle();assert.deepEqual(calls,['voice','cache']);
     if(fail){const error=Error('public cache clear failure');gate.reject(error);await assert.rejects(result,x=>x===error);assert.deepEqual(calls,['voice','cache']);}
-    else{gate.resolve();assert.equal((await result).ok,true);assert.deepEqual(calls,['voice','cache','fixture']);}
+    else{gate.resolve();const cleared=await result;assert.equal(cleared.ok,true);assert.equal(cleared.pendingPageCount,2);assert.deepEqual(calls,['voice','cache','pages']);}
   }
 });
 

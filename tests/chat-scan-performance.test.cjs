@@ -42,7 +42,7 @@ function unreadFixture({ count = 3, events = true } = {}) {
   return { run, read: () => plain(run('readWhatsAppUnreadInMainWorld()')), visits: () => run('visits') };
 }
 
-test('WA burst刷新仅重读变动模型，原生change重复事件合并，普通每秒完整校对', () => {
+test('WA burst刷新仅重读变动模型，原生change重复事件合并，每三秒完整校对', () => {
   const h = unreadFixture({ count: 1000 });
   assert.deepEqual(h.read(), { state: 'ready', count: 1000 });
   assert.equal(h.visits(), 1000);
@@ -51,7 +51,9 @@ test('WA burst刷新仅重读变动模型，原生change重复事件合并，普
   for (let i = 0; i < 8; i++) { h.run('now += 100'); assert.equal(h.read().count, 1006); }
   assert.equal(h.visits(), 1001, 'Unchanged burst reads reuse aggregate metadata');
   h.run('now += 100; collection._models[1].__x_unreadCount = 0');
-  assert.equal(h.read().count, 1005); assert.equal(h.visits(), 2001, 'Missed events are repaired by the fixed one-second complete audit');
+  assert.equal(h.read().count, 1006);assert.equal(h.visits(), 1001, 'An ordinary one-second read does not become a full audit');
+  h.run('now = 12999');assert.equal(h.read().count, 1006);assert.equal(h.visits(), 1001);
+  h.run('now = 13000');assert.equal(h.read().count, 1005);assert.equal(h.visits(), 2001, 'Missed events are repaired at the fixed three-second audit deadline');
 });
 
 test('默认reader保留原聚合契约，内部调度结果只派生已有审计期限', () => {
@@ -59,7 +61,7 @@ test('默认reader保留原聚合契约，内部调度结果只派生已有审�
     const h = unreadFixture({ count: 1, events });
     assert.deepEqual(h.read(), { state: 'ready', count: 1 });
     h.run('now += 100');
-    assert.deepEqual(plain(h.run('readWhatsAppUnreadInMainWorld(true)')), { snapshot: { state: 'ready', count: 1 }, nextAuditAt: events ? 11000 : 11100 });
+    assert.deepEqual(plain(h.run('readWhatsAppUnreadInMainWorld(true)')), { snapshot: { state: 'ready', count: 1 }, nextAuditAt: events ? 13000 : 11100 });
     h.run('modulesReady = false');
     assert.deepEqual(plain(h.run('readWhatsAppUnreadInMainWorld(true)')), { snapshot: { state: 'unavailable', reason: 'models-unconfirmed' }, nextAuditAt: 11100 });
   }
@@ -83,7 +85,7 @@ test('WA归档、静音、可见性、COMMUNITY、结构变化和错误保持真
 
 test('WA静音到期无需事件即可恢复，时钟回拨及无事件接口仍完整读取', () => {
   const h = unreadFixture({ count: 1 }); h.run('now = 10900; collection._models[0].__x_mute.expiration = 11');
-  assert.equal(h.read().count, 0); h.run('now = 11000'); assert.equal(h.read().count, 1);
+  assert.deepEqual(plain(h.run('readWhatsAppUnreadInMainWorld(true)')),{snapshot:{state:'ready',count:0},nextAuditAt:11000}); h.run('now = 11000'); assert.equal(h.read().count, 1);
   h.run('now = 10900'); assert.equal(h.read().count, 0, 'Clock rollback cannot retain a now-expired mute decision');
   const noEvents = unreadFixture({ events: false }); assert.equal(noEvents.read().count, 3);
   noEvents.run('collection._models[0].__x_unreadCount = 10; now += 100'); assert.equal(noEvents.read().count, 12); assert.equal(noEvents.visits(), 6);
@@ -153,9 +155,9 @@ test('消息新增/改写/删除/虚拟重挂、附言和会话祖先修改始�
   for (const record of [mutation(row, { addedNodes: [body] }), mutation(body, { type: 'characterData' }), mutation(row, { removedNodes: [body] }), mutation(row, { removedNodes: [body], addedNodes: [body] }), mutation(row, { addedNodes: [caption] }), mutation(row, { type: 'attributes', attributeName: 'data-id' }), mutation(row, { type: 'attributes', attributeName: 'hidden' })]) assert.equal(needsScan(record), true);
 });
 
-test('36页×1000群、每100ms到达的原生元数据计数及耗时证据', t => {
+test('60页×1000群、每100ms到达的原生元数据计数及耗时证据', t => {
   function measure(events) {
-    const fixtures = Array.from({ length: 36 }, () => unreadFixture({ count: 1000, events }));
+    const fixtures = Array.from({ length: 60 }, () => unreadFixture({ count: 1000, events }));
     const start = performance.now();
     for (const h of fixtures) {
       assert.equal(h.read().count, 1000);
@@ -167,7 +169,7 @@ test('36页×1000群、每100ms到达的原生元数据计数及耗时证据', t
     return { modelVisits: fixtures.reduce((sum, h) => sum + h.visits(), 0), elapsedMs: Math.round((performance.now() - start) * 100) / 100 };
   }
   const complete = measure(false), incremental = measure(true);
-  assert.equal(complete.modelVisits, 36 * 1000 * 51);
-  assert.equal(incremental.modelVisits, 36 * (6 * 1000 + 45));
-  t.diagnostic(JSON.stringify({ fixture: '36 isolated VM pages, 1000 chats/page, 5 seconds, 10 arrival refreshes/second/page', complete, incremental, modelVisitReductionPercent: Math.round((1 - incremental.modelVisits / complete.modelVisits) * 10000) / 100, limit: 'Synthetic fixed-metadata CPU work; not real Electron multiprocess/network latency or platform acceptance' }));
+  assert.equal(complete.modelVisits, 60 * 1000 * 51);
+  assert.equal(incremental.modelVisits, 60 * (2 * 1000 + 49));
+  t.diagnostic(JSON.stringify({ fixture: '60 isolated VM pages, 1000 chats/page, 5 seconds, 10 arrival refreshes/second/page', complete, incremental, modelVisitReductionPercent: Math.round((1 - incremental.modelVisits / complete.modelVisits) * 10000) / 100, limit: 'Synthetic fixed-metadata CPU work; not real Electron multiprocess/network latency or platform acceptance' }));
 });

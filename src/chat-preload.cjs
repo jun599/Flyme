@@ -4,6 +4,7 @@ const { ipcRenderer, contextBridge } = require('electron');
 // Sandboxed preload cannot require the host formatter. Contract tests keep
 // this budget and X/Y whole-message accounting identical to smart-reply.cjs.
 const MAX_REPLY_CONTEXT_CHARS=30000;
+const PAGE_TRANSLATION_ACTIONS=new Set(['clear-translations','show-translations','hide-translations']);
 function replyContextError(code){const error=new Error(code==='SMART_REPLY_CONTEXT_LIMIT'?'聊天上下文超过30000字符，消息未截断或发送给AI':'智能回复上下文无效，未发送给AI');error.code=code;return error;}
 function replyContextErrorFields(error){
   const code=error?.code;
@@ -82,6 +83,8 @@ let guestButtonLocale = null;
 const guestButtonText = key => Object.hasOwn(GUEST_BUTTON_LABELS,key) ? GUEST_BUTTON_LABELS[key][guestButtonLocale] || key : key;
 let pending = null, activeCommit = null, activeNativeEdit = null, approved = null, editing = 0, suppressedEnter = null, scanTimer, statusTimer, lastStatus = '', lastStatusAt = 0;
 let incomingSignature = '', outgoingSignature = '', incomingGeneration = 0, activeTranslations = 0, stopped = false;
+let fullMessageScan = true, scannedMessageElements = [];
+const dirtyMessageScopes = new Set();
 let baselineNeeded = true, lastMessage = null, lastConversation = '', translationsVisible = true, observedNewMessages = 0;
 let context = { conversationId: '', conversationKey: '', conversationType: 'unknown', reason: '尚未识别稳定会话标识，自动翻译已暂停' };
 let auxiliary = null, auxiliaryInput = null, auxiliaryHint = null, translationMenu = null;
@@ -397,7 +400,7 @@ function readWhatsAppUnreadInMainWorld(includeSchedule = false) {
     const appears = read(getters, 'getShouldAppearInList');
     if (!Array.isArray(models) || models.length > 10000 || typeof appears !== 'function') return unavailable('models-unconfirmed');
     const now = Date.now();
-    // Keep the one-second complete audit independent of fast arrival reads.
+    // Keep a three-second complete audit independent of fast arrival reads.
     // Native change events let bursts re-read only changed metadata between
     // audits; an absent event contract retains the original complete reader.
     if (cached && !cached.matches(loader, chats, models, getters, appears)) dispose();
@@ -421,7 +424,7 @@ function readWhatsAppUnreadInMainWorld(includeSchedule = false) {
           matches: (nextLoader, nextChats, nextModels, nextGetters, nextAppears) => nextLoader === loader && nextChats === chats && nextModels === models && nextGetters === getters && nextAppears === appears && read(chats, 'on') === on && read(chats, 'off') === off,
           dispose: release,
           read: (at, contribution) => {
-            const full = rebuild || values.size !== models.length || at < auditedAt || at - auditedAt >= 1000 || at >= expiresAt;
+            const full = rebuild || values.size !== models.length || at < auditedAt || at - auditedAt >= 3000 || at >= expiresAt;
             if (full) { values.clear(); dirty.clear(); total = 0; expiresAt = Infinity; }
             for (const chat of full ? models : dirty) {
               if (!chat || typeof chat !== 'object' || full && values.has(chat)) throw new Error('Invalid native unread model');
@@ -431,7 +434,7 @@ function readWhatsAppUnreadInMainWorld(includeSchedule = false) {
             }
             if (!Number.isSafeInteger(total) || total < 0 || total > 1000000000) throw new Error('Invalid native unread aggregate');
             dirty.clear(); rebuild = false; if (full) auditedAt = at;
-            return { snapshot: { state: 'ready', count: total }, nextAuditAt: auditedAt + 1000 };
+            return { snapshot: { state: 'ready', count: total }, nextAuditAt: Math.min(auditedAt + 3000, expiresAt) };
           }
         });
         Object.defineProperty(window, slot, { value: cached, configurable: true });
@@ -804,11 +807,12 @@ function whatsappSender(element) {
   if (remote !== context.conversationId) return '';
   return incoming !== outgoing ? incoming ? 'other' : 'self' : '';
 }
-function renderedMessages() {
+function renderedMessages(root = document) {
   // ponytail: only the last 300 rendered texts are scanned; virtualized history is handled when mounted.
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
-  const candidates=adapter?all(wa||adapterName==='telegram-k'?adapter.context:adapter.incoming):[];
-  if(wa&&whatsappStarredDirections.size)for(const row of all('[data-id][data-testid]'))if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid~="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
+  const selector=adapter&&(wa||adapterName==='telegram-k'?adapter.context:adapter.incoming);
+  const candidates=selector?[...(root.matches?.(selector)?[root]:[]),...root.querySelectorAll(selector)]:[];
+  if(root===document&&wa&&whatsappStarredDirections.size)for(const row of all('[data-id][data-testid]'))if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid~="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
   const elements = candidates.filter(element => visible(element) && !element.closest('.is-service, [data-free-translation], [data-testid="msg-meta"]') && (wa||telegramAdapter()?true:googleAdapter()?!!googleDirection(element):lineZoomAdapter()?lineZoomMessages.has(element):!element.closest('.is-out, .own, .message-out'))).slice(-300);
   if (adapterName !== 'google-chat') return elements;
   // Original Google Chat chooses one text container per message row.
@@ -1275,12 +1279,12 @@ function settleIncomingRequest(record,revision,result) {
   if(!result||!['manual','received','old'].includes(result.manual)&&(typeof result.text!=='string'||!result.text.trim()||result.text.length>100000))throw new Error('翻译服务响应无效');
   // Store exactly one result on the operation until a verified display binding
   // returns. A successful manual retry must not become another paid request.
-  transitionIncomingMessage(record,'settled',{settledResult:result});scheduleScan();
+  transitionIncomingMessage(record,'settled',{settledResult:result});scheduleMessageScan([messageScanScope(record.element)||record.element]);
 }
 function failIncomingRequest(record,revision,error) {
   if(!ownsIncomingRequest(record,revision))return;
   transitionIncomingMessage(record,'failed',{failureReason:incomingFailureReason(error)});
-  recordDiagnostic('incoming-error','translation-failed');scheduleScan();
+  recordDiagnostic('incoming-error','translation-failed');scheduleMessageScan([messageScanScope(record.element)||record.element]);
 }
 const sameMessageSource=(left,right)=>['sourceKind','sourceConversationId','sourceConversationKey','sourceConversationType'].every(key=>(left?.[key]??'')===(right?.[key]??''));
 function sameIncomingBody(record,id,text,policy,imageSignature) {
@@ -1433,20 +1437,40 @@ function pump() {
   }
   status();
 }
-function scan() {
+function scan(incremental = false) {
   scanTimer = null;
+  let full = !incremental || fullMessageScan;
+  const scopes=[...dirtyMessageScopes],previousGeneration=generation;
+  fullMessageScan=false;dirtyMessageScopes.clear();
   publishWhatsAppUnread();
   publishTelegramUnread();
   const snapshot=refreshContext();
+  full=full||generation!==previousGeneration||baselineNeeded||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName)||whatsappStarredDirections.size>0;
   renderDoubleInput();
   checkPending();
   if (adapter&&!config.settings?.readOnlyInspection) {
     if (modernWhatsApp()) synchronizeWhatsAppBaseline();
-    let elements = renderedMessages();
+    if(full)scannedMessageElements=renderedMessages();
+    else {
+      // Retain only untouched physical anchors. Removed/recycled rows are read
+      // again through their changed subtree; the window keeps its existing cap.
+      const retained=scannedMessageElements.filter(element=>element.isConnected&&!scopes.some(scope=>scope===element||scope.contains(element)||element.contains(scope)));
+      const added=scopes.filter(scope=>scope.isConnected).flatMap(scope=>renderedMessages(scope));
+      scannedMessageElements=[...new Set([...retained,...added])].sort((left,right)=>left===right?0:left.compareDocumentPosition(right)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1).slice(-300);
+    }
+    let elements = scannedMessageElements;
     const wa=['whatsapp','whatsapp-pure'].includes(adapterName),contents=new Map();
+    const changed = element => full||scopes.some(scope=>scope===element||scope.contains(element)||element.contains(scope));
     if(wa){
       const selected=new Map(),translatable=body=>body.text&&body.text.length<=12000&&!skipMessageTranslation(body.text);
-      for(const body of whatsappMessageContents(elements)){
+      const existingRows=new Map([...messages.values()].filter(record=>record.bodyRow&&record.element?.isConnected).map(record=>[record.bodyRow,record]));
+      const rows=new Map();
+      for(const element of elements){const row=whatsappBodyRow(element);if(!rows.has(row))rows.set(row,element);}
+      for(const [row,element] of rows){
+        const existing=existingRows.get(row);
+        // Cached text is not cached authority. Native sender/source loss must
+        // still take the unavailable/held-operation path, never recreate a retry.
+        const body=existing&&!changed(row)&&whatsappSender(existing.element)?{element:existing.element,row,text:existing.text}:whatsappMessageContent(element);
         if(!body.element)continue;
         const key=messageId(body.element)||body.row,previous=selected.get(key);
         if(!previous||!translatable(previous)&&translatable(body))selected.set(key,body);
@@ -1477,8 +1501,9 @@ function scan() {
       const id = messageId(element);
       if (id && scannedIds.has(id)) continue;
       if (id) scannedIds.add(id);
-      const body=contents.get(element),text = body?body.text:messageText(element), imageSignature = messageImageSignature(element);
       let previous = messages.get(element);
+      const dirty=changed(wa?whatsappBodyRow(element):element),body=contents.get(element);
+      const text=body?body.text:previous&&!dirty?previous.text:messageText(element),imageSignature=previous&&!dirty?previous.imageSignature||'':messageImageSignature(element);
       const currentPolicy=messagePolicy(element,false);
       const identity=incomingOperationIdentity(id,currentPolicy);
       // Native metadata may lag a virtual row remount. Keep its original
@@ -1510,7 +1535,7 @@ function scan() {
         const heldOperation=holdsIncomingOperation(previous);
         if(previous.state==='settled')applyIncomingResult(element,previous,snapshot);
         if(heldOperation&&!holdsIncomingOperation(previous))operationCount--;
-        if (['done','failed','manual','same'].includes(previous.state)) showTranslation(element, previous);
+        if (['done','failed','manual','same'].includes(previous.state)&&(dirty||!previous.node?.isConnected)) showTranslation(element, previous);
         continue;
       }
       if(previous)discardIncomingMessage(element,previous);
@@ -1543,7 +1568,40 @@ function scan() {
   }
   status();
 }
-function scheduleScan() { if (!scanTimer && !stopped) scanTimer = setTimeout(scan, 60); }
+function armMessageScan() { if (!scanTimer && !stopped) scanTimer = setTimeout(() => scan(true), 60); }
+function scheduleScan() { fullMessageScan=true;armMessageScan(); }
+function messageScanScope(node) {
+  const element=node?.nodeType===1?node:node?.parentElement;
+  if(!element)return null;
+  if(['whatsapp','whatsapp-pure'].includes(adapterName))return element.closest('[data-id]')||element.closest('.message-in, .message-out');
+  if(adapterName==='telegram-k')return element.closest('.bubble');
+  if(adapterName==='telegram-z')return element.closest('[data-message-id]');
+  return null;
+}
+function scheduleMessageScan(scopes) {
+  if(scopes.some(scope=>!scope||scope.nodeType!==1)||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName))return scheduleScan();
+  if(!fullMessageScan)for(const scope of scopes)dirtyMessageScopes.add(scope);
+  if(dirtyMessageScopes.size>300){dirtyMessageScopes.clear();fullMessageScan=true;}
+  armMessageScan();
+}
+function scheduleMutationScan(records) {
+  const scopes=[];
+  for(const record of records){
+    if(!mutationNeedsScan(record))continue;
+    const target=record.target.nodeType===1?record.target:record.target.parentElement,row=messageScanScope(target);
+    if(row){scopes.push(row);continue;}
+    // Sidebar text changes need fresh native identity, not a reread of every
+    // message. Selection/visibility changes keep the full reconciliation path.
+    if(['whatsapp','whatsapp-pure'].includes(adapterName)&&target?.closest('#pane-side')&&(record.type==='characterData'||record.type==='childList'&&[...record.addedNodes,...record.removedNodes].every(node=>node.nodeType===3)))continue;
+    if(record.type==='childList'&&target?.closest(adapter?.readRoot)){
+      const changed=[...record.addedNodes,...record.removedNodes].filter(node=>node.nodeType===1);
+      const selector=adapterName==='telegram-k'?'.bubble':adapterName==='telegram-z'?'[data-message-id]':'.message-in, .message-out, [data-id]';
+      if(changed.length&&changed.every(node=>node.matches(selector)||node.querySelector(selector))){scopes.push(...changed);continue;}
+    }
+    scheduleScan();return;
+  }
+  scheduleMessageScan(scopes);
+}
 const blocksChinese = text => config.translation?.prohibitChinese === true && /\p{Script=Han}/u.test(text);
 const nativeStagedPlatform=()=>['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName);
 const composingEditors=new WeakSet();
@@ -1770,7 +1828,10 @@ window.addEventListener('click', event => {
   if (!event.isTrusted && !approved) return;
   const button = all(adapter?.send).find(node=>visible(node)&&within(event,node)) || (['whatsapp','whatsapp-pure'].includes(adapterName)?event.composedPath().find(node=>node?.matches?.('button, [role="button"]')&&node.closest('#main footer')&&(/^(send|发送)$/i.test(node.getAttribute('aria-label')||'')||node.querySelector('[data-icon="send"], [data-icon="wds-ic-send-filled"]'))):null) || resolveSend();
   if (within(event, button)) { if (!approved || approved.button !== button) prepare(event, composerForSendButton(button)); }
-  else if (pending && !within(event, pending.element) && !within(event, pending.sourceElement)) invalidate('页面操作使原确认失效');
+  else if (pending && !within(event, pending.element) && !within(event, pending.sourceElement)) {
+    const localTool=event.composedPath().some(node=>node?.closest?.('[data-free-translation], [data-free-contacts], [data-free-voice-ui]')||node?.matches?.('input[type="search"], [role="searchbox"]'));
+    if(!localTool)invalidate('页面操作使原确认失效');
+  }
 }, true);
 window.addEventListener('submit', event => {
   if(inspectionOnly())return;
@@ -1793,7 +1854,7 @@ window.addEventListener('input', event => {
   }
   runtimeReason = ''; checkPending(); scheduleScan();
 }, true);
-window.addEventListener('compositionstart', event => { if(inspectionOnly())return;if (!editing&&!(pending?.stagedNative&&pending.phase==='staged'&&within(event,pending.element))) invalidate('草稿正在输入'); }, true);
+window.addEventListener('compositionstart', event => { if(inspectionOnly())return;if (!editing&&pending&&(within(event,pending.element)||within(event,pending.sourceElement))&&!(pending.stagedNative&&pending.phase==='staged'&&within(event,pending.element))) invalidate('草稿正在输入'); }, true);
 for(const type of ['compositionstart','compositionend'])window.addEventListener(type,event=>{
   if(inspectionOnly()||!event.isTrusted)return;
   const source=eventComposer(event);if(source){if(type==='compositionstart')composingEditors.add(source);else composingEditors.delete(source);}
@@ -1871,7 +1932,7 @@ async function command(payload) {
   }
   if (payload.action === 'get-diagnostics') {
     let result;
-    try { refreshContext(); result = { commandId, ok: true, pageToken, conversationKey: context.conversationKey, diagnostics: readDiagnostics(payload.pageToken) }; }
+    try { result = { commandId, ok: true, pageToken, conversationKey: context.conversationKey, diagnostics: readDiagnostics(payload.pageToken) }; }
     catch { recordDiagnostic('command', 'state-changed'); result = { commandId, ok: false, pageToken, conversationKey: context.conversationKey, error: '页面或诊断目标已变化，请重新采集' }; }
     send('free:chat:command-result', result); return;
   }
@@ -1891,8 +1952,9 @@ async function command(payload) {
   completedCommands.set(commandId, null);
   let result, commit = null;
   try {
-    refreshContext();
-    checkPending();
+    // Cache clearing belongs to this document, not its current recipient or
+    // editor. Keep the page-token check above; do not inspect or alter drafts.
+    if(!PAGE_TRANSLATION_ACTIONS.has(payload.action)){refreshContext();checkPending();}
     const priorCommit = activeCommit?.draftId === payload.draftId ? activeCommit : completedCommits.get(payload.draftId);
     if (payload.action === 'cancel' && priorCommit) {
       recordDiagnostic('cancel', priorCommit.submitted ? 'state-changed' : 'cancelled');
@@ -1921,7 +1983,7 @@ async function command(payload) {
       }
     }
     else if (['fill-draft','fill-smart-reply', 'show-translations', 'hide-translations', 'clear-translations'].includes(payload.action)) {
-      if ((['fill-draft','fill-smart-reply'].includes(payload.action)&&!context.conversationKey)||payload.conversationKey !== context.conversationKey) throw new Error('当前聊天对象已变化或尚未识别，请重新选择会话');
+      if (!PAGE_TRANSLATION_ACTIONS.has(payload.action)&&(!context.conversationKey||payload.conversationKey !== context.conversationKey)) throw new Error('当前聊天对象已变化或尚未识别，请重新选择会话');
       if(payload.action==='fill-smart-reply')await fillMessageReply(payload.replyId,payload.text,commandId);
       else if (payload.action === 'fill-draft') {
         const element = composer();
@@ -1997,7 +2059,7 @@ async function command(payload) {
     }
     // Cancel is a cleanup acknowledgement, not a successful translation or
     // submission. It must not erase the failure that caused invalidation.
-    if (payload.action !== 'cancel') runtimeReason = '';
+    if (payload.action!=='cancel'&&!PAGE_TRANSLATION_ACTIONS.has(payload.action)) runtimeReason = '';
   } catch (error) {
     if (commit && !commit.submitted && !commit.cancelled) {
       const record = commit.record, element = record?.element;
@@ -2082,7 +2144,7 @@ function mutationNeedsScan(record) {
 function start() {
   const observer = new MutationObserver(records => {
     if (!records.some(mutationNeedsScan)) return;
-    checkPending(); scheduleScan();
+    checkPending(); scheduleMutationScan(records);
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id', 'data-peer-id', 'data-chat-id', 'data-free-conversation', 'data-free-conversation-type', 'aria-selected', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'] });
   // Limited fallback for value assignments and URL changes that emit no DOM/input event.

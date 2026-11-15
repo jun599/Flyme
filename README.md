@@ -1,6 +1,6 @@
 # Flyme
 
-Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.41**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
+Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.42**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
 
 保留独立账号 session、自动翻译、原生输入框两步发送、独立翻译工具、消息级翻译／重试、联系人备注和本地群发任务。不搭建本软件配套后台，不包含原厂激活、计费、云同步或云更新。项目依据静态行为和功能规格重建，不是恢复出的原厂源码，也不宣称完整等价。
 
@@ -56,6 +56,8 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 本次更新
 
+0.1.42 同步已构建安装包的 101 份业务源码，包含密集群未读统计、消息扫描及后台维护优化，清缓存修复，以及草稿校验职责调整。页面维护和无关工具操作不再误取消发送确认；设置导航与普通弹窗不等待旧取消回执。实际发送和回填继续校验账号、会话及草稿，禁止中文逻辑保留。源码通过 2750 项单元、32 项桌面及 28 项聊天隔离检查，打包另通过版本、依赖、项目外载荷和安装文件安全检查；未宣称真实平台和长期账号负载均已验收。详见[0.1.42 交付说明](docs/installer-0.1.42-status.md)、[草稿职责检查表](docs/draft-validation-audit-20261115.md)、[密集群优化及限制](docs/dense-groups-optimization-20261115.md)。
+
 0.1.41 同步已构建安装包的 101 份业务源码，包含 0.1.38–0.1.41 的群发/群目标处理、密集群来信刷新优化、焦点与顶部标签、九项代码审查修复，以及 OpenAI/Gemini 官方翻译、AI 助手和独立语音设置。官方账号麦克风默认允许，仍保留账号和来源校验，不自动录音。官方地址自动填写，模型可选，测试当前草稿再保存；Google 网页翻译独立保留。旧格式译文缓存首次升级可能不命中，新格式的相同配置缓存可复用。源码功能验收与本次打包的检查和边界见[0.1.41 交付说明](docs/installer-0.1.41-status.md)、[原生服务](docs/native-services-20261114.md)、[麦克风默认权限](docs/microphone-defaults-20261115.md)。真实 API、音频硬件、其他电脑及长期多账号运行不因隔离测试而视为已验收。
 
 0.1.37 将 Telegram Z/A 接口接入改为静态 AST 结构识别及共享模块加载，不再逐版补构建 hash 和导出别名；保留账号、会话、发送与沙箱校验。解析在 Worker 执行，相同 URL 合并并缓存；Acorn 依赖已锁定。本机指定私聊对象、消息元数据、当前官方接口和公开短句服务检查通过，安装包在项目外验证依赖闭包。未重新实测媒体发送、真人新来信或 50–60 个真实账号长期负载；未知接口结构仍需适配。[本版验收](docs/installer-0.1.37-status.md)、[技术对照](docs/telegram-module-discovery-20261112.md)。
@@ -88,7 +90,7 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 源码范围
 
-`src/` 为101份业务源码，与本地0.1.41交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
+`src/` 为101份业务源码，与本地0.1.42交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
 
 真实 data、登录目录、密钥、原安装包和分析捕获、构建产物、本机现场诊断脚本及真实服务器部署配置不在本仓库。部分历史文档中的 output/release/evidence 链接仅是本地证据索引，对应材料不随源码上传。
 

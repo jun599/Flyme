@@ -159,12 +159,15 @@ test('译文选择事件阻止平台取消，保留拖选/原生右键菜单默�
   }
 });
 
-test('点击译文仍先执行原有待发送确认失效，再隔离平台消息点击',()=>{
+test('点击译文保留待发送确认和平台点击隔离，原生外部操作仍使确认失效',()=>{
   const g=fixture();g.run("pending={draftId:'copy-order-draft',element:copyEditor,sourceElement:copyEditor,phase:'translating'};");
   const event=g.event('click');
-  assert.equal(g.run('pending'),null,'Translation event isolation must not hide the page click from our pending draft guard');
-  assert.ok(g.sent.some(value=>value.channel==='free:chat:draft-invalidated'&&value.payload.draftId==='copy-order-draft'&&value.payload.reason==='页面操作使原确认失效'));
+  assert.equal(g.run('pending.draftId'),'copy-order-draft','Selecting local translated text must not cancel the untouched draft');
+  assert.equal(g.sent.some(value=>value.channel==='free:chat:draft-invalidated'),false);
   assert.equal(event.defaultPrevented,false);assert.equal(g.platformCalls,0);
+  g.event('click',{target:g.source});
+  assert.equal(g.run('pending'),null,'Native message actions can change reply/attachment state and must still invalidate the old confirmation');
+  assert.ok(g.sent.some(value=>value.channel==='free:chat:draft-invalidated'&&value.payload.draftId==='copy-order-draft'&&value.payload.reason==='页面操作使原确认失效'));
 });
 
 test('按下译文仍先标记真实用户操作，阻止迟到的原生草稿回填覆盖',()=>{

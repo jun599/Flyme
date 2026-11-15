@@ -26,7 +26,23 @@ test('无Tray启动回退到可达任务栏且不修改配置，保存时失败�
 test('配置落盘或窗口API失败回滚native模式，不销毁仍需使用的旧Tray',()=>{
  const h=presentationHarness();h.scope.apply({clientShowType:1});assert.throws(()=>h.scope.apply({clientShowType:2},()=>{throw Error('disk failed');}),/disk failed/);assert.equal(h.trays[0].dead,true);assert.equal(h.scope.tray,null);assert.deepEqual(h.calls.at(-1),['skip',false]);h.scope.apply({clientShowType:3});const old=h.scope.tray;assert.throws(()=>h.scope.apply({clientShowType:1},()=>{throw Error('disk failed');}),/disk failed/);assert.equal(h.scope.tray,old);assert.equal(old.dead,false);h.flags.skipFails=true;assert.throws(()=>h.scope.apply({clientShowType:2},()=>assert.fail('must not commit')),/unavailable/);assert.equal(h.scope.tray,old);
 });
-function modalHarness(){const children=new Set(),events=[],records=new Map(['a','b'].map(id=>[id,{id,view:{webContents:{isDestroyed:()=>false},setBounds:()=>events.push('fit-'+id)}}]));const initial=records.get('a');children.add(initial.view);const scope={nativeModalDepth:0,activationTicket:0,viewOperations:new Map(),viewErrorScopes:new WeakMap(),viewOperationSerial:0,quitting:false,shown:true,currentView:initial,bounds:{x:0,y:0,width:100,height:100},views:records,store:{state:{selectedId:'a',accounts:[{id:'a',isOff:false},{id:'b',isOff:false}]}},win:{isDestroyed:()=>false,getContentSize:()=>[1000,800],contentView:{removeChildView:view=>children.delete(view),addChildView:view=>children.add(view)}},accountById:()=>({isOff:false}),getView:async id=>records.get(id),destroyView:()=>assert.fail('live view must not be destroyed'),reportView:()=>{},schedulePlatformBackground:()=>{},clearForegroundMessages:()=>{},showError:error=>events.push(error.message)};let start=source.indexOf('function detachView('),end=source.indexOf('function allowNavigation(',start);let activateStart=source.indexOf('async function activate('),activateEnd=source.indexOf('function destroyView(',activateStart);vm.runInNewContext(source.slice(start,end)+source.slice(activateStart,activateEnd)+';this.begin=beginNativeModal;this.activateNow=activate;',Object.assign(scope,{PLATFORMS,assertAccountPlatformAvailable}));return{scope,children,events,records};}
+function modalHarness(){
+  const children=new Set(),events=[],presentation=[],nativeCalls=[],windowEvents=new Map(),ipcEvents=new Map(),flags={visible:true,minimized:false,destroyed:false};
+  const records=new Map(['a','b'].map(id=>[id,{id,pageToken:'page-'+id+'-0',view:{webContents:{isDestroyed:()=>false,send:(channel,payload)=>presentation.push({id,channel,payload:JSON.parse(JSON.stringify(payload))})},setBounds:()=>events.push('fit-'+id)}}]));
+  const initial=records.get('a');children.add(initial.view);
+  const scope={nativeModalDepth:0,activationTicket:0,viewOperations:new Map(),viewErrorScopes:new WeakMap(),viewOperationSerial:0,quitting:false,shown:true,currentView:initial,bounds:{x:0,y:0,width:100,height:100},views:records,
+    store:{state:{selectedId:'a',accounts:[{id:'a',isOff:false},{id:'b',isOff:false}]}},
+    win:{isDestroyed:()=>flags.destroyed,isVisible:()=>flags.visible,isMinimized:()=>flags.minimized,getContentSize:()=>[1000,800],on:(event,callback)=>windowEvents.set(event,callback),focus:()=>assert.fail('presentation must not steal window focus'),contentView:{removeChildView:view=>{nativeCalls.push('detach');children.delete(view);},addChildView:view=>{nativeCalls.push('attach');children.add(view);}}},
+    ipcMain:{on:(event,callback)=>ipcEvents.set(event,callback)},chatBridge:{record:event=>event.authorized===false?null:records.get(event.accountId)},
+    accountById:()=>({isOff:false}),getView:async id=>records.get(id),destroyView:()=>assert.fail('live view must not be destroyed'),reportView:()=>{},schedulePlatformBackground:()=>{},clearForegroundMessages:()=>{},showError:error=>events.push(error.message),PLATFORMS,assertAccountPlatformAvailable};
+  const helperStart=source.indexOf('function publishViewPresentation('),helperEnd=source.indexOf('function reportView(',helperStart);
+  const start=source.indexOf('function detachView('),end=source.indexOf('function allowNavigation(',start),activateStart=source.indexOf('async function activate('),activateEnd=source.indexOf('function destroyView(',activateStart);
+  const ready=source.split(/\r?\n/).find(line=>line.trimStart().startsWith("ipcMain.on('free:chat:ready',")),visibility=source.split(/\r?\n/).find(line=>line.includes("for(const event of ['show','hide','minimize','restore'])"));
+  assert.ok(helperStart>0&&helperEnd>helperStart&&ready&&visibility,'production presentation helper and lifecycle registrations must be included');
+  vm.runInNewContext(source.slice(helperStart,helperEnd)+source.slice(start,end)+source.slice(activateStart,activateEnd)+ready+visibility+';this.begin=beginNativeModal;this.activateNow=activate;this.detachNow=detachView;this.publishPresentation=publishViewPresentation;',scope);
+  return{scope,children,events,records,presentation,nativeCalls,flags,emit:event=>windowEvents.get(event)?.(),ready:(id,pageToken,authorized=true)=>ipcEvents.get('free:chat:ready')({accountId:id,authorized},{pageToken})};
+}
+
 test('native对话框深度阻止showView/activate重新挂回guest，嵌套关闭只恢复最新账号',async()=>{
  const h=modalHarness(),finish1=h.scope.begin(),finish2=h.scope.begin();assert.equal(h.children.size,0);assert.equal(h.scope.nativeModalDepth,2);h.scope.store.state.selectedId='b';await h.scope.activateNow('b');assert.equal(h.children.size,0);finish1();await new Promise(r=>setImmediate(r));assert.equal(h.children.size,0);finish2();await new Promise(r=>setImmediate(r));assert.equal(h.children.has(h.records.get('b').view),true);assert.equal(h.children.has(h.records.get('a').view),false);finish2();assert.equal(h.scope.nativeModalDepth,0);
 });
@@ -45,4 +61,37 @@ test('真实创建函数代理失败只清理客体不重置后台候选，显�
   await assert.rejects(scope.createNow(account.id),/public proxy setup failed/);
   assert.deepEqual(resets,[]);assert.deepEqual(closed,[account.id]);assert.deepEqual(released,[ses]);assert.equal(views.size,0);
   scope.destroyNow(account.id);assert.deepEqual(resets,[account.id]);assert.equal(released.length,1);
+});
+
+
+test('guest展示状态只通知实际挂载账号：detach停UI、activate恢复，不重发翻译配置或移动焦点',async()=>{
+  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));
+  assert.deepEqual(h.presentation,[{id:'a',channel:'free:chat:presentation',payload:{active:true}}]);
+  h.scope.detachNow();assert.equal(h.scope.currentView,null);assert.equal(h.children.size,0);assert.deepEqual(h.presentation.at(-1),{id:'a',channel:'free:chat:presentation',payload:{active:false}});
+  h.scope.store.state.selectedId='b';await h.scope.activateNow('b');assert.equal(h.children.has(h.records.get('b').view),true);assert.deepEqual(h.presentation.at(-1),{id:'b',channel:'free:chat:presentation',payload:{active:true}});
+  const count=h.presentation.length,nativeCalls=h.nativeCalls.slice();await h.scope.activateNow('b');assert.equal(h.presentation.length,count);assert.deepEqual(h.nativeCalls,nativeCalls);assert.ok(h.presentation.every(item=>item.channel==='free:chat:presentation'));
+});
+
+test('窗口隐藏最小化暂停UI，重新显示恢复；重复事件合并且不重新挂载native guest',()=>{
+  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));h.nativeCalls.length=0;
+  h.flags.minimized=true;h.emit('minimize');h.emit('minimize');assert.equal(h.presentation.length,2);assert.equal(h.presentation.at(-1).payload.active,false);
+  h.flags.visible=false;h.emit('hide');h.flags.minimized=false;h.emit('restore');assert.equal(h.presentation.length,2,'restore while hidden must remain inactive');
+  h.flags.visible=true;h.emit('show');assert.equal(h.presentation.length,3);assert.equal(h.presentation.at(-1).payload.active,true);
+  h.emit('restore');h.emit('show');assert.equal(h.presentation.length,3);assert.deepEqual(h.nativeCalls,[]);assert.equal(h.scope.currentView,h.records.get('a'));assert.equal(h.children.has(h.records.get('a').view),true);
+});
+
+test('ready为新文档强制重送当前展示状态，拒绝旧token和未授权sender，后台页仍为false',()=>{
+  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));h.scope.publishPresentation(h.records.get('b'));const before=h.presentation.length;
+  h.ready('a','page-a-0',false);h.ready('a','stale-page');h.ready('unknown','page-a-0');assert.equal(h.presentation.length,before);
+  h.records.get('a').pageToken='page-a-1';h.ready('a','page-a-0');assert.equal(h.presentation.length,before);h.ready('a','page-a-1');assert.equal(h.presentation.length,before+1);assert.deepEqual(h.presentation.at(-1),{id:'a',channel:'free:chat:presentation',payload:{active:true}});
+  h.records.get('b').pageToken='page-b-1';h.ready('b','page-b-1');assert.deepEqual(h.presentation.at(-1),{id:'b',channel:'free:chat:presentation',payload:{active:false}});
+  assert.deepEqual(h.nativeCalls,[]);assert.ok(h.presentation.every(item=>item.channel==='free:chat:presentation'));
+});
+
+test('弹窗和工作台隐藏期间ready不能恢复后台UI，失效record与已销毁窗口不发送',async()=>{
+  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));const finish=h.scope.begin();h.ready('a','page-a-0');assert.equal(h.presentation.at(-1).payload.active,false);assert.equal(h.children.size,0);
+  h.scope.shown=false;finish();await new Promise(resolve=>setImmediate(resolve));h.ready('a','page-a-0');assert.equal(h.presentation.at(-1).payload.active,false);assert.equal(h.children.size,0);
+  const stale=h.records.get('a');h.records.delete('a');let count=h.presentation.length;h.scope.publishPresentation(stale,true);assert.equal(h.presentation.length,count);
+  const b=h.records.get('b');b.view.webContents.isDestroyed=()=>true;h.scope.publishPresentation(b,true);assert.equal(h.presentation.length,count);
+  b.view.webContents.isDestroyed=()=>false;h.flags.destroyed=true;h.scope.publishPresentation(b,true);assert.equal(h.presentation.length,count);
 });

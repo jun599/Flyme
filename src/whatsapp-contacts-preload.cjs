@@ -231,12 +231,13 @@ function readContactMetadata() {
 }
 
 let active=false,allowed=false,observer=null,timer=null,scanTimer=null,style=null,button=null,panel=null,modal=null,popup=null,tagMenu=null,toast=null;
+let presentationActive=true,refreshVisible=false;
 let snapshot=null,revision=0,signature='',currentData=null,closed=false,loading=0;
 const pageToken=crypto.randomUUID(),cache=new Map(),bindings=new Map();
 const labels={followedMember:'账号',phone:'号码',nickName:'昵称',remarks:'备注',sex:'性别',national:'国家',mail:'邮箱',label:'标签'};
 const originalNameSelector='[data-testid="cell-frame-title"] span[title], [data-testid="conversation-info-header-chat-title"], span[dir="auto"][title]';
 const namespace='data-free-contacts';
-const noteResizeObserver=new ResizeObserver(entries=>{for(const {target}of entries){const binding=bindings.get(target);if(binding)layoutBinding(binding);}});
+const noteResizeObserver=new ResizeObserver(entries=>{if(!presentationActive)return;for(const {target}of entries){const binding=bindings.get(target);if(binding)layoutBinding(binding);}});
 function element(tag,className,text) {const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node;}
 function owned(node) {node.setAttribute(namespace,'');return node;}
 function isolate(node,keyboard=true) {
@@ -264,7 +265,7 @@ function save(field,value,expected=contextKey()) {
 }
 function resetBindings() {for(const binding of bindings.values())removeBinding(binding);bindings.clear();}
 function assertBinding(container,binding) {
-  const refreshed=scan(),{native,anchor,wrapper}=binding;
+  const refreshed=scan(true),{native,anchor,wrapper}=binding;
   if(!refreshed||snapshot?.ownerId!==binding.ownerId||bindings.get(container)!==binding||!container.isConnected||!wrapper.isConnected||wrapper.parentElement!==container||native.parentElement!==anchor||container.querySelector(originalNameSelector)!==native||!container.contains(wrapper))throw new Error('联系人备注行或登录账号已变化，旧编辑已失效，请重新编辑');
 }
 function restoreInlineStyle(node,name,previous,expected) {
@@ -287,6 +288,7 @@ function setLayoutStyle(binding,node,name,value) {
   item.applied=value;
 }
 function layoutBinding(binding) {
+  if(!presentationActive)return;
   const {container,wrapper,native,anchor,input,replacement,header}=binding;
   const bounds=native.getBoundingClientRect(),area=container.getBoundingClientRect(),anchorBounds=anchor.getBoundingClientRect(),containerStyle=getComputedStyle(container),nativeStyle=getComputedStyle(native),anchorStyle=getComputedStyle(anchor);
   const noteOffset=Math.max(bounds.bottom,anchorBounds.top+(parseFloat(anchorStyle.paddingTop)||0)+(parseFloat(anchorStyle.lineHeight)||native.offsetHeight))-bounds.top;
@@ -314,6 +316,7 @@ function layoutBinding(binding) {
   if(header)setLayoutStyle(binding,container,'min-height',(binding.headerHeight+Math.max(0,noteHeight-14))+'px');
 }
 function syncInline() {
+  if(!presentationActive)return;
   for(const binding of bindings.values()) {
     const value=cache.get(binding.peerId)||{nickName:'',remarks:''};
     if(document.activeElement!==binding.input&&binding.input.value!==value.remarks)binding.input.value=value.remarks;
@@ -343,7 +346,7 @@ function bindName(container,peerId) {
   binding={container,wrapper,native,anchor,input,replacement,header,noteHeight:14,headerHeight:container.getBoundingClientRect().height,layoutStyles:[],basePadding:parseFloat(getComputedStyle(anchor).paddingBottom)||0,peerId,ownerId:snapshot.ownerId,visibility:[native.style.getPropertyValue('visibility'),native.style.getPropertyPriority('visibility')],padding:[anchor.style.getPropertyValue('padding-bottom'),anchor.style.getPropertyPriority('padding-bottom')],masked:false,padded:false};bindings.set(container,binding);
   if(getComputedStyle(container).position==='static')setLayoutStyle(binding,container,'position','relative');
   if(header)setLayoutStyle(binding,container,'height','auto');
-  noteResizeObserver.observe(container);
+  if(presentationActive)noteResizeObserver.observe(container);
   input.addEventListener('input',event=>{
     if(!event.isTrusted)return;
     try{assertBinding(container,binding);}catch(error){reportError(error);return;}
@@ -457,7 +460,7 @@ function visibleAliasesFor(items) {
   for(const aliases of Object.values(result))if(aliases.length>2||aliases.length===2&&!(aliases.some(id=>id.endsWith('@lid'))&&aliases.some(id=>id.endsWith('@c.us'))))throw Error('联系人号码别名冲突，备注显示与编辑已暂停');
   return result;
 }
-function scan() {
+function scan(validateBindings=false) {
   if(!active||!document.body||closed)return;
   let next;try{next=contextBridge.executeInMainWorld({func:readContactMetadata});}catch{next={ownerId:'',current:null,items:[]};}
   if(!next||typeof next.ownerId!=='string'||!Array.isArray(next.items))return;
@@ -470,14 +473,19 @@ function scan() {
     }
     return;
   }
-  if(nextSignature!==signature){
+  const changed=nextSignature!==signature;
+  if(changed){
+    refreshVisible=true;
     snapshot=next;signature=nextSignature;revision++;
     ipcRenderer.send('free:contacts:context',{pageToken,revision,ownerId:next.ownerId,peerId:next.current?.peerId||'',aliases:next.current?.aliases||[],visiblePeerIds:[...new Set(next.items.map(item=>item.peerId))],visibleAliases,profile:next.current?.profile||{}});
     if(ownerChanged){cache.clear();resetBindings();}
     if(oldKey!==contextKey()){const wasOpen=!!panel;currentData=null;loading++;closePanel();if(wasOpen&&next.current&&next.ownerId)renderPanel();else loadCurrent();}else if(currentChanged)loadCurrent();
-    if(next.ownerId){const atRevision=revision;invoke('read-visible').then(value=>{if(revision===atRevision){for(const [peer,data]of Object.entries(value))cache.set(peer,data);syncInline();}}).catch(()=>{});}
   }
   if(!next.ownerId){closePanel();resetBindings();button?.remove();button=null;return;}
+  // Direct operations still read fresh identities while hidden. Only periodic
+  // decoration work is suspended; no cached context can authorize a save.
+  if(!presentationActive&&!validateBindings)return true;
+  if(presentationActive&&refreshVisible){refreshVisible=false;const atRevision=revision;invoke('read-visible').then(value=>{if(revision===atRevision){for(const [peer,data]of Object.entries(value))cache.set(peer,data);syncInline();}}).catch(()=>{});}
   const header=document.querySelector('#main > header');
   if(next.current&&header){
     if(!button?.isConnected){button=isolate(owned(element('div','lw-contact-info-open-btn')));button.dataset.type='lw-contact-info-open-btn';button.title=guestLabel('查看联系人跟进记录');button.append(recordIcon());button.addEventListener('click',()=>renderPanel());header.append(button);}
@@ -496,13 +504,32 @@ function contactMutation(record) {
   // replacement, the native header and forwarding pickers still reconcile.
   return changed.some(node=>node.nodeType===1&&(node.matches('#pane-side, #main, [role="dialog"]')||target?.id==='main'&&node.matches('header')||node.querySelector('#pane-side, #main, [role="dialog"]')));
 }
-function queueScan(records) {if(!active||scanTimer||!records.some(contactMutation))return;scanTimer=setTimeout(()=>{scanTimer=null;scan();},120);}
-function stop() {active=false;clearInterval(timer);clearTimeout(scanTimer);scanTimer=null;observer?.disconnect();observer=null;resetBindings();closePanel();button?.remove();button=null;style?.remove();style=null;toast?.remove();toast=null;signature='';snapshot=null;currentData=null;cache.clear();loading++;}
+function queueScan(records) {if(!active||!presentationActive||scanTimer||!records.some(contactMutation))return;scanTimer=setTimeout(()=>{scanTimer=null;scan();},120);}
+function pauseMaintenance() {
+  clearInterval(timer);timer=null;clearTimeout(scanTimer);scanTimer=null;observer?.disconnect();observer=null;
+  for(const binding of bindings.values())noteResizeObserver.unobserve(binding.container);
+  refreshVisible=true;
+}
+function resumeMaintenance() {
+  if(!active||!presentationActive||closed||timer!==null)return;
+  observer=new MutationObserver(queueScan);observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-selected','title']});
+  timer=setInterval(scan,1000);
+  for(const binding of bindings.values())noteResizeObserver.observe(binding.container);
+  scan();
+}
+function stop() {active=false;pauseMaintenance();resetBindings();closePanel();button?.remove();button=null;style?.remove();style=null;toast?.remove();toast=null;signature='';snapshot=null;currentData=null;cache.clear();loading++;}
 function start() {
   if(active||!allowed||window.top!==window||location.origin!=='https://web.whatsapp.com')return;
-  active=true;ipcRenderer.send('free:contacts:ready',{pageToken});style=owned(element('style'));style.textContent=CSS;document.head.append(style);observer=new MutationObserver(queueScan);observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-selected','title']});timer=setInterval(scan,1000);scan();
+  active=true;ipcRenderer.send('free:contacts:ready',{pageToken});style=owned(element('style'));style.textContent=CSS;document.head.append(style);if(presentationActive)resumeMaintenance();else scan();
 }
 ipcRenderer.on('free:chat:config',(_event,payload)=>{allowed=payload?.platform==='whatsapp'&&payload.settings?.readOnlyInspection===false&&['zh-CN','en-US','vi'].includes(payload.settings?.locale);if(allowed){if(guestLabelLocale===null)guestLabelLocale=payload.settings.locale;if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();}else stop();});
+// Host-only presentation state. Switching accounts preserves DOM and drafts;
+// returning to this view revalidates identities before restoring decoration.
+ipcRenderer.on('free:chat:presentation',(_event,payload)=>{
+  if(typeof payload?.active!=='boolean'||closed||presentationActive===payload.active)return;
+  presentationActive=payload.active;
+  if(presentationActive)resumeMaintenance();else pauseMaintenance();
+});
 // Own inline editors must reach the browser's text input default action without
 // reaching later native capture shortcuts or an implicit forwarding form submit.
 for(const type of ['keydown','keyup','keypress'])document.addEventListener(type,event=>{

@@ -5,11 +5,11 @@ const plain=value=>JSON.parse(JSON.stringify(value));
 
 // Run the production preload and its fixed native metadata reader. Only clocks,
 // Electron transport and the public native collection are isolated substitutes.
-function guest({platform='whatsapp',nativeEvents=false}={}) {
+function guest({platform='whatsapp',nativeEvents=false,modelCount=1}={}) {
   let now=10000,nextId=0;
   const timers=new Map(),listeners=new Map(),ipcListeners=new Map(),sent=[],reads=[];
   const setTimer=(callback,delay=0,interval=0)=>{const id=++nextId;timers.set(id,{callback,at:now+Math.max(0,Number(delay)||0),interval});return id;};
-  const window={addEventListener(type,callback){const entries=listeners.get(type)||[];entries.push(callback);listeners.set(type,entries);}};
+  const window={addEventListener(type,callback){const entries=listeners.get(type)||[];entries.push(callback);listeners.set(type,entries);},removeEventListener(type,callback){listeners.set(type,(listeners.get(type)||[]).filter(value=>value!==callback));}};
   const ipcRenderer={on(channel,callback){ipcListeners.set(channel,callback);},send(channel,payload){sent.push({at:now,channel,payload:plain(payload)});},invoke(){assert.fail('Unread refresh must not invoke a service or editor');}};
   const context=vm.createContext({window,location:{origin:'https://web.whatsapp.com',href:'https://web.whatsapp.com/'},crypto:{randomUUID:()=> 'public-unread-page-token'},document:{readyState:'loading',addEventListener(){},documentElement:{}},
     MutationObserver:class{observe(){}disconnect(){}},
@@ -19,11 +19,12 @@ function guest({platform='whatsapp',nativeEvents=false}={}) {
   context.fixtureNow=()=>now;
   context.fixturePlatform=platform;
   context.fixtureNativeEvents=nativeEvents;
+  context.fixtureModelCount=modelCount;
   vm.runInContext(`Date.now=fixtureNow;adapterName=fixturePlatform;config={settings:{readOnlyInspection:false},translation:{incoming:false,outgoing:false}};
     fixtureChat={__x_unreadCount:0,__x_archive:false,__x_mute:{expiration:0}};
     for(const key of ['body','contact','name','msgs'])Object.defineProperty(fixtureChat,key,{get(){throw Error('Unread refresh touched private content');}});
     fixtureVisits=0;fixtureListeners=new Map();
-    fixtureCollection={_models:[fixtureChat],...(fixtureNativeEvents?{on(name,callback){const list=fixtureListeners.get(name)||new Set();list.add(callback);fixtureListeners.set(name,list);},off(name,callback){fixtureListeners.get(name)?.delete(callback);}}:{})};
+    fixtureCollection={_models:[fixtureChat,...Array.from({length:fixtureModelCount-1},()=>({__x_unreadCount:0,__x_archive:false,__x_mute:{expiration:0}}))],...(fixtureNativeEvents?{on(name,callback){const list=fixtureListeners.get(name)||new Set();list.add(callback);fixtureListeners.set(name,list);},off(name,callback){fixtureListeners.get(name)?.delete(callback);}}:{})};
     fixtureGetters={getShouldAppearInList:()=>{fixtureVisits++;return true;}};
     window.require=name=>{if(name==='WAWebChatCollection')return{ChatCollection:fixtureCollection};if(name==='WAWebFrontendChatGetters')return fixtureGetters;throw Error('Unexpected native module');};`,context);
   sent.length=0;
@@ -118,15 +119,34 @@ test('无事件接口的fast读取本身已完整审计，一秒fallback不额�
   assert.deepEqual(Object.keys(g.snapshots().at(-1)).sort(),['count','pageToken','source','state'],'Internal scheduling metadata never crosses the original unread IPC');
 });
 
-test('有原生事件的fast增量读取不推迟完整audit，漏事件一秒内补正',()=>{
-  const g=guest({nativeEvents:true});g.start();g.publish();
-  for(let index=1;index<=9;index++){
-    g.advance(100);g.setCount(index);g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");g.refresh();
+test('有原生事件的fast只读取变动群，不推迟三秒完整audit，漏事件在期限补正',()=>{
+  const g=guest({nativeEvents:true,modelCount:3});g.start();g.publish();
+  for(let index=1;index<=29;index++){
+    g.setCount(index);g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");g.advance(100);g.refresh();
   }
-  assert.equal(g.run('fixtureVisits'),10);assert.equal(g.snapshots().at(-1).count,9);
-  g.setCount(20);g.advance(100);
-  assert.equal(g.reads.at(-1),11000);assert.equal(g.run('fixtureVisits'),11);assert.equal(g.snapshots().at(-1).count,20);
+  assert.equal(g.run('fixtureVisits'),32,'Initial three models plus 29 changed models; ordinary ticks must not rewalk all groups');assert.equal(g.snapshots().at(-1).count,29);
+  g.setCount(40);g.advance(100);
+  assert.equal(g.reads.at(-1),13000);assert.equal(g.run('fixtureVisits'),35);assert.equal(g.snapshots().at(-1).count,40);
   g.advance(100);g.setCount('unknown');g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");g.refresh();
   assert.equal(g.snapshots().at(-1).state,'unavailable');assert.equal(Object.hasOwn(g.snapshots().at(-1),'count'),false);
   assert.equal(Object.hasOwn(g.snapshots().at(-1),'nextAuditAt'),false);
+});
+
+test('健康原生事件的已读、归档、静音变化无需新来信，仍在一秒常规读取中同步',()=>{
+  const g=guest({nativeEvents:true,modelCount:3});g.setCount(5);g.start();g.publish();
+  g.advance(1);g.setCount(0);g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");
+  g.advance(999);assert.equal(g.snapshots().at(-1).count,0);assert.equal(g.run('fixtureVisits'),4);
+  g.advance(1);g.setCount(7);g.run("fixtureChat.__x_archive=true;for(const callback of fixtureListeners.get('change:archive'))callback(fixtureChat)");
+  g.advance(999);assert.equal(g.snapshots().at(-1).count,0);
+  g.advance(1);g.run("fixtureChat.__x_archive=false;fixtureChat.__x_mute.expiration=-1;for(const callback of fixtureListeners.get('change:mute'))callback(fixtureChat)");
+  g.advance(999);assert.equal(g.snapshots().at(-1).count,0);
+  g.advance(1);g.run("fixtureChat.__x_mute.expiration=0;for(const callback of fixtureListeners.get('change:mute'))callback(fixtureChat)");
+  g.advance(999);assert.equal(g.snapshots().at(-1).count,7);assert.ok(g.sent.every(event=>event.channel==='free:chat:unread'));
+});
+
+test('静音到期早于下次完整审计时，普通trailing读取使用到期期限',()=>{
+  const g=guest({nativeEvents:true});g.advance(900);g.setCount(5);g.run('fixtureChat.__x_mute.expiration=11');g.publish();
+  assert.equal(g.snapshots().at(-1).count,0);g.advance(1);g.publish();
+  g.advance(98);assert.deepEqual(g.reads,[10900]);g.advance(1);
+  assert.deepEqual(g.reads,[10900,11000]);assert.equal(g.snapshots().at(-1).count,5);assert.equal(g.run('fixtureChat.__x_unreadCount'),5);
 });
