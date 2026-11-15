@@ -41,6 +41,7 @@ async function main() {
         } else if(aiFails) {res.statusCode=503;res.end('{}');}
         else res.end(JSON.stringify({choices:[{message:{content:'本地测试 AI 回答'}}]}));
       } else {
+        if(req.url==='/v1/models'){res.end(JSON.stringify({data:[{id:'fixture-translator'},{id:'local-fixture'}]}));return;}
         if (/^http:\/\/proxy-fixture\.invalid/.test(req.url)) {
           proxyRequests.push({url:req.url,auth:req.headers['proxy-authorization']});
           if (req.headers['proxy-authorization']!=='Basic '+Buffer.from('fixture-user:fixture-password').toString('base64')) {
@@ -60,6 +61,7 @@ async function main() {
   delete env.FREE_REBUILD_READONLY_INSPECTION;
   electronApp=await _electron.launch({executablePath:path.join(root,'runtime','electron.exe'),cwd:root,env});
   appProcess=electronApp.process();
+  await electronApp.evaluate((_electron,origin)=>{const fetch=globalThis.fetch;globalThis.fetch=(url,options)=>{const target=new URL(String(url));if(target.origin===origin)return fetch(url,options);if(target.href==='https://api.openai.com/v1/models')return Promise.resolve(Response.json({data:[]}));throw Error('Desktop fixture rejects external API: '+target.origin);};},endpoint);
   await electronApp.evaluate(({net,dialog})=>{
     globalThis.__desktopProxyProbes=[];globalThis.__desktopProxyDialogs=[];
     const request=net.request.bind(net),show=dialog.showMessageBox.bind(dialog);
@@ -267,14 +269,16 @@ async function main() {
   await until(async()=>(await page.evaluate(()=>window.free.invoke('getState'))).settings.messageNotice===notificationBefore.messageNotice);
   checks.push('通知开关立即持久化，独立保存不提交或覆盖其他未保存设置');
   await page.locator('#setting-theme').selectOption('dark');
-  await page.locator('#setting-translation-provider').selectOption('openai');
+  await page.locator('#setting-translation-provider').selectOption('custom');
   await page.locator('#setting-translation-endpoint').fill(endpoint+'/v1');
-  await page.locator('#setting-translation-model').fill('fixture-translator');
+  await page.locator('#setting-translation-model').selectOption('__custom__');await page.locator('#setting-translation-custom-model').fill('fixture-translator');
+  await page.locator('#setting-ai-provider').selectOption('custom');
   await page.locator('#setting-ai-endpoint').fill(endpoint+'/v1');
-  await page.locator('#setting-ai-model').fill('local-fixture');
+  await page.locator('#setting-ai-model').selectOption('__custom__');await page.locator('#setting-ai-custom-model').fill('local-fixture');
   await page.locator('#setting-ai-key').fill('fixture-key');
+  for(const kind of ['translation','ai']){await page.locator('#'+kind+'-test').click();await until(async()=>await page.locator('#'+kind+'-test').isEnabled()&&/^测试成功：/.test(await page.locator('#'+kind+'-test-result').innerText()));}
   await page.getByTestId('save-settings').click();
-  await until(()=>page.evaluate(()=>document.documentElement.dataset.theme==='dark'));
+  await until(()=>page.evaluate(()=>document.documentElement.dataset.theme==='dark'&&!settingsDirty));
   await page.screenshot({path:path.join(output,'settings-dark.png')});
   const stored=fs.readFileSync(path.join(profile,'state.json'),'utf8');assert.ok(!stored.includes('fixture-key'));
   const publicState=await page.evaluate(()=>window.free.invoke('getState'));assert.ok(publicState.settings.ai.hasApiKey);assert.equal(publicState.settings.ai.apiKeyEncrypted,undefined);

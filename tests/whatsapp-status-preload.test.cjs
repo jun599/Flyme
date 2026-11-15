@@ -4,10 +4,11 @@ const source=fs.readFileSync(require.resolve('../src/caption-preload.cjs'),'utf8
 const fixtureSource=fs.readFileSync(require.resolve('./caption-preload.test.cjs'),'utf8'),helpers=fixtureSource.slice(fixtureSource.indexOf('function previewFixture('),fixtureSource.indexOf("\ntest('"));
 const scope=vm.createContext({vm,assert,randomUUID,pageSource,source,plain:value=>JSON.parse(JSON.stringify(value)),setTimeout,clearTimeout,setImmediate,queueMicrotask,console});vm.runInContext(helpers,scope);
 const tick=()=>new Promise(setImmediate);
-function fixture(t,{platform='whatsapp',caption='Public status caption',outgoing=true,accountProhibitChinese=true,chatProhibitChinese=!accountProhibitChinese}={}){
+function fixture(t,options={}){
+  const {platform='whatsapp',outgoing=true,accountProhibitChinese=true,chatProhibitChinese=!accountProhibitChinese,widContract='class'}=options,caption=Object.hasOwn(options,'caption')?options.caption:'Public status caption';
   const h=scope.previewFixture(t,{platform,captions:[caption],outgoing,prohibitChinese:chatProhibitChinese});
   class Wid{constructor(value){this._serialized=value;const [user,server]=value.split('@');this.user=user;this.server=server;}isStatus(){return this.user.toLowerCase()==='status'&&this.server==='broadcast';}}
-  h.modules.WAWebWid={default:Wid};h.chat.id=new Wid('status@broadcast');h.props.theme='STATUS';
+  h.modules.WAWebWid=widContract==='predicates'?{isWid:value=>value instanceof Wid,isStatus:value=>value instanceof Wid&&Wid.prototype.isStatus.call(value)}:{default:Wid};h.chat.id=new Wid('status@broadcast');h.props.theme='STATUS';
   h.configure({accountProhibitChinese,enabled:outgoing||chatProhibitChinese||accountProhibitChinese,conversationKey:'whatsapp:15550000000@lid'});
   const native=(options={caption},extra)=>{const input={chat:h.chat,options};return {input,invoke:()=>h.models[0].sendToChat(input,extra)};};
   return{...h,Wid,native};
@@ -47,11 +48,52 @@ test('精确原生Wid和模型是动态旁路前提，伪造isStatus或任意bro
   });
 });
 
-test('状态预览到ui_idle间的账号、连接或模型准备变化拒绝旧调用；账号总开关在提交前重读',async t=>{
-  for(const change of ['owner','socket','prep','attachment','policy'])await t.test(change,async t=>{
+test('状态预览到ui_idle间的账号、连接、原附件或附言变化拒绝旧调用；账号总开关在提交前重读',async t=>{
+  for(const change of ['owner','socket','attachment','caption','policy'])await t.test(change,async t=>{
     const h=fixture(t,{caption:change==='policy'?'公开动态':'Public caption',accountProhibitChinese:change!=='policy'});h.dispatch('click',true,h.button);assert.equal(h.idle.length,1);
-    if(change==='owner')h.owner.value='17770000000@c.us';if(change==='socket'){h.socket.state='DISCONNECTED';h.socketEvents.get('change:state')();}if(change==='prep')h.models[0].mediaPrep=new h.Prep({changed:true});if(change==='attachment')h.models[0].originalAttachment={changed:true};if(change==='policy')h.configure({accountProhibitChinese:true});
+    if(change==='owner')h.owner.value='17770000000@c.us';if(change==='socket'){h.socket.state='DISCONNECTED';h.socketEvents.get('change:state')();}if(change==='attachment')h.models[0].originalAttachment={changed:true};if(change==='caption')h.models[0].caption='Changed public caption';if(change==='policy')h.configure({accountProhibitChinese:true});
     await assert.rejects(h.flush(),error=>error.code===(change==='policy'?'STATUS_CHINESE_PROHIBITED':'STATUS_CONTEXT_UNAVAILABLE'));assert.equal(h.calls.length,0);assert.ok(h.messages.some(x=>x.type==='free-rebuild-status-blocked-v1'));
+  });
+});
+
+test('新版命名Wid谓词没有default仍识别双WA动态，空附言保真，中文遵守账号总开关',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const caption of [undefined,'','Public caption','公开动态'])for(const accountProhibitChinese of [false,true])await t.test(`${platform}/${String(caption)}/${accountProhibitChinese}`,async t=>{
+    const h=fixture(t,{platform,caption,accountProhibitChinese,widContract:'predicates'});
+    assert.equal(h.modules.WAWebWid.default,undefined);assert.equal(h.models[0].caption,caption);
+    const event=h.dispatch('click',true,h.button);
+    if(accountProhibitChinese&&/\p{Script=Han}/u.test(caption||'')){assert.equal(event.prevented,true);assert.equal(h.calls.length,0);assert.equal(h.idle.length,0);}
+    else{assert.equal(event.prevented,undefined);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,caption);assert.equal(h.calls[0].file,h.models[0].originalAttachment);}
+    assert.ok(!h.messages.some(x=>x.type==='free-rebuild-caption-pending-v1'));
+  });
+});
+
+test('命名Wid谓词必须同时确认类型和Status，拒绝伪对象、其他broadcast和接口身份更换',async t=>{
+  for(const change of ['plain-wid','foreign-broadcast','false-isWid','false-isStatus','module','isWid','isStatus','loader'])await t.test(change,async t=>{
+    const h=fixture(t,{widContract:'predicates'}),native=h.modules.WAWebWid;
+    if(change==='plain-wid')h.chat.id={_serialized:'status@broadcast',isStatus:()=>true};
+    if(change==='foreign-broadcast')h.chat.id=new h.Wid('another@broadcast');
+    if(change==='false-isWid'||change==='false-isStatus'){
+      native[change==='false-isWid'?'isWid':'isStatus']=()=>false;
+      native.default=h.Wid;h.configure({accountProhibitChinese:true});
+    }
+    if(change==='module')h.modules.WAWebWid={...native};
+    if(change==='isWid')native.isWid=value=>value instanceof h.Wid;
+    if(change==='isStatus')native.isStatus=value=>value instanceof h.Wid&&value.isStatus();
+    if(change==='loader'){const loader=h.window.require;h.window.require=name=>loader(name);}
+    await assert.rejects(h.native().invoke(),error=>change==='foreign-broadcast'?/原生附件或发送对象已变化/.test(error.message):error.code==='STATUS_CONTEXT_UNAVAILABLE');assert.equal(h.calls.length,0);
+  });
+});
+
+test('原生重新准备同一附件不因prep换对象误拦，最终仍检查账号中文策略及原生错误',async t=>{
+  for(const widContract of ['class','predicates'])for(const outcome of ['allowed','native-error','chinese-policy'])await t.test(`${widContract}/${outcome}`,async t=>{
+    const h=fixture(t,{widContract,caption:outcome==='chinese-policy'?'公开动态':'Public caption',accountProhibitChinese:outcome!=='chinese-policy'});
+    h.dispatch('click',true,h.button);assert.equal(h.idle.length,1);
+    const original=h.models[0].originalAttachment,reprepared=new h.Prep(original);h.models[0].mediaPrep=reprepared;
+    if(outcome==='chinese-policy')h.configure({accountProhibitChinese:true});
+    if(outcome==='native-error')h.runtime.error=new Error('Public native processing failed');
+    if(outcome==='allowed'){await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].receiver,reprepared);assert.equal(h.calls[0].file,original);}
+    else if(outcome==='native-error'){await assert.rejects(h.flush(),error=>error===h.runtime.error);assert.equal(h.calls.length,1);}
+    else{await assert.rejects(h.flush(),error=>error.code==='STATUS_CHINESE_PROHIBITED');assert.equal(h.calls.length,0);}
   });
 });
 

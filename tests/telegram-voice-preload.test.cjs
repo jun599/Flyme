@@ -47,6 +47,17 @@ test('TGZ共享识别失败或语音能力不可用不下载语音或建立订�
   assert.equal(h.command('scan').reason,'native-voice-unavailable');assert.equal(h.api.capabilities.context,true);assert.equal(h.api.getGlobal(),h.global);assert.equal(h.calls.length,0);assert.equal(h.listeners.size,0);
 });
 
+test('TGZ缺新来信事件能力不阻断已绑定语音下载，仍保留原生owner校验',async()=>{
+  const h=fixture({bootstrap:true});h.api.capabilities.arrivals=false;
+  h.api.addActionHandler=()=>{throw Error('Voice must not subscribe to arrivals');};
+  h.api.clock=()=>{throw Error('Voice must not require arrival clock');};
+  await h.window[SLOT].bootstrap;
+  const snapshot=h.command('scan');assert.equal(snapshot.state,'ready');assert.equal(snapshot.items.length,1);
+  const anchor=snapshot.items[0].anchor;h.command('start',anchor);assert.equal((await settle(h,anchor)).state,'ready');
+  assert.equal(h.calls[0][0],'downloadMedia');h.global.currentUserId='70000002';
+  assert.equal(h.command('scan').items.length,0);h.command('disable');assert.equal(h.listeners.size,0);
+});
+
 test('TGZ语音冷启动声明晚到可恢复且等待期间不下载音频',async()=>{
   const h=fixture({bootstrap:true,loadError:'native-module-not-declared'});await h.window[SLOT].bootstrap;
   assert.equal(h.command('scan').reason,'native-module-not-declared');await h.window[SLOT].bootstrap;

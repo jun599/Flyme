@@ -1,8 +1,42 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {Store}=require('../src/core.cjs');
+const FlymeTranslationPolicy=require('../src/renderer/translation-policy.js');
 const renderer=fs.readFileSync(require.resolve('../src/renderer/app.js'),'utf8');
 const preload=fs.readFileSync(require.resolve('../src/chat-preload.cjs'),'utf8');
+
+test('共享翻译规则覆盖总开关、聊天覆盖、群频道、历史、缓存与独立禁中文的组合',()=>{
+  const {resolveTranslation,translationAccess,incomingAction,prohibitsChinese}=FlymeTranslationPolicy;
+  for(const master of [false,true])for(const chat of [undefined,false,true])for(const group of [false,true])for(const kind of ['private','group','channel']){
+    const account={incoming:master,outgoing:master,group,prohibitChinese:true,to:'zh'};
+    const override=chat===undefined?{}:{incoming:chat,outgoing:chat,group:true,prohibitChinese:false,to:'fr'};
+    const before=JSON.stringify({account,override});
+    const effective=resolveTranslation(account,override,{fontSize:20});
+    const access=translationAccess(effective,kind),enabled=master&&chat!==false&&(kind==='private'||group);
+    assert.equal(access.incoming,enabled);assert.equal(access.outgoing,enabled);
+    assert.equal(prohibitsChinese(effective,'public 中文'),true,'ban is independent of translation');
+    for(const retry of [false,true])for(const cached of [false,true])for(const history of [false,true]){
+      const action=incomingAction({access,retry,cached,self:false,starred:false,pauseSelf:true,age:{old:true,unknown:false},history});
+      assert.equal(action,!enabled?'hidden':retry?'translate':cached?'cached':history?'translate':'manual-history');
+    }
+    assert.equal(JSON.stringify({account,override}),before,'resolving rules never rewrites saved preferences');
+  }
+});
+
+test('四个平台统一两步确认；识别未知或今日历史不能挤占新来信优先级',()=>{
+  const {messageAge,incomingPriority,sendMode}=FlymeTranslationPolicy;
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+    for(const confirm of [false,true]){
+      assert.deepEqual(sendMode(platform,'native',confirm),{auxiliary:false,stagedNative:true,automatic:false});
+      assert.deepEqual(sendMode(platform,'auxiliary',confirm),{auxiliary:true,stagedNative:false,automatic:false});
+    }
+    const recent=messageAge(platform,{star:false,timestamp:1001},1000000),old=messageAge(platform,{star:false,timestamp:999},1000000),unknown=messageAge(platform,{},1000000);
+    assert.equal(incomingPriority(false,recent,true),'new');
+    assert.equal(incomingPriority(false,recent,false),'history','today history is not a newly observed arrival');
+    assert.equal(incomingPriority(false,old,true),'history');assert.equal(incomingPriority(false,unknown,true),'history');
+    assert.equal(incomingPriority(true,old,false),'manual');
+  }
+});
 
 function declaration(source,start,end){
   const begin=source.indexOf(start),finish=source.indexOf(end,begin);
@@ -41,6 +75,7 @@ function quickbar({accountBan,chatBan,scope='conversation'}={}){
   const nodes=new Map(),node=selector=>{if(!nodes.has(selector))nodes.set(selector,{dataset:{},value:'',setAttribute(){}});return nodes.get(selector);};
   node('#translation-scope').value=scope;
   const context=vm.createContext({state:{accounts:[account],selectedId:account.id,sharedStyles:{},settings:{translation:{provider:'google'}}},currentView:{conversationId:'public-peer',conversationKey:'telegram-k:public-peer',conversationType:'private'},quickbarExpanded:true,$:node,$$:()=>[],selectedAccount:()=>account,conversation:()=>({id:'public-peer',key:'telegram-k:public-peer',kind:'private'}),renderChatActionNotice(){},renderTelegramLocalization(){},renderSmartReply(){},renderQuickField(){},renderChatStatus(){},refreshContextMenu(){},languageOptions:()=>'',providerOptions:()=>'',fontSizeOptions:()=>'',safeColor:()=> '#18a058'});
+  context.FlymeTranslationPolicy=FlymeTranslationPolicy;
   vm.runInContext(declaration(renderer,'function effectiveTranslation()','\nfunction providerOptions(')+declaration(renderer,'function renderAutoTranslationToggle(','\nfunction renderReplies()'),context);
   return {account,nodes,context,render:()=>vm.runInContext('renderSelectedAccount()',context),effective:()=>vm.runInContext('effectiveTranslation()',context)};
 }

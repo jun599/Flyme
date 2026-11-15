@@ -1,8 +1,9 @@
 'use strict';
-const {randomUUID}=require('node:crypto');
+const {randomUUID,createHash}=require('node:crypto');
 const path=require('node:path');
 const fs=require('node:fs');
 const {prohibitsChinese}=require('./core.cjs');
+const {translationAccess,messageAge,incomingAction,incomingPriority,nativeStagedPlatform,sendMode}=require('./renderer/translation-policy.js');
 const {normalizeGuestDiagnostics}=require('./diagnostics.cjs');
 const {TranslationCache}=require('./translation-cache.cjs');
 const {AtomicWriter}=require('./atomic-writer.cjs');
@@ -54,6 +55,7 @@ const BLOCKED_SEND_MESSAGES=Object.freeze({
   'preparation-failed':'发送准备未完成，草稿已保留；请检查聊天对象、账号和翻译设置后重试。'
 });
 const CAPTION_ATTEMPT_ERRORS=new Set(['caption-prepare-failed','caption-native-not-submitted','caption-native-uncertain']);
+const CAPTION_ADAPTER_PHASES=Object.freeze({configure:'初始化',next:'读取待处理附言',resolve:'批准附言',inspect:'检查预览',stage:'回填译文',invalidate:'清理待处理附言',arm:'识别发送手势',disable:'停用接入'});
 const CAPTION_FAILURE_REASONS=Object.freeze({
   'account-changed':'登录账号已变化',
   'target-changed':'聊天目标已变化',
@@ -72,7 +74,6 @@ const normalizeChineseSymbols=text=>text.replace(/[！（）【】：；“”�
 // proven TG K text caller and manual media-caption callers use it on send.
 const skipOutgoingTranslation=text=>{const value=String(text??'').trim();return !value||/^[~|$￥^=><\s\d+\-*/.😀-🙏\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1F018}-\u{1F270}\u{1F300}-\u{1F5FF}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1FA70}-\u{1FAFF}\u{1F3FB}-\u{1F3FF}]+$/u.test(value)||/^[\s\d\p{P}\p{Emoji}❤️^]+$/u.test(value)||/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(value)||/^https?:\/\/[^\s/$.?#].[^\s]*$/.test(value)||/^(?=.*\d)(?=.*[a-zA-Z])[\da-zA-Z]{10,}$/.test(value);};
 const waConversation=value=>typeof value==='string'&&value.length<=150&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(value);
-const nativeStagedPlatform=platform=>['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(platform);
 
 // 可信主窗口与隔离聊天 preload 之间的有限消息协议。
 class ChatBridge {
@@ -228,6 +229,15 @@ class ChatBridge {
       if(!request.stagedNative&&payload.text!==undefined)throw new Error('辅助原文变化后请重新翻译');
       return this.confirm({requestId:request.id,action:'send',...(request.stagedNative?{text:this.input(payload.text,'已编辑译文')}:{})});
     });
+    ipcMain.on('free:chat:caption-adapter-state',(event,payload)=>{
+      const record=this.record(event);
+      if(!record||this.getSettings().readOnlyInspection||this.getSelectedId()!==record.id||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).length!==5||Object.keys(payload).some(key=>!['pageToken','configRevision','conversationKey','phase','state'].includes(key))||payload.pageToken!==record.pageToken||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||payload.conversationKey!==(record.context?.conversationKey??'')||!Object.hasOwn(CAPTION_ADAPTER_PHASES,payload.phase)||!['failed','ready'].includes(payload.state))return;
+      const account=this.getAccount(record.id);
+      if(account.isOff||!nativeStagedPlatform(account.platform))return;
+      try{const url=new URL(event.senderFrame.url);if(account.platform.startsWith('whatsapp')?url.origin!=='https://web.whatsapp.com':url.origin!=='https://web.telegram.org'||!(account.platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/(?:a|z)(?:\/|$)/).test(url.pathname))return;}catch{return;}
+      const scope={accountId:record.id,conversationId:record.context?.conversationId??'',conversationKey:payload.conversationKey,code:'caption-adapter-'+payload.phase};
+      this.send(payload.state==='ready'?{...scope,stage:'caption-adapter-ready'}:{...scope,stage:'blocked',error:`附件附言接入异常（${CAPTION_ADAPTER_PHASES[payload.phase]}）；请重新打开预览后重试，先核对已发送记录，勿重复提交。`});
+    });
     ipcMain.on('free:chat:caption-attempt',(event,payload)=>{
       const record=this.record(event);
       if(!record||this.getSelectedId()!==record.id||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).some(key=>!['pageToken','conversationId','conversationKey','attemptId'].includes(key))||payload.pageToken!==record.pageToken||typeof payload.attemptId!=='string'||!/^[-\w]{8,100}$/.test(payload.attemptId)||!record.context?.conversationKey||payload.conversationId!==record.context.conversationId||payload.conversationKey!==record.context.conversationKey)return;
@@ -320,7 +330,7 @@ class ChatBridge {
   }
   serviceReady(record,conversationId=record?.context?.conversationId) {
     const config=this.getService(record?.id,conversationId);
-    return config.provider==='google'||['libretranslate','openai'].includes(config.provider)&&!!config.endpoint&&(config.provider!=='openai'||!!config.model);
+    return config.provider==='google'||['libretranslate','openai','gemini'].includes(config.provider)&&!!config.endpoint&&(config.provider==='libretranslate'||!!config.model);
   }
   doubleInputEnabled(record) { return this.getSettings().doubleInput===true||this.getAccount(record.id).platform==='google-chat'; }
   configure(record,{contextOnly=false}={}) {
@@ -392,8 +402,11 @@ class ChatBridge {
   }
   cacheFor(record,conversationId=record?.context?.conversationId,provider) {
     if(this.cacheClosing)throw new Error('译文缓存已关闭');
-    const identity=this.getCacheIdentity(record.id,conversationId,provider)||'';
-    if(identity!==''&&!/^[a-f0-9]{64}$/.test(identity))throw new Error('翻译提示词缓存标识无效');
+    const promptIdentity=this.getCacheIdentity(record.id,conversationId,provider)||'';
+    if(promptIdentity!==''&&!/^[a-f0-9]{64}$/.test(promptIdentity))throw new Error('翻译提示词缓存标识无效');
+    // Cached results already include output formatting. Legacy namespaces do
+    // not identify that setting, so preserve them without reusing their text.
+    const identity=createHash('sha256').update(JSON.stringify(['formatted-translation-v1',promptIdentity,this.getSettings().removeEndpoint===true])).digest('hex');
     if(!this.translationCaches.has(identity)){
       const parsed=this.cacheFile?path.parse(this.cacheFile):null;
       const file=parsed?path.join(parsed.dir,parsed.name+'.prompt-'+identity+parsed.ext):undefined;
@@ -445,18 +458,21 @@ class ChatBridge {
     const kind=this.effectiveConversationType(record);
     if (!kind||kind==='unknown') throw new Error('无法确认会话类型，请先明确是私聊还是群聊');
     const translation=this.getTranslation(record.id,context.conversationId);
-    if (['group','channel'].includes(kind)&&!translation.group) throw Object.assign(new Error('此会话为群组/频道，群组翻译尚未开启'),{code:'GROUP_TRANSLATION_DISABLED'});
+    if (!translationAccess(translation,kind).groupAllowed) throw Object.assign(new Error('此会话为群组/频道，群组翻译尚未开启'),{code:'GROUP_TRANSLATION_DISABLED'});
     return translation;
   }
   async incoming(record,payload) {
+    const revision=record.chatRevision;
     if(this.cacheClearTask)await this.cacheClearTask;
     if(this.closed)throw new Error('程序已退出，翻译已取消');
+    if(!this.valid(record,revision))throw new Error('消息所属页面已变化');
     const settings=this.getSettings();
     if(settings.readOnlyInspection)throw new Error('只读结构检查已暂停翻译');
     const self=payload?.direction==='self',platform=this.getAccount(record.id).platform,wa=['whatsapp','whatsapp-pure'].includes(platform),telegram=['telegram-k','telegram-z'].includes(platform);
     if(payload?.direction!=='incoming'&&(!self||!wa&&!telegram))throw new Error('仅允许已适配消息的展示翻译');
-    if((wa||self&&telegram)&&(!record.pageToken||payload.pageToken!==record.pageToken))throw new Error('消息所属页面已变化');
+    if((wa||telegram)&&(!record.pageToken||payload.pageToken!==record.pageToken))throw new Error('消息所属页面已变化');
     if(payload?.retry!==undefined&&typeof payload.retry!=='boolean')throw new Error('手动翻译参数无效');
+    if(payload?.newArrival!==undefined&&typeof payload.newArrival!=='boolean')throw new Error('新消息标志无效');
     if(payload?.actionSwitchType!==undefined&&!['google','gpt'].includes(payload.actionSwitchType))throw new Error('重译通道无效');
     if(payload?.actionSwitchType&&!payload.retry)throw new Error('切换重译通道须由手动操作触发');
     const subject=this.translationSubject(record,payload);
@@ -465,31 +481,24 @@ class ChatBridge {
     try{languages=messageSource?this.getTranslation(record.id,subject.conversationId):this.contextPolicy(record,payload);}
     catch(error){if(error?.code==='GROUP_TRANSLATION_DISABLED')return {code:-777,manual:'received',text:''};throw error;}
     const from=self?languages.outgoingTo:languages.from,to=languages.to,retry=payload.retry===true;
-    if(messageSource&&['group','channel'].includes(subject.conversationType)&&!languages.group)return {code:-777,manual:'received',text:''};
+    const access=translationAccess(languages,messageSource?subject.conversationType:this.effectiveConversationType(record));
+    if(!access.groupAllowed)return {code:-777,manual:'received',text:''};
     if(retry&&this.getSelectedId()!==record.id)throw new Error('请先切换到这个账号后手动翻译');
     // A disabled effective switch shows only the original message. Old retry
     // clicks must not revive its translation tools, cache display or API work.
-    if(!languages.incoming)return {code:-777,manual:'received',text:''};
+    if(!access.incoming)return {code:-777,manual:'received',text:''};
     if(!wa&&!this.serviceReady(record,subject.conversationId))throw new Error('请先配置翻译服务');
-    const revision=record.chatRevision;
     const cacheGeneration=this.cacheGeneration;
     const signature=this.subjectSignature(record,subject);
     const provider=payload.actionSwitchType==='gpt'?'openai':payload.actionSwitchType==='google'?'google':null;
     const displayResult=result=>messageSource?{...result,provider:provider||this.getService(record.id,subject.conversationId).provider}:result;
     const persistentCache=this.cacheFor(record,subject.conversationId,provider);
-    if(!retry) {
-      const cached=wa?persistentCache.get(from,to,text):undefined;
-      if(cached!==undefined)return displayResult({text:cached});
-      if(self&&payload.star!==true&&!languages.outgoing&&settings.pauseTransFromSelf!==false)return {code:-999,manual:'manual',text:''};
-      let old=payload?.isOld===true;
-      if(wa) {
-        if(payload.star===true)old=false;
-        else if(payload.star===false&&Number.isFinite(payload.timestamp)&&payload.timestamp>0&&Number.isFinite(record.historyBoundary))old=payload.timestamp*1000<record.historyBoundary;
-        else if(settings.historyTranslation!==true)return {code:-888,manual:'old',text:'',unknownAge:true};
-      }
-      if(telegram)old=Number.isSafeInteger(payload.timestamp)&&payload.timestamp>0&&Number.isFinite(record.historyBoundary)?payload.timestamp*1000<record.historyBoundary:true;
-      if(old&&settings.historyTranslation!==true)return {code:-888,manual:'old',text:''};
-    }
+    const age=messageAge(platform,payload,record.historyBoundary);
+    const cached=!retry&&wa?persistentCache.get(from,to,text):undefined;
+    const action=incomingAction({access,retry,cached:cached!==undefined,self,starred:payload.star===true,pauseSelf:settings.pauseTransFromSelf!==false,age,history:settings.historyTranslation===true});
+    if(action==='cached')return displayResult({text:cached});
+    if(action==='manual-self')return {code:-999,manual:'manual',text:''};
+    if(action==='manual-history')return {code:-888,manual:'old',text:'',...(wa&&age.unknown?{unknownAge:true}:{})};
     if(!provider&&!this.serviceReady(record,subject.conversationId))throw new Error('请先配置翻译服务');
     if(provider&&typeof this.translateOverride!=='function')throw new Error('当前运行时尚未接通所选重译服务');
     record.translationQueueToken??=randomUUID();
@@ -500,7 +509,7 @@ class ChatBridge {
       if(!this.valid(record,revision)||signature!==this.subjectSignature(record,subject)||this.getSettings().readOnlyInspection)throw new Error('页面或翻译配置已变化，已取消旧翻译');
       const input=this.translationInput({text,from,to},signal);
       return provider?this.translateOverride(input,record,provider,subject):this.translate(input,record,subject);
-    });
+    },{priority:incomingPriority(retry,age,payload.newArrival)});
     const current=()=>!this.closed&&!this.cacheClosing&&this.cacheGeneration===cacheGeneration&&this.valid(record,revision)&&signature===this.subjectSignature(record,subject)&&!this.getSettings().readOnlyInspection&&!this.supersededIncoming.has(promise);
     const promise=operation.then(result=>{
       if (!current()) throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
@@ -530,7 +539,7 @@ class ChatBridge {
     if(payload.conversationKey!==platform+':'+id||kind!==expectedKind||record.context?.conversationId&&record.context.conversationId!==id)throw new Error('附件目标与当前会话不符');
     if(typeof payload.text!=='string'||payload.text.length>12000)throw new Error('附件附言超过12000字符或格式无效');
     const subject={conversationId:id,conversationKey:payload.conversationKey,conversationType:kind},languages=this.getTranslation(record.id,id),original=payload.text;
-    if(!languages.outgoing||['group','channel'].includes(kind)&&!languages.group){if(prohibitsChinese(languages,original))throw new Error('附言含汉字，已阻止附件发送；关闭翻译不会绕过禁止发中文');return {text:original,translated:false,skipped:true};}
+    if(!translationAccess(languages,kind).outgoing){if(prohibitsChinese(languages,original))throw new Error('附言含汉字，已阻止附件发送；关闭翻译不会绕过禁止发中文');return {text:original,translated:false,skipped:true};}
     if(skipOutgoingTranslation(original)){
       if(prohibitsChinese(languages,original))throw new Error('附言含汉字，已阻止附件发送；跳过翻译不会绕过禁止发中文');
       return {text:original,translated:false,skipped:true};
@@ -564,8 +573,7 @@ class ChatBridge {
     if (this.getSelectedId()!==record.id) throw new Error('请先切换到这个账号');
     const account=this.getAccount(record.id);
     if(payload?.inputMode!==undefined&&!['native','auxiliary'].includes(payload.inputMode))throw new Error('输入模式无效');
-    const auxiliary=payload?.inputMode==='auxiliary';
-    const stagedNative=!auxiliary&&nativeStagedPlatform(account.platform);
+    const {auxiliary,stagedNative,automatic}=sendMode(account.platform,payload?.inputMode,this.getSettings().confirmSend);
     if(auxiliary&&(!this.doubleInputEnabled(record)||payload.pageToken!==record.pageToken))throw new Error('双输入模式未开启或页面已变化');
     if(stagedNative&&(!record.pageToken||payload.pageToken!==record.pageToken))throw new Error('原生草稿页面已变化，请重新翻译');
     const translation=this.contextPolicy(record,payload);
@@ -575,7 +583,7 @@ class ChatBridge {
     const emotion=payload?.emotion??'正常';if(!['正常','幽默','快乐','兴奋','激动','自豪','感激','悲伤','沮丧','愤怒','失望'].includes(emotion))throw new Error('翻译情感无效');
     if (typeof payload.draftId!=='string'||!payload.draftId||payload.draftId.length>160||typeof payload.conversationKey!=='string'||payload.conversationKey.length>2000) throw new Error('草稿标识无效');
     this.invalidate(record.id,'新的草稿已替换上一次发送确认');
-    const request={id:randomUUID(),accountId:record.id,accountName:account.name,draftId:payload.draftId,conversationKey:payload.conversationKey,conversationId:payload.conversationId,original,from:translation.to,to:translation.outgoingTo,emotion,inputMode:auxiliary?'auxiliary':'native',stagedNative,automatic:!auxiliary&&!stagedNative&&this.getSettings().confirmSend===false,revision:record.chatRevision,record,stage:'translating',text:'',busy:false,created:Date.now(),controller:new AbortController()};
+    const request={id:randomUUID(),accountId:record.id,accountName:account.name,draftId:payload.draftId,conversationKey:payload.conversationKey,conversationId:payload.conversationId,original,from:translation.to,to:translation.outgoingTo,emotion,inputMode:auxiliary?'auxiliary':'native',stagedNative,automatic,revision:record.chatRevision,record,stage:'translating',text:'',busy:false,created:Date.now(),controller:new AbortController()};
     if(/^zh/i.test(request.from)&&!/\p{Script=Han}/u.test(original))request.translationRule='source-zh-no-han';
     if(!stagedNative&&account.platform==='telegram-k'&&skipOutgoingTranslation(original))request.translationRule='skip-text';
     this.pending.set(request.id,request);this.send(this.envelope(request,'translating'));

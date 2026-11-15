@@ -75,6 +75,39 @@ test('TGZ共享接口对象与原生消息metadata同源，附言/历史正文�
   assert.equal(h.window[SLOT].messages('telegram-z','1001').state,'unavailable');assert.equal(h.loads.length,1);
 });
 
+test('TGZ时钟或事件能力失效只暂停来信提醒，对象及消息metadata继续可用',async()=>{
+  for(const missing of ['clock','addActionHandler']){
+    const h=arrivalsFixture('telegram-z');h.api.capabilities.arrivals=false;delete h.api[missing];
+    h.global.messages={byChatId:{'1001':{byId:{41:{id:41,chatId:'1001',date:1001,isOutgoing:true}}}}};
+    h.global.chats.lastMessageIds={all:{'1001':41}};
+    h.document.querySelectorAll=selector=>selector==='.MessageList [data-message-id]'?[{isConnected:true,getClientRects:()=>[{}],closest:()=>null,getAttribute:name=>name==='data-message-id'?'41':null}]:[];
+    h.read();await tick();
+    assert.equal(h.read('1001').state,'matched');assert.equal(h.read('1002').state,'conflict');
+    assert.deepEqual(plain(h.window[SLOT].messages('telegram-z','1001',true)),{state:'ready',messages:[{messageId:'41',self:true,timestamp:1001}],frontier:41});
+    assert.equal(h.arrivals().reason,'event-contract-unavailable');assert.equal(h.handlers.size,0);
+    for(let n=0;n<3;n++)h.arrivals();assert.deepEqual(h.loads,['shared-load']);
+  }
+});
+
+test('TGZ当前列表能力失效不冒认会话，但同账号来信观察仍可用',async()=>{
+  const h=arrivalsFixture('telegram-z');h.api.capabilities.context=false;delete h.api.getCurrentList;
+  h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
+  h.arrivals();await tick();assert.equal(h.read().reason,'native-contract-unavailable');
+  assert.equal(h.window[SLOT].messages('telegram-z','1002',true).state,'unavailable');
+  assert.equal(h.arrivals().state,'ready');h.emit(101);assert.equal(h.arrivals().sequence,1);
+  h.global.currentUserId='1002';h.emit(102);assert.equal(h.arrivals().sequence,1,'old owner event is not accepted');
+});
+
+test('TGZ禁用的能力即使残留函数也不会调用，更新文档可恢复',async()=>{
+  const h=arrivalsFixture('telegram-z');h.api.capabilities.context=false;h.api.capabilities.arrivals=false;
+  for(const name of ['getCurrentList','addActionHandler','clock'])h.api[name]=()=>{throw Error('Unavailable capability called');};
+  h.read();await tick();assert.equal(h.read().reason,'native-contract-unavailable');assert.equal(h.arrivals().reason,'event-contract-unavailable');
+  assert.equal(h.handlers.size,0);h.listeners.get('pagehide')();
+  const refreshed=arrivalsFixture('telegram-z');refreshed.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
+  refreshed.read();await tick();assert.equal(refreshed.read().state,'matched');assert.equal(refreshed.arrivals().state,'ready');
+  refreshed.emit(101);assert.equal(refreshed.arrivals().sequence,1);assert.equal(h.read().reason,'page-disposed');
+});
+
 test('TGZ共享解析拒绝时保留具体原因，不猜别名或重复启动',async()=>{
   for(const code of ['native-module-not-declared','native-module-load-failed','native-contract-unavailable']){
     const h=fixture('telegram-z',{loadError:code});assert.equal(h.read().reason,'native-module-loading');await tick();
@@ -327,7 +360,7 @@ test('TGZ区分启动等待、固定构建未声明、模块加载失败与导�
   loading.document.readyState='complete';loading.time(54999,40000);assert.equal(loading.arrivals().state,'waiting');loading.time(55000);assert.equal(loading.arrivals().reason,'module-not-declared');assert.equal(loading.loads.length,0);
   loading.window[Symbol.for('flyme.telegram.native.v1')]=loading.service;assert.deepEqual(loading.arrivals(),{state:'waiting',reason:'module-loading',sequence:0,audibleSequence:0});await tick();assert.equal(loading.arrivals().state,'ready');assert.equal(loading.loads.length,1);
   const failed=fixture('telegram-z',{loadError:'native-module-load-failed'}),snap=()=>plain(failed.window[SLOT].arrivals('telegram-z'));assert.equal(snap().reason,'module-loading');await tick();assert.equal(snap().reason,'module-load-failed');for(let n=0;n<5;n++)snap();assert.equal(failed.loads.length,1,'Chromium caches failed loads; require explicit new document recovery');
-  const mismatch=arrivalsFixture('telegram-z');delete mismatch.api.getCurrentList;mismatch.arrivals();await tick();assert.equal(mismatch.arrivals().reason,'context-contract-unavailable');assert.equal(mismatch.loads.length,1);
+  const mismatch=arrivalsFixture('telegram-z');delete mismatch.api.getGlobal;mismatch.arrivals();await tick();assert.equal(mismatch.arrivals().reason,'context-contract-unavailable');assert.equal(mismatch.loads.length,1);
   const eventMismatch=arrivalsFixture('telegram-z');delete eventMismatch.api.addActionHandler;eventMismatch.arrivals();await tick();assert.equal(eventMismatch.arrivals().reason,'event-contract-unavailable');
   const refreshed=arrivalsFixture('telegram-z');refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');assert.equal(refreshed.loads.length,1);
 });

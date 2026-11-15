@@ -62,6 +62,28 @@ test('关闭草稿立即失效预览；检查/退出及来源平台变化阻止�
   h.bridge.close({draftId:draft.draftId});assert.throws(()=>h.bridge.resolvePreview(draft.draftId,asset),/已关闭|失效/);
   const last=h.bridge.open({accountId:'a'});h.bridge.shutdown();assert.throws(()=>h.store.snapshot(last.draftId),/取消|失效/);assert.throws(()=>h.bridge.open({accountId:'a'}),/退出/);
 });
+
+test('每项预览只检查当前草稿中这一项的文件，不重复扫描其他附件',async()=>{
+  const h=fixture(),draft=h.bridge.open({accountId:'a'});
+  for(let index=0;index<3;index++)await h.bridge.add({draftId:draft.draftId});
+  const refs=h.store.references(draft.draftId),checked=[],assetPath=h.store.assetPath.bind(h.store);
+  h.store.assetPath=assetId=>{checked.push(assetId);return assetPath(assetId);};
+  for(const ref of refs){const preview=h.bridge.resolvePreview(draft.draftId,ref.assetId);assert.equal(preview.type,ref.type);assert.equal(preview.size,ref.size);}
+  assert.deepEqual(checked,refs.map(ref=>ref.assetId));
+});
+
+test('单项预览仍绑定草稿所有权及来源账号，并拒绝元数据和文件变化',async()=>{
+  const h=fixture(),draft=h.bridge.open({accountId:'a'}),foreign=h.bridge.open({accountId:'b'});
+  await h.bridge.add({draftId:draft.draftId});const ref=h.store.references(draft.draftId)[0],file=h.store.assetPath(ref.assetId),stored=h.store.assets.get(ref.assetId);
+  assert.throws(()=>h.bridge.resolvePreview(foreign.draftId,ref.assetId),/预览不可用/);
+  h.accounts.get('a').platform='telegram-k';assert.throws(()=>h.bridge.resolvePreview(draft.draftId,ref.assetId),/来源账号已变化/);h.accounts.get('a').platform='whatsapp';
+  stored.sha256='0'.repeat(64);assert.throws(()=>h.bridge.resolvePreview(draft.draftId,ref.assetId),/预览不可用/);stored.sha256=ref.sha256;
+  fs.writeFileSync(file,Buffer.alloc(1));assert.throws(()=>h.bridge.resolvePreview(draft.draftId,ref.assetId),/预览不可用/);fs.writeFileSync(file,PNG);
+  assert.equal(h.bridge.resolvePreview(draft.draftId,ref.assetId).size,PNG.length);
+  h.jobs.push({id:'retain-public-asset',accountId:'a',platform:'whatsapp',mediaList:[ref]});
+  h.bridge.remove({draftId:draft.draftId,itemId:ref.id});assert.equal(fs.existsSync(file),true);
+  assert.throws(()=>h.bridge.resolvePreview(draft.draftId,ref.assetId),/预览不可用/);
+});
 test('清理失败明确报告且不把已经保存/关闭的操作变成失败',async()=>{
   const h=fixture(),draft=h.bridge.open({accountId:'a'});await h.bridge.add({draftId:draft.draftId});h.store.collect=()=>{throw new Error('Public fixture disk denied');};
   assert.deepEqual(h.bridge.close({draftId:draft.draftId}),{closed:true});assert.equal(h.errors,1);assert.equal(h.store.drafts.size,0);
@@ -150,6 +172,40 @@ test('缓存反馈不能绕过文件变化、任务引用变化或取消，未�
     if(changed==='file'){const file=h.store.assetPath(h.input.mediaList[0].assetId),bytes=Buffer.from(PNG);bytes[bytes.length-1]^=1;fs.writeFileSync(file,bytes);}
     if(changed==='references')h.jobs[0].mediaList=[];
     if(changed==='cancel')controller.abort();
-    await assert.rejects(events.next({reuse:true}),/发生变化|发送意图已变化/);assert.equal(h.store.submitLeases.size,0);
+    await assert.rejects(events.next({reuse:true}),changed==='cancel'?{code:'cancelled-before-submit'}:/发生变化|发送意图已变化/);assert.equal(h.store.submitLeases.size,0);
   }
+});
+
+test('部分续发只按持久化逐项回执跳过已提交文件，不信任伪造的跳过列表',async()=>{
+ const h=await submissionFixture(),job=h.jobs[0],member=job.members[0],first=h.input.mediaList[0];
+ job.mediaList.push({...first,id:'22bd2418-1f06-4191-97de-a498fa574a51'});h.input.mediaList=job.mediaList;
+ member.mediaResults=[{index:0,assetId:first.assetId,status:'submitted',messageId:'public-confirmed'}];h.input.mediaResults=structuredClone(member.mediaResults);
+ const events=[];for await(const event of h.bridge.submissionChunks(h.input))events.push([event.kind,event.index]);assert.deepEqual(events,[['start',1],['chunk',1],['finish',1]]);
+ h.input.mediaResults=[];await assert.rejects(async()=>{for await(const event of h.bridge.submissionChunks(h.input))assert.fail('Stale receipt must not yield media');},/逐项回执已变化/);
+ member.mediaResults=[{index:0,assetId:first.assetId,status:'uncertain'}];h.input.mediaResults=structuredClone(member.mediaResults);
+ await assert.rejects(async()=>{for await(const event of h.bridge.submissionChunks(h.input))assert.fail('Unknown receipt must not yield media');},/尚未确认/);
+});
+
+test('媒体流将正常暂停与存储停机分开报告',async()=>{
+ const h=await submissionFixture(),events=h.bridge.submissionChunks(h.input);await events.next();h.jobs[0].status='paused';
+ await assert.rejects(events.next(),{code:'cancelled-before-submit'});
+ const broken=await submissionFixture();broken.bridge.getJobs=()=>({jobs:broken.jobs,runtime:{halted:true}});
+ await assert.rejects(broken.bridge.submissionChunks(broken.input).next(),{code:'media-progress-storage-unavailable'});
+});
+
+test('TG本地显示状态异步落盘不使同一逐项提交回执失效，提交身份变化仍拒绝',async()=>{
+ for(const localUpdateState of ['applied','failed','blocked']){
+  const h=await submissionFixture(),job=h.jobs[0],member=job.members[0],first=h.input.mediaList[0];
+  job.mediaList.push({...first,id:'22bd2418-1f06-4191-97de-a498fa574a51'});h.input.mediaList=job.mediaList;
+  member.mediaResults=[{index:0,assetId:first.assetId,status:'submitted',messageId:'public-confirmed',groupedId:'public-group',localUpdateId:'public-attempt:0',localUpdateState:'pending'}];
+  h.input.mediaResults=structuredClone(member.mediaResults);member.mediaResults[0].localUpdateState=localUpdateState;
+  const events=[];for await(const event of h.bridge.submissionChunks(h.input))events.push([event.kind,event.index]);
+  assert.deepEqual(events,[['start',1],['chunk',1],['finish',1]]);
+ }
+ for(const changed of ['index','assetId','status','messageId','groupedId','localUpdateId']){
+  const h=await submissionFixture(),member=h.jobs[0].members[0];
+  member.mediaResults=[{index:0,assetId:h.input.mediaList[0].assetId,status:'submitted',messageId:'public-confirmed',groupedId:'public-group',localUpdateId:'public-attempt:0',localUpdateState:'pending'}];
+  h.input.mediaResults=structuredClone(member.mediaResults);member.mediaResults[0][changed]=changed==='index'?1:'changed';
+  await assert.rejects(h.bridge.submissionChunks(h.input).next(),/逐项回执已变化/);
+ }
 });

@@ -77,3 +77,24 @@ test('last update result is consumed once; corrupted evidence remains visible',a
   const options={version:'0.1.35',directory,cacheDirectory,supported:true};assert.equal(new AppUpdate(options).snapshot().phase,'updated');assert.equal(fs.existsSync(result),false);
   fs.writeFileSync(result,'broken');assert.equal(new AppUpdate(options).snapshot().phase,'error');assert.equal(fs.readFileSync(result,'utf8'),'broken');
 });
+
+test('abort after readiness waits for real helper cancellation before deleting its job',async t=>{
+  let prepared,release;const ready=new Promise(resolve=>{prepared=resolve;}),stopped=new Promise(resolve=>{release=resolve;});let installer,cancelled=0;
+  const {update,records}=fixture(t,{prepare:async plan=>{installer=plan.installer;prepared();return {cancel:async()=>{cancelled++;assert.equal(fs.existsSync(installer),true);await stopped;}};}});
+  const pending=update.run();await ready;update.close();await new Promise(setImmediate);assert.equal(cancelled,1);assert.equal(fs.existsSync(installer),true);release();await assert.rejects(pending,/取消/);assert.equal(fs.existsSync(path.dirname(installer)),false);assert.equal(records.quit,0);
+});
+
+test('unconfirmed helper exit retains the job and exposes the cancellation failure',async t=>{
+  let update,installer;
+  ({update}=fixture(t,{prepare:async plan=>{installer=plan.installer;update.close();return {cancel:async()=>{throw Error('helper exit unconfirmed');}};}}));
+  await assert.rejects(update.run(),/helper exit unconfirmed/);assert.equal(fs.existsSync(installer),true);assert.match(update.snapshot().message,/helper exit unconfirmed/);
+});
+
+test('preparation failure with an unconfirmed process preserves its diagnostics and installer',async t=>{
+  let installer;const {update,records}=fixture(t,{prepare:async plan=>{installer=plan.installer;throw Object.assign(Error('helper exit unconfirmed'),{preserveUpdateJob:true});}});
+  await assert.rejects(update.run(),/helper exit unconfirmed/);assert.equal(fs.existsSync(installer),true);assert.equal(records.quit,0);
+});
+
+test('successful commit transfers ownership without cancelling the prepared helper',async t=>{
+  let cancelled=0;const {update,records}=fixture(t,{prepare:async()=>({cancel:async()=>{cancelled++;}})});await update.run();assert.equal(cancelled,0);assert.equal(records.quit,1);
+});

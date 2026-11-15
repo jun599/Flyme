@@ -50,10 +50,10 @@ for(const native of ['explicit','legacy'])test('账号视图失效在'+native+'�
   const gate=deferred(),media=native==='explicit'?[{assetId:'public-one'},{assetId:'public-two'}]:[],h=harness({supportsMedia:true,execute:request=>{if(native==='explicit'){assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);assert.equal(request.recordMediaProgress({index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-known-one'}),true);}return gate.promise;}}),job=createStarted(h,input({targets:['one'],mediaList:media}));
   t.after(()=>{gate.resolve({submitted:true});h.manager.close();});const work=h.manager.tick();await flush();
   if(native==='legacy'){assert.equal(h.manager.active.get('a').called,true);assert.equal(h.manager.active.get('a').nativeCalled,undefined);}
-  await h.manager.accountUnavailable('a');await work;const state=h.job(job.id);assert.equal(state.status,'blocked');assert.equal(state.members[0].status,'uncertain');assert.equal(state.members[0].submitted,null);assert.equal(state.members[0].reasonCode,'account-view-unavailable');assert.equal(h.manager.active.size,0);
-  await h.manager.tick();assert.equal(h.calls.length,1);assert.throws(()=>h.manager.resume(job.id),/未明/);
-  if(native==='explicit'){assert.equal(state.members[0].mediaResults[0].messageId,'public-known-one');assert.equal(h.calls[0].recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-late-two'}),true);assert.deepEqual(h.job(job.id).members[0].mediaResults.map(value=>value.messageId),['public-known-one','public-late-two']);assert.equal(h.job(job.id).members[0].status,'uncertain');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/明确提交/);}
-  gate.resolve({submitted:true,mediaSubmitted:media.length});await flush();assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.calls.length,1);
+  await h.manager.accountUnavailable('a');await work;const state=h.job(job.id);assert.equal(state.status,'paused');assert.equal(state.reasonCode,'account-view-unavailable');assert.equal(state.members[0].status,'uncertain');assert.equal(state.members[0].submitted,null);assert.equal(state.members[0].reasonCode,'account-view-unavailable');assert.equal(h.manager.active.size,0);
+  await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.manager.accountBusy('a'),true);assert.throws(()=>h.manager.resume(job.id),/未明|尚未结束/);
+  if(native==='explicit'){assert.equal(state.members[0].mediaResults[0].messageId,'public-known-one');assert.equal(h.calls[0].recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-late-two'}),true);assert.deepEqual(h.job(job.id).members[0].mediaResults.map(value=>value.messageId),['public-known-one','public-late-two']);assert.equal(h.job(job.id).members[0].status,'uncertain');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/未明|尚未结束/);}
+  gate.resolve({submitted:true,mediaSubmitted:media.length});await flush();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'paused');assert.equal(h.job(job.id).reasonCode,'account-view-unavailable');assert.equal(h.manager.accountBusy('a'),false);await h.manager.tick();assert.equal(h.calls.length,1);
 });
 
 for(const intent of ['stopped','blocked'])test('账号视图失效保留已有'+intent+'意图，不能被准备取消恢复waiting',async t=>{
@@ -182,7 +182,7 @@ test('TG本地同步严格匹配job/account/owner/member/attempt/asset/index/id�
  const patches=[{jobId:'different-job'},{accountId:'b'},{ownerId:'different-owner'},{uid:'menu_777'},{attemptId:'public-different-attempt',localUpdateId:'public-different-attempt:0'},{assetId:'different-asset'},{index:1,localUpdateId:'public-sync-attempt-123:1'}];
  for(const patch of patches){const {h,request}=localSyncFixture(),before=h.manager.snapshot(),writes=h.writes.length;assert.equal(h.manager.updateMediaLocalState({...request,...patch}).updated,false);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);h.manager.close();}
  const {h,request}=localSyncFixture();h.manager.remove(request.jobId);const writes=h.writes.length;assert.equal(h.manager.updateMediaLocalState(request).updated,false);assert.equal(h.writes.length,writes);assert.deepEqual(h.manager.snapshot().jobs,[]);h.manager.close();
- for(const memberStatus of ['waiting','fail']){const {h,request}=localSyncFixture({memberStatus}),before=h.manager.snapshot();assert.equal(h.manager.updateMediaLocalState(request).updated,false);assert.deepEqual(h.manager.snapshot(),before);h.manager.close();}
+ for(const memberStatus of ['waiting','fail']){const {h,request}=localSyncFixture({memberStatus}),before=h.manager.snapshot();before.jobs[0].members[0].mediaResults[0].localUpdateState='applied';assert.equal(h.manager.updateMediaLocalState(request).updated,true);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.calls.length,0);h.manager.close();}
 });
 
 test('TG本地同步终态幂等且拒绝冲突/降级，缺失或未明ACK不接受本地成功',()=>{
@@ -212,10 +212,10 @@ test('只读结构检查不恢复写入sending记录、不启动调度或改写�
   assert.deepEqual(read.snapshot().jobs,saved.jobs);assert.equal(writes,0);assert.throws(()=>read.start(),/只读/);assert.throws(()=>read.resume(job.id),/只读/);read.close();assert.equal(writes,0);assert.equal(calls,0);h.manager.close();
 });
 
-test('未明结果阻塞同账号时不安排零间隔空转，人工核对后才重新唤醒',async()=>{
+test('已settled未明对象不导致同账号空转，其他任务可以立即唤醒',async()=>{
   const h=harness({execute:async()=>({uncertain:true})}),first=createStarted(h,input({targets:['one']}));await h.manager.tick();
-  const second=h.manager.create(input({targets:['two']}));h.manager.start(second.id);assert.deepEqual([...h.timers.values()].map(timer=>timer.ms),[5000]);
-  await h.manager.tick();assert.equal(h.calls.length,1);h.manager.resolveUncertain(first.id,'one','submitted');assert.deepEqual([...h.timers.values()].map(timer=>timer.ms),[0]);h.manager.close();
+  const second=h.manager.create(input({targets:['two']}));h.manager.start(second.id);assert.deepEqual([...h.timers.values()].map(timer=>timer.ms),[0]);
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['one','two']);assert.equal(h.job(first.id).members[0].status,'uncertain');assert.equal(h.job(second.id).members[0].status,'uncertain');assert.deepEqual([...h.timers.values()].map(timer=>timer.ms),[5000]);h.manager.close();
 });
 
 test('一个账号原生调用挂起不拖住另一个账号后续目标的定时唤醒',async()=>{
@@ -253,12 +253,12 @@ test('持久化失败阻止真实执行，故障恢复先补保存，不能吞�
 });
 test('提交后持久化失败保留sending证据；重启将其置uncertain且不自动重发',async()=>{
   const h=harness({execute:async(request,h)=>{h.fail=true;return{submitted:true};}}),job=createStarted(h,input());await assert.rejects(h.manager.tick(),/disk failure/);assert.equal(h.calls.length,1);assert.equal(h.saved.jobs[0].members[0].status,'sending');
-  const recovered=harness({initial:h.saved});assert.equal(recovered.job(job.id).status,'blocked');assert.equal(recovered.job(job.id).members[0].status,'uncertain');assert.equal(recovered.job(job.id).members[0].submitted,null);await recovered.manager.tick();assert.equal(recovered.calls.length,0);assert.throws(()=>recovered.manager.resume(job.id),/核对/);
-  recovered.manager.resolveUncertain(job.id,'one','submitted');assert.equal(recovered.job(job.id).status,'paused');recovered.manager.resume(job.id);await recovered.manager.tick();assert.deepEqual(recovered.calls.map(value=>value.uid),['two']);recovered.manager.close();h.manager.close();
+  const recovered=harness({initial:h.saved});assert.equal(recovered.job(job.id).status,'blocked');assert.equal(recovered.job(job.id).members[0].status,'uncertain');assert.equal(recovered.job(job.id).members[0].submitted,null);await recovered.manager.tick();assert.equal(recovered.calls.length,0);
+  recovered.manager.resume(job.id);await recovered.manager.tick();assert.deepEqual(recovered.calls.map(value=>value.uid),['two']);assert.equal(recovered.job(job.id).members[0].status,'uncertain');assert.equal(recovered.job(job.id).members[1].status,'complete');assert.throws(()=>recovered.manager.resume(job.id),/核对/);recovered.manager.close();h.manager.close();
 });
-test('未知Promise结果/异常不当成功，未明结果只能明确核对后继续',async()=>{
+test('已settled未知Promise结果或异常不当成功，隔离该成员并继续未触及对象',async()=>{
   for(const execute of [async()=>undefined,async()=>{throw Error('private text must not be persisted');},async()=>({submitted:true,mediaSubmitted:0})]){
-    const media=execute.toString().includes('mediaSubmitted');const h=harness({execute,supportsMedia:media}),job=createStarted(h,input(media?{mediaList:[{id:'public-file'}]}:{}));await h.manager.tick();assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.job(job.id).status,'blocked');assert.equal(JSON.stringify(h.saved).includes('private text'),false);await h.manager.tick();assert.equal(h.calls.length,1);h.manager.resolveUncertain(job.id,'one','not-submitted');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.job(job.id).status,'paused');h.manager.close();
+    const media=execute.toString().includes('mediaSubmitted');const h=harness({execute,supportsMedia:media}),job=createStarted(h,input({...media?{mediaList:[{id:'public-file'}]}:{},stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.job(job.id).status,'waiting');assert.equal(JSON.stringify(h.saved).includes('private text'),false);await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['one','two']);assert.ok(h.job(job.id).members.every(value=>value.status==='uncertain'));assert.equal(h.job(job.id).status,'blocked');h.manager.resolveUncertain(job.id,'one','not-submitted');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.job(job.id).status,'paused');h.manager.close();
   }
 });
 test('执行器/owner/平台不匹配明确block，不发送；sending后换owner仍拒绝提交',async()=>{
@@ -270,7 +270,7 @@ test('媒体未支持时不静默跳过；只有完整媒体提交回执才计�
   for(const command of ['resume','start'])assert.throws(()=>unsupported.manager[command](u.id),/附件格式.*原文件仍保留.*PNG\/JPEG\/GIF\/WebP/);
   assert.deepEqual(unsupported.manager.snapshot(),before);assert.equal(unsupported.writes.length,writes);assert.equal(unsupported.calls.length,0);
   const old=clone(unsupported.saved);old.jobs[0].status='waiting';const restored=harness({initial:old});await restored.manager.tick();assert.equal(restored.calls.length,0);assert.equal(restored.job(u.id).reasonCode,'media-unsupported');assert.deepEqual(restored.job(u.id).mediaList,[{id:'file'}]);restored.manager.close();unsupported.manager.close();
-  const h=harness({supportsMedia:true,execute:async request=>{assert.deepEqual(request.mediaList,[{id:'file'}]);return{submitted:true,mediaSubmitted:1};}}),job=createStarted(h,input({targets:['one'],mediaList:[{id:'file'}]}));await h.manager.tick();const completed=h.writes.flatMap(state=>state.jobs).find(value=>value.id===job.id&&value.members[0].status==='complete');assert.equal(completed.members[0].reasonCode,'platform-submitted');assert.equal(completed.members[0].submitted,true);assert.equal(h.job(job.id),undefined);h.manager.close();
+  const h=harness({supportsMedia:true,execute:async request=>{assert.deepEqual(request.mediaList,[{id:'file',assetId:'public-asset'}]);return{submitted:true,mediaSubmitted:1,receipts:[{index:0,assetId:'public-asset',status:'submitted',messageId:'public-ACK'}]};}}),job=createStarted(h,input({targets:['one'],mediaList:[{id:'file',assetId:'public-asset'}]}));await h.manager.tick();const completed=h.writes.flatMap(state=>state.jobs).find(value=>value.id===job.id&&value.members[0].status==='complete');assert.equal(completed.members[0].reasonCode,'platform-submitted');assert.equal(completed.members[0].submitted,true);assert.equal(h.job(job.id),undefined);h.manager.close();
 });
 
 test('媒体部分提交的逐项回执持久化，重启保留未明与已提交项，不自动重放',async()=>{
@@ -283,10 +283,131 @@ test('伪造悬空媒体回执不提升完成，WA canonical号码来源拒绝�
  const saved=harness(),j=saved.manager.create(input({targets:['900@lid'],targetReferences:{'900@lid':'1234'}}));assert.deepEqual(j.targetReferences,{'900@lid':'1234'});assert.throws(()=>saved.manager.create(input({targets:['900@lid'],targetReferences:{'901@lid':'1234'}})),/引用/);let called=0;const refs={};Object.defineProperty(refs,'900@lid',{enumerable:true,get(){called++;return'1234';}});assert.throws(()=>saved.manager.create(input({targets:['900@lid'],targetReferences:refs})),/引用/);assert.equal(called,0);saved.manager.close();
 });
 
-test('首媒体ACK先落盘、次项原生挂起超时后仍保留首项，禁止整批未提交重试且接收同attempt晚ACK',async()=>{
+test('首媒体ACK先落盘，超时后完整晚ACK且原执行结束才恢复后续对象，不重发已提交项',async()=>{
  let release,entered;const ready=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve),media=[{id:'one',assetId:'asset-one'},{id:'two',assetId:'asset-two'}];
- const h=harness({supportsMedia:true,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);assert.equal(request.recordMediaProgress({index:0,assetId:'asset-one',status:'uncertain'}),true);assert.equal(request.recordMediaProgress({index:0,assetId:'asset-one',status:'submitted',messageId:'public-ACK-1'}),true);assert.equal(request.recordMediaProgress({index:1,assetId:'asset-two',status:'uncertain'}),true);entered();await gate;assert.equal(request.recordMediaProgress({index:1,assetId:'asset-two',status:'submitted',messageId:'public-ACK-2'}),true);return{submitted:true,mediaSubmitted:2};}}),job=createStarted(h,input({targets:['one'],mediaList:media}));
- const running=h.manager.tick();await ready;assert.equal(h.saved.jobs[0].members[0].mediaResults[0].status,'submitted');const timeout=[...h.timers.values()].find(value=>value.ms===60000);assert.ok(timeout);timeout.fn();await running;assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.job(job.id).members[0].mediaResults[0].messageId,'public-ACK-1');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/已有媒体明确提交/);release();await flush();assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.job(job.id).members[0].mediaResults[1].messageId,'public-ACK-2');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/已有媒体明确提交/);assert.equal(h.calls.length,1);h.manager.close();
+ const h=harness({supportsMedia:true,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);assert.equal(request.recordMediaProgress({index:0,assetId:'asset-one',status:'uncertain'}),true);assert.equal(request.recordMediaProgress({index:0,assetId:'asset-one',status:'submitted',messageId:'public-ACK-1'}),true);assert.equal(request.recordMediaProgress({index:1,assetId:'asset-two',status:'uncertain'}),true);entered();await gate;assert.equal(request.recordMediaProgress({index:1,assetId:'asset-two',status:'submitted',messageId:'public-ACK-2'}),true);return{submitted:true,mediaSubmitted:2};}}),job=createStarted(h,input({mediaList:media}));
+ const running=h.manager.tick();await ready;assert.equal(h.saved.jobs[0].members[0].mediaResults[0].status,'submitted');const timeout=[...h.timers.values()].find(value=>value.ms===60000);assert.ok(timeout);timeout.fn();await running;assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.job(job.id).members[0].mediaResults[0].messageId,'public-ACK-1');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/未明|尚未结束/);release();await flush();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).members[0].mediaResults[1].messageId,'public-ACK-2');assert.equal(h.job(job.id).status,'waiting');assert.deepEqual(h.job(job.id).progressUids,['two']);assert.equal(h.calls.length,1);assert.equal(h.manager.lateExecutions.size,0);h.manager.close();
+});
+
+const executionTimer=h=>{const timer=[...h.timers.entries()].find(([,value])=>value.ms===60000);assert.ok(timer,'execution deadline exists');return timer;};
+const fireExecutionTimeout=h=>{const [id,timer]=executionTimer(h);h.timers.delete(id);timer.fn();};
+
+test('文字任务34/41后超时，原执行确认结束后只继续剩余目标',async t=>{
+  const held=deferred(),targets=Array.from({length:41},(_,index)=>'public-target-'+index);
+  const h=harness({execute:request=>request.uid===targets[34]?held.promise:{submitted:true}}),job=createStarted(h,input({targets,stepMin:1,stepMax:1}));t.after(()=>{held.resolve({submitted:true});h.manager.close();});
+  for(let index=0;index<34;index++){await h.manager.tick();h.clock+=1000;}
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  assert.equal(h.job(job.id).members.filter(member=>member.status==='complete').length,34);assert.equal(h.job(job.id).members[34].status,'uncertain');assert.equal(h.job(job.id).status,'blocked');await h.manager.tick();assert.equal(h.calls.length,35);
+  held.resolve({submitted:true});await flush();assert.equal(h.job(job.id).members[34].status,'complete');assert.equal(h.job(job.id).status,'waiting');
+  for(let index=35;index<41;index++){h.clock+=1000;await h.manager.tick();}
+  assert.deepEqual(h.calls.map(request=>request.uid),targets);assert.equal(h.job(job.id),undefined);assert.equal(h.manager.lateExecutions.size,0);
+});
+
+test('全部附件晚ACK本身不解锁；必须等原execute完整返回',async t=>{
+  const held=deferred(),media=[{assetId:'public-one'},{assetId:'public-two'}];let request;
+  const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();request.beginSubmit();return held.promise;}}),job=createStarted(h,input({mediaList:media}));t.after(()=>{held.resolve({submitted:true,mediaSubmitted:2});h.manager.close();});
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  for(let index=0;index<2;index++)request.recordMediaProgress({index,assetId:media[index].assetId,status:'submitted',messageId:'public-late-'+index});
+  await h.manager.tick();assert.equal(h.job(job.id).status,'blocked');assert.equal(h.calls.length,1);
+  held.resolve({submitted:true,mediaSubmitted:2});await flush();assert.equal(h.job(job.id).status,'waiting');assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.calls.length,1);
+});
+
+for(const variant of ['count-only','partial','wrong-asset','duplicate-index','conflicting-id','uncertain','inconsistent','rejected'])test('迟到媒体结果'+variant+'保留该对象未明，原执行结束后其他对象继续',async t=>{
+  const held=deferred(),media=[{assetId:'public-one'},{assetId:'public-two'}];let request;
+  const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();request.beginSubmit();return held.promise;}}),job=createStarted(h,input({mediaList:media}));t.after(()=>{held.resolve({submitted:false});h.manager.close();});
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  const receipts=media.map((item,index)=>({index,assetId:item.assetId,status:'submitted',messageId:'public-'+index}));let result={submitted:true,mediaSubmitted:2,receipts};
+  if(variant==='count-only')delete result.receipts;
+  if(variant==='partial')result.receipts=receipts.slice(0,1);
+  if(variant==='wrong-asset')receipts[1].assetId='public-other';
+  if(variant==='duplicate-index')result.receipts=[receipts[0],receipts[0]];
+  if(variant==='conflicting-id'){request.recordMediaProgress(receipts[0]);receipts[0]={...receipts[0],messageId:'public-conflict'};}
+  if(variant==='uncertain')result.uncertain=true;
+  if(variant==='inconsistent')result.state='not-submitted';
+  if(variant==='rejected')held.reject(Error('public native failure'));else held.resolve(result);
+  await flush();assert.equal(h.job(job.id).status,'waiting');assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.calls.length,1);assert.equal(h.manager.lateExecutions.size,0);
+  h.clock=h.job(job.id).nextRunAt;await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['one','two']);assert.equal(h.job(job.id).members[0].status,'uncertain');
+});
+
+for(const action of ['pause','stop','accountUnavailable','close'])for(const timing of ['before-timeout','after-timeout'])test(action+' '+timing+'撤销晚确认自动恢复',async t=>{
+  const held=deferred(),h=harness({execute:()=>held.promise}),job=createStarted(h,input());t.after(()=>{held.resolve({submitted:true});h.manager.close();});
+  const running=h.manager.tick();await flush();
+  const act=async()=>{if(action==='accountUnavailable')await h.manager.accountUnavailable('a');else if(action==='close')await h.manager.close();else h.manager[action](job.id);};
+  if(timing==='before-timeout')await act();
+  if(!h.calls[0].signal.aborted)fireExecutionTimeout(h);await running;
+  if(timing==='after-timeout')await act();
+  held.resolve({submitted:true});await flush();if(!h.manager.closed)await h.manager.tick();
+  assert.equal(h.calls.length,1);assert.notEqual(h.job(job.id)?.status,'waiting');assert.equal(h.manager.lateExecutions.size,0);
+});
+
+test('新来信等普通状态通知不续期；beginSubmit和不同附件首次耐久ACK才续期',async t=>{
+  const held=deferred(),media=[{assetId:'public-one'},{assetId:'public-two'}];let request;
+  const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();return held.promise;}}),job=createStarted(h,input({mediaList:media}));t.after(()=>{held.resolve({submitted:false});h.manager.close();});
+  const running=h.manager.tick();await flush();const initial=executionTimer(h)[0];
+  h.clock+=59000;assert.equal(request.beginSubmit(),true);const native=executionTimer(h)[0];assert.notEqual(native,initial);assert.equal(request.beginSubmit(),true);assert.equal(executionTimer(h)[0],native);
+  h.clock+=59000;const receipt={index:0,assetId:'public-one',status:'submitted',messageId:'public-first'};assert.equal(request.recordMediaProgress(receipt),true);const firstAck=executionTimer(h)[0];assert.notEqual(firstAck,native);
+  for(let index=0;index<25;index++){h.clock+=1000;h.manager.notify();h.manager.wake();assert.equal(request.recordMediaProgress(receipt),true);assert.equal(request.recordMediaProgress({index:1,assetId:'public-two',status:'uncertain'}),true);assert.equal(executionTimer(h)[0],firstAck);}
+  h.clock+=34000;request.recordMediaProgress({index:1,assetId:'public-two',status:'submitted',messageId:'public-second'});assert.notEqual(executionTimer(h)[0],firstAck);assert.equal(h.calls.length,1);assert.equal(request.signal.aborted,false);
+  held.resolve({submitted:true,mediaSubmitted:2});await running;assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'waiting');assert.equal(h.manager.lateExecutions.size,0);
+});
+
+test('只有本次有效媒体阶段首次推进才续期，普通来信、重复阶段与非法阶段不续期',async t=>{
+  const held=deferred(),media=[{assetId:'public-first'},{assetId:'public-second'}];let request;
+  const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();return held.promise;}}),job=createStarted(h,input({targets:['one'],mediaList:media}));t.after(()=>{held.resolve({submitted:false});h.manager.close();});
+  const running=h.manager.tick();await flush();let prior=executionTimer(h)[0];
+  for(const phase of ['read-verify','media-transfer','native-prepare','durable-intent']){
+    request.markMediaPhase({phase,index:0});const current=executionTimer(h)[0];assert.notEqual(current,prior);request.markMediaPhase({phase,index:0});assert.equal(executionTimer(h)[0],current);h.manager.notify();assert.equal(executionTimer(h)[0],current);prior=current;
+  }
+  assert.throws(()=>request.markMediaPhase({phase:'incoming-message',index:0}),/阶段/);assert.throws(()=>request.markMediaPhase({phase:'media-transfer',index:2}),/阶段/);assert.equal(executionTimer(h)[0],prior);
+  request.markMediaPhase({phase:'media-transfer',index:1});assert.notEqual(executionTimer(h)[0],prior);assert.equal(request.beginSubmit(),true);request.markMediaPhase({phase:'native-submit',index:1});fireExecutionTimeout(h);await running;
+  const member=h.job(job.id).members[0];assert.equal(member.reasonCode,'execution-timeout');assert.equal(member.executionPhase,'native-submit');assert.equal(member.status,'uncertain');assert.equal(h.calls.length,1);
+});
+
+test('晚结果只更新成员事实，不能清除已存在的非uncertain阻塞原因',async t=>{
+  const held=deferred(),h=harness({execute:()=>held.promise}),job=createStarted(h,input());t.after(()=>{held.resolve({submitted:true});h.manager.close();});
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  h.manager.mutate(state=>{const job=state.jobs[0];job.status='blocked';job.reasonCode='binding-changed';});held.resolve({submitted:true});await flush();
+  assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'blocked');assert.equal(h.job(job.id).reasonCode,'binding-changed');assert.equal(h.manager.accountBusy('a'),false);await h.manager.tick();assert.equal(h.calls.length,1);
+});
+
+test('ACK落盘失败不续期、不接收晚成功自动恢复；恢复存储仍保留未明',async t=>{
+  const held=deferred();let request;const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();request.beginSubmit();return held.promise;}}),job=createStarted(h,input({mediaList:[{assetId:'public-one'}]}));t.after(()=>{held.resolve({submitted:true,mediaSubmitted:1});h.manager.close();});
+  const running=h.manager.tick();await flush();const deadline=executionTimer(h)[0];h.fail=true;
+  assert.throws(()=>request.recordMediaProgress({index:0,assetId:'public-one',status:'submitted',messageId:'public-durable'}),/disk failure/);assert.equal(executionTimer(h)[0],deadline);assert.equal(h.manager.halted,true);
+  fireExecutionTimeout(h);await running;held.resolve({submitted:true,mediaSubmitted:1});await flush();h.fail=false;h.manager.retryPersistence();await h.manager.tick();assert.equal(h.job(job.id).status,'blocked');assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.calls.length,1);assert.equal(h.manager.lateExecutions.size,0);
+});
+
+test('迟到完整ACK恢复写盘失败会halt，保存已确认事实但恢复存储前不继续发送',async t=>{
+  const held=deferred(),h=harness({execute:()=>held.promise}),job=createStarted(h,input());t.after(()=>{held.resolve({submitted:true});h.manager.close();});
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;h.fail=true;held.resolve({submitted:true});await flush();
+  assert.equal(h.manager.halted,true);assert.equal(h.manager.storageError,'persistence-failed');assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(h.manager.pendingState.jobs[0].members[0].status,'complete');await h.manager.tick();assert.equal(h.calls.length,1);
+  h.fail=false;h.manager.retryPersistence();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.manager.lateExecutions.size,0);
+});
+
+test('原执行未settled不许人工核对；settled后旧attempt回调不得污染新attempt',async t=>{
+  const first=deferred(),second=deferred(),h=harness({supportsMedia:true,execute:request=>{request.markPreparing();request.beginSubmit();return h.calls.length===1?first.promise:second.promise;}}),job=createStarted(h,input({mediaList:[{assetId:'public-one'}]}));t.after(()=>{first.resolve({uncertain:true});second.resolve({submitted:false});h.manager.close();});
+  const oldRun=h.manager.tick();await flush();fireExecutionTimeout(h);await oldRun;const oldAttempt=h.job(job.id).members[0].attemptId;
+  assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/未明|尚未结束/);first.resolve({uncertain:true});await flush();assert.equal(h.manager.accountBusy('a'),false);
+  h.manager.resolveUncertain(job.id,'one','not-submitted');h.manager.resume(job.id);const newRun=h.manager.tick();await flush();const newAttempt=h.job(job.id).members[0].attemptId;assert.notEqual(newAttempt,oldAttempt);
+  assert.equal(h.calls[0].recordMediaProgress({index:0,assetId:'public-one',status:'submitted',messageId:'public-stale'}),false);assert.equal(h.calls[0].beginSubmit(),false);assert.equal(h.job(job.id).members[0].attemptId,newAttempt);assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(h.calls.length,2);
+  second.resolve({submitted:false});await newRun;assert.equal(h.job(job.id).members[0].status,'fail');
+});
+
+test('晚媒体成功不得把已applied的TG本地同步状态回退为pending',async t=>{
+  const held=deferred();let request;const h=harness({binding:tgBinding,supportsMedia:true,execute:value=>{request=value;request.markPreparing();request.beginSubmit();return held.promise;}}),job=createStarted(h,input({platform:'telegram-k',targets:['menu_1','menu_2'],mediaList:[{assetId:'public-one'}]}));t.after(()=>{held.resolve({submitted:false});h.manager.close();});
+  const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  const receipt={index:0,assetId:'public-one',status:'submitted',messageId:'public-server-id',localUpdateState:'pending',localUpdateId:request.attemptId+':0'};
+  request.recordMediaProgress(receipt);h.manager.updateMediaLocalState({jobId:job.id,accountId:'a',ownerId:'public-owner',uid:'menu_1',attemptId:request.attemptId,index:0,assetId:'public-one',localUpdateId:receipt.localUpdateId,state:'applied'});
+  held.resolve({submitted:true,mediaSubmitted:1,receipts:[receipt]});await flush();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).members[0].mediaResults[0].localUpdateState,'applied');
+});
+
+test('异步ACK只有耐久保存成功后续期，暂停写盘排队时也撤销晚恢复',async t=>{
+  const timers=new Map();let nextTimer=0,request;const held=deferred(),h=asyncStorageHarness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();return held.promise;},setTimer:(fn,ms)=>{const id=++nextTimer;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id)});h.timers=timers;
+  const job=await h.manager.create(input({mediaList:[{assetId:'public-one'}]}));await h.manager.resume(job.id);t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();held.resolve({submitted:false});return h.manager.close();});
+  const running=h.manager.tick();await flush();await request.beginSubmit();const before=executionTimer(h)[0];h.hold=true;
+  const saving=request.recordMediaProgress({index:0,assetId:'public-one',status:'submitted',messageId:'public-first'});await flush();assert.equal(executionTimer(h)[0],before);h.hold=false;h.held[0].resolve();await saving;assert.notEqual(executionTimer(h)[0],before);
+  fireExecutionTimeout(h);await running;h.hold=true;const prior=h.manager.mutate(state=>{state.jobs[0].title='Public edit';});await flush();const pausing=h.manager.pause(job.id);held.resolve({submitted:true,mediaSubmitted:1});
+  h.hold=false;h.held[1].resolve();await prior;await pausing;await flush();assert.equal(h.manager.find(job.id).status,'paused');assert.equal(h.manager.find(job.id).members[0].status,'complete');assert.equal(h.manager.find(job.id).members[0].mediaResults[0].messageId,'public-first');assert.equal(h.calls,1);assert.equal(h.manager.lateExecutions.size,0);
 });
 
 test('媒体ACK持久失败冻结pendingState，恢复保留ACK；旧attempt回调不能写入已人工复位成员',async()=>{
@@ -364,8 +485,49 @@ test('重试失败成员不能在同账号其他成员仍提交时改变任务�
 
 test('有已提交媒体回执的失败旧成员不能用重试整批再次提交',()=>{
  const h=harness({supportsMedia:true}),job=h.manager.create(input({targets:['one'],mediaList:[{assetId:'public-asset'}]}));
- try{h.manager.mutate(state=>{const current=h.manager.find(job.id,state);current.status='complete';Object.assign(current.members[0],{status:'fail',submitted:false,attemptId:'public-known-ACK-attempt',mediaResults:[{index:0,assetId:'public-asset',status:'submitted',messageId:'public-known-ACK'}]});return current;});const before=h.manager.snapshot(),writes=h.writes.length;assert.throws(()=>h.manager.retryFailed(job.id,'one'),/已有媒体明确提交/);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);assert.equal(h.calls.length,0);}
+ try{h.manager.mutate(state=>{const current=h.manager.find(job.id,state);current.status='complete';Object.assign(current.members[0],{status:'fail',submitted:false,attemptId:'public-known-ACK-attempt',mediaResults:[{index:0,assetId:'public-asset',status:'submitted',messageId:'public-known-ACK'}]});return current;});const before=h.manager.snapshot(),writes=h.writes.length;assert.throws(()=>h.manager.retryFailed(job.id,'one'),/只有明确未提交/);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);assert.equal(h.calls.length,0);}
  finally{h.manager.close();}
+});
+
+test('媒体前项已提交、尾项明确失败时只重试剩余项并保留attempt和TG本地同步关联',async t=>{
+  const media=[{assetId:'public-first'},{assetId:'public-tail'}],native=[];
+  const h=harness({binding:tgBinding,supportsMedia:true,execute:request=>{
+    request.markPreparing();request.beginSubmit();
+    const previous=request.mediaResults||[];
+    if(!previous.length){native.push(0);return{submitted:false,code:'public-tail-rejected',receipts:[{index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-first-created',localUpdateState:'pending',localUpdateId:request.attemptId+':0'},{index:1,assetId:media[1].assetId,status:'not-submitted'}]};}
+    assert.equal(previous[0].messageId,'public-first-created');assert.equal(previous[0].localUpdateState,'applied');native.push(1);
+    return{submitted:true,receipts:[...previous.filter(value=>value.status==='submitted'),{index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-tail-created'}]};
+  }}),job=createStarted(h,input({platform:'telegram-k',targets:['menu_456'],mediaList:media,stepMin:0,stepMax:0}));t.after(()=>h.manager.close());
+  await h.manager.tick();let member=h.job(job.id).members[0];const attemptId=member.attemptId;assert.equal(member.status,'fail');assert.equal(member.submitted,null);
+  h.manager.retryFailed(job.id,'menu_456');member=h.job(job.id).members[0];assert.equal(member.status,'waiting');assert.equal(member.attemptId,attemptId);assert.equal(member.mediaResults[0].messageId,'public-first-created');
+  assert.equal(h.manager.updateMediaLocalState({jobId:job.id,accountId:'a',ownerId:'public-owner',uid:'menu_456',attemptId,index:0,assetId:media[0].assetId,localUpdateId:attemptId+':0',state:'applied'}).updated,true);
+  h.manager.resume(job.id);await h.manager.tick();assert.deepEqual(native,[0,1]);assert.equal(h.calls.length,2);assert.equal(h.calls[1].attemptId,attemptId);assert.equal(h.job(job.id),undefined);
+});
+
+test('暂停保留前项已提交事实，明确取消尾项后resume不重发前项',async t=>{
+  const gate=deferred(),media=[{assetId:'public-first'},{assetId:'public-tail'}],native=[];let request;
+  const h=harness({supportsMedia:true,execute:async value=>{
+    request=value;request.markPreparing();request.beginSubmit();
+    if(!request.mediaResults?.some(value=>value.status==='submitted')){
+      native.push(0);await request.recordMediaProgress({index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-first-created'});
+      await request.recordMediaProgress({index:1,assetId:media[1].assetId,status:'uncertain'});await gate.promise;
+      assert.equal(request.beginSubmit(),false);await request.recordMediaProgress({index:1,assetId:media[1].assetId,status:'not-submitted'});
+      return{submitted:false,code:'cancelled-before-submit'};
+    }
+    assert.equal(request.mediaResults[0].messageId,'public-first-created');native.push(1);await request.recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-tail-created'});return{submitted:true};
+  }}),job=createStarted(h,input({targets:['one'],mediaList:media,stepMin:0,stepMax:0}));t.after(()=>{gate.resolve();h.manager.close();});
+  const running=h.manager.tick();await flush();const attemptId=request.attemptId;h.manager.pause(job.id);assert.equal(h.job(job.id).status,'paused');gate.resolve();await running;
+  const paused=h.job(job.id);assert.equal(paused.status,'paused');assert.equal(paused.members[0].status,'waiting');assert.equal(paused.members[0].mediaResults[0].messageId,'public-first-created');assert.equal(paused.members[0].mediaResults[1].status,'not-submitted');await h.manager.tick();assert.deepEqual(native,[0]);
+  h.manager.resume(job.id);await h.manager.tick();assert.deepEqual(native,[0,1]);assert.equal(h.calls[1].attemptId,attemptId);assert.equal(h.job(job.id),undefined);
+});
+
+test('持久化原生意图可回滚为明确未提交，不残留unknown或凭空计成功',async t=>{
+  const h=harness({supportsMedia:true,execute:async request=>{
+    request.markPreparing();request.beginSubmit();await request.recordMediaProgress({index:0,assetId:'public-asset',status:'uncertain'});
+    assert.equal(h.saved.jobs[0].members[0].mediaResults[0].status,'uncertain');await request.recordMediaProgress({index:0,assetId:'public-asset',status:'not-submitted'});return{submitted:false,code:'public-native-precheck-rejected'};
+  }}),job=createStarted(h,input({targets:['one'],mediaList:[{assetId:'public-asset'}]}));t.after(()=>h.manager.close());
+  await h.manager.tick();const member=h.job(job.id).members[0];assert.equal(member.status,'fail');assert.equal(member.submitted,false);assert.deepEqual(member.mediaResults,[{index:0,assetId:'public-asset',status:'not-submitted'}]);
+  h.manager.retryFailed(job.id,'one');assert.equal(h.job(job.id).status,'paused');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.calls.length,1);
 });
 
 test('恢复持久化后唤醒原已授权waiting任务，但失败操作的paused任务不自动开始',async()=>{
@@ -404,7 +566,7 @@ for(const targets of [['one'],['one','two']])test('每日任务过期不滚动�
 test('每日原生提交过期后未明仍阻塞，禁止滚到次日删除attempt或已知媒体ACK',async t=>{
   const gate=deferred(),entered=deferred(),h=harness({now:2001,supportsMedia:true,execute:async request=>{
     request.markPreparing();request.beginSubmit();request.recordMediaProgress({index:0,assetId:'public-asset',status:'submitted',messageId:'public-partial-ack'});entered.resolve();await gate.promise;return{uncertain:true,mediaSubmitted:1};
-  }}),job=createStarted(h,input({kind:'cron',dailySend:'everyDay',execTime:2000,outTime:3000,targets:['one'],mediaList:[{id:'public-item',assetId:'public-asset'}]}));
+  }}),job=createStarted(h,input({kind:'cron',dailySend:'everyDay',execTime:2000,outTime:3000,targets:['one'],mediaList:[{id:'public-item',assetId:'public-asset'},{id:'public-pending',assetId:'public-pending-asset'}]}));
   t.after(()=>{gate.resolve();h.manager.close();});const work=h.manager.tick();await entered.promise;const attempt=h.job(job.id).members[0].attemptId;h.clock=3001;await h.manager.tick();gate.resolve();await work;
   h.clock+=86400000;await h.manager.tick();const kept=h.job(job.id);assert.equal(kept.execTime,2000);assert.equal(kept.status,'blocked');assert.equal(kept.members[0].attemptId,attempt);assert.equal(kept.members[0].mediaResults[0].messageId,'public-partial-ack');assert.equal(h.calls.length,1);
 });
@@ -439,11 +601,12 @@ test('真实隔离文件原子保存/重读，损坏原件不被空列表覆盖'
   const root=path.resolve(__dirname,'../output/tests');fs.mkdirSync(root,{recursive:true});const directory=fs.mkdtempSync(path.join(root,'message-jobs-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));const file=path.join(directory,'jobs.json'),manager=new MessageJobs({file});const job=await manager.create(input());await manager.close();const restored=new MessageJobs({file});assert.equal(restored.snapshot().jobs[0].id,job.id);await restored.close();fs.writeFileSync(file,'{broken');assert.throws(()=>new MessageJobs({file}),/损坏/);assert.equal(fs.readFileSync(file,'utf8'),'{broken');
 });
 
-test('任一成员提交结果未明时阻止同账号其他任务，人工核对后才放行',async()=>{
-  let uncertain=true;const h=harness({execute:async()=>uncertain?{uncertain:true}:{submitted:true}});
-  const first=createStarted(h,input({targets:['first'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.job(first.id).members[0].status,'uncertain');
-  const later=createStarted(h,input({targets:['later'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(later.id).members[0].status,'waiting');
-  h.manager.resolveUncertain(first.id,'first','submitted');uncertain=false;await h.manager.tick();assert.equal(h.calls.length,2);assert.equal(h.job(later.id),undefined);h.manager.close();
+test('原执行超时仍pending时锁住同账号并拒绝人工改写，settled未知后其他任务继续',async t=>{
+  const held=deferred(),h=harness({execute:request=>request.uid==='first'?held.promise:{submitted:true}});t.after(()=>{held.resolve({uncertain:true});h.manager.close();});
+  const first=createStarted(h,input({targets:['first'],stepMin:0,stepMax:0})),running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
+  const later=createStarted(h,input({targets:['later'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.manager.active.size,0);assert.equal(h.manager.accountBusy('a'),true);assert.equal(h.manager.lateExecutions.size,1);
+  const snapshot=h.manager.snapshot();assert.throws(()=>h.manager.resolveUncertain(first.id,'first','not-submitted'));assert.throws(()=>h.manager.remove(first.id));assert.throws(()=>h.manager.remove(later.id));assert.throws(()=>h.manager.retryFailed(first.id,'first'));assert.deepEqual(h.manager.snapshot(),snapshot);
+  held.resolve({uncertain:true});await flush();assert.equal(h.manager.accountBusy('a'),false);assert.equal(h.job(first.id).members[0].status,'uncertain');await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['first','later']);assert.equal(h.job(later.id),undefined);assert.equal(h.job(first.id).members[0].status,'uncertain');
 });
 
 test('多实例任务一次持久化且默认暂停，任一输入无效不得留部分任务',()=>{
@@ -466,13 +629,14 @@ test('可信preparing阶段pause/stop只在持久成功后abort，零native且�
   }
 });
 
-test('preparing暂停后resume使用新attempt，旧预检晚回执不能放行或污染新记录',async()=>{
+test('preparing暂停后待原执行settled才可resume，新attempt拒绝旧预检晚回执',async()=>{
   const gates=[];let native=0;
   const h=harness({binding:tgBinding,execute:request=>{assert.equal(request.markPreparing(),true);const gate=deferred();gates.push(gate);return gate.promise;}});
   const job=createStarted(h,input({platform:'telegram-k',targets:['menu_456'],stepMin:0,stepMax:0})),first=h.manager.tick();await flush();const old=h.calls[0];h.manager.pause(job.id);await first;
+  assert.equal(h.manager.accountBusy('a'),true);assert.throws(()=>h.manager.resume(job.id),/尚未结束/);assert.deepEqual(h.manager.snapshot().runtime.pendingJobIds,[job.id]);assert.equal(old.beginSubmit(),false);gates[0].resolve({submitted:false,code:'cancelled-before-submit'});await flush();assert.equal(h.manager.accountBusy('a'),false);
   h.manager.resume(job.id);const second=h.manager.tick();await flush();const current=h.calls[1];assert.notEqual(current.attemptId,old.attemptId);assert.equal(h.job(job.id).members[0].attemptId,current.attemptId);
-  assert.equal(old.markPreparing(),false);assert.equal(old.beginSubmit(),false);gates[0].resolve({submitted:true});await flush();assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(h.job(job.id).members[0].attemptId,current.attemptId);
-  if(current.beginSubmit())native++;assert.equal(native,1);assert.equal(current.beginSubmit(),false);gates[1].resolve({submitted:true});await second;
+  assert.equal(old.markPreparing(),false);assert.equal(old.beginSubmit(),false);assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(h.job(job.id).members[0].attemptId,current.attemptId);
+  if(current.beginSubmit())native++;assert.equal(native,1);const deadline=executionTimer(h)[0];assert.equal(current.beginSubmit(),true);assert.equal(executionTimer(h)[0],deadline);gates[1].resolve({submitted:true});await second;
   assert.equal(h.job(job.id),undefined);assert.ok(h.writes.some(state=>state.jobs.some(job=>job.members[0].status==='complete'&&job.members[0].attemptId===current.attemptId)));h.manager.close();
 });
 
@@ -486,11 +650,11 @@ test('markPreparing只允许execute同步入口一次，未声明阶段的legacy
 test('beginSubmit同步核当前attempt和任务状态；native开始后pause/stop不abort或自动再发',async()=>{
   for(const action of ['pause','stop'])for(const reject of [false,true]){
     const gate=deferred();let native=0;
-    const h=harness({binding:tgBinding,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);native++;assert.equal(request.beginSubmit(),false);return gate.promise;}});
+    const h=harness({binding:tgBinding,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);native++;const deadline=executionTimer(h)[0];assert.equal(request.beginSubmit(),true);assert.equal(executionTimer(h)[0],deadline);return gate.promise;}});
     const job=createStarted(h,input({platform:'telegram-k',targets:['menu_456']})),work=h.manager.tick();await flush();h.manager[action](job.id);
     assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.manager.active.has('a'),true);await h.manager.tick();assert.equal(native,1);
     if(reject)gate.reject(Error('Public native rejection'));else gate.resolve({submitted:true});await work;
-    assert.equal(h.job(job.id).members[0].status,reject?'uncertain':'complete');assert.equal(h.job(job.id).members[0].submitted,reject?null:true);assert.equal(h.job(job.id).status,reject?'blocked':action==='pause'?'paused':'stopped');await h.manager.tick();assert.equal(native,1);h.manager.close();
+    assert.equal(h.job(job.id).members[0].status,reject?'uncertain':'complete');assert.equal(h.job(job.id).members[0].submitted,reject?null:true);assert.equal(h.job(job.id).status,action==='pause'?'paused':'stopped');await h.manager.tick();assert.equal(native,1);h.manager.close();
   }
   const gate=deferred(),h=harness({binding:tgBinding,execute:request=>{assert.equal(request.markPreparing(),true);return gate.promise;}}),job=createStarted(h,input({platform:'telegram-k',targets:['menu_456']})),work=h.manager.tick();await flush();
   h.manager.mutate(state=>{state.jobs[0].members[0].attemptId='different-attempt';});assert.equal(h.calls[0].beginSubmit(),false);gate.resolve({submitted:false});await work;assert.equal(h.job(job.id).members[0].attemptId,'different-attempt');assert.equal(h.job(job.id).members[0].status,'sending');h.manager.close();

@@ -1,0 +1,85 @@
+'use strict';
+// Production host/guest permissions with exact official origins, served entirely
+// by local protocol handlers. Chromium's fake device supplies every audio track.
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),{createHash}=require('node:crypto');
+let pw;try{pw=require('playwright');}catch{pw=require(process.env.FREE_PLAYWRIGHT_PATH||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');}
+const root=path.resolve(__dirname,'..'),base=path.join(root,'output/microphone-defaults');fs.mkdirSync(base,{recursive:true});
+const output=fs.mkdtempSync(path.join(base,'run-')),profile=path.join(output,'profile'),runtime=path.join(output,'runtime');fs.mkdirSync(profile);fs.mkdirSync(runtime);
+const files=['src/main.cjs','src/permissions.cjs','src/preload.cjs','src/renderer/app.js','src/renderer/index.html','src/renderer/microphone-permissions.js'];
+const hashes=()=>Object.fromEntries(files.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
+const startingSourceHashes=hashes(),checks=[],errors=[],runs=[];let app,host,passed=false,error='',phase='prepare';
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(fn,label='wait',timeout=15000){const end=Date.now()+timeout;let last;while(Date.now()<end){try{const value=await fn();if(value)return value;}catch(failure){last=failure;}await delay(40);}throw last||Error(label+' timed out');}
+const html=`<!doctype html><meta charset="UTF-8"><title>Public default microphone fixture</title><h1>Public default microphone fixture</h1><p id="result">No capture started</p><script>
+window.captureCount=0;window.queryPermission=async name=>(await navigator.permissions.query({name})).state;
+window.capture=async()=>{try{window.stream=await navigator.mediaDevices.getUserMedia({audio:true});captureCount++;document.querySelector('#result').textContent='fake audio '+stream.getAudioTracks()[0].readyState;return{ok:true,state:stream.getAudioTracks()[0].readyState};}catch(error){document.querySelector('#result').textContent=error.name;return{ok:false,name:error.name};}};
+window.stopCapture=()=>{if(window.stream)stream.getTracks().forEach(track=>track.stop());};
+</script>`;
+const state=()=>host.evaluate(()=>free.invoke('getState'));
+const invoke=(action,input)=>host.evaluate(({action,input})=>free.invoke(action,input),{action,input});
+const permission=accountId=>invoke('getMicrophonePermission',{accountId});
+const permissionPayload=(status,allowed)=>({accountId:status.accountId,viewId:status.viewId,origin:status.origin,navigationRevision:status.navigationRevision,revision:status.revision,allowed});
+const query=page=>page.evaluate(()=>queryPermission('microphone'));
+const snapshot=()=>app.evaluate(()=>globalThis.__defaultMicrophoneFixture);
+function pass(name){checks.push(name);console.log('PASS '+name);}
+async function pageFor(account){return until(()=>app.context().pages().find(page=>page!==host&&!page.isClosed()&&page.url().startsWith(account.url)),'guest '+account.platform);}
+async function select(account){await invoke('selectAccount',{id:account.id});await until(async()=>(await state()).selectedId===account.id);const guest=await pageFor(account);await guest.waitForFunction(()=>typeof capture==='function');return guest;}
+async function load(guest,url){await guest.goto(url);await guest.waitForFunction(()=>typeof capture==='function');}
+async function openCard(){await host.getByTestId('nav-settings').click();const card=host.locator('#microphone-permissions');if(!await card.evaluate(node=>node.open))await card.locator('summary').click();await host.locator('#microphone-check').click();await until(()=>host.locator('#microphone-check').isEnabled());}
+async function rejectAction(input,pattern){const message=await host.evaluate(async input=>{try{await free.invoke('setMicrophonePermission',input);return '';}catch(error){return error.message;}},input);assert.match(message,pattern);}
+async function launch(){
+  const env={...process.env,FREE_REBUILD_DATA_DIR:profile};for(const name of ['ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION'])delete env[name];
+  app=await pw._electron.launch({executablePath:path.join(runtime,'electron.exe'),cwd:root,env,timeout:25000});host=await app.firstWindow();host.setDefaultTimeout(12000);host.on('pageerror',failure=>errors.push(failure.message));await host.getByTestId('nav-settings').waitFor();assert.equal(path.resolve((await state()).runtime.dataDir),profile);
+}
+async function shutdown(){if(!app)return;runs.push(await snapshot());await app.close();app=null;}
+(async()=>{
+  const {runtimeFiles,runtimeDirectories}=require('../scripts/package.cjs');for(const file of runtimeFiles)fs.copyFileSync(path.join(root,'runtime',file),path.join(runtime,file));for(const directory of runtimeDirectories)fs.cpSync(path.join(root,'runtime',directory),path.join(runtime,directory),{recursive:true});
+  const {Store}=require('../src/core.cjs'),store=new Store(path.join(profile,'state.json'));
+  store.saveSettings({autoLaunch:false,messageNotice:'off',messageSound:false,translation:{provider:'none'},doubleInput:false,tgChinese:false});
+  const accounts=[];
+  for(const [platform,url]of [['whatsapp','https://web.whatsapp.com/microphone-fixture/whatsapp'],['whatsapp-pure','https://web.whatsapp.com/microphone-fixture/pure'],['telegram-k','https://web.telegram.org/k/microphone-fixture'],['telegram-z','https://web.telegram.org/a/microphone-fixture']]){
+    store.saveAccount({platform,name:'Public '+platform,url,translation:{incoming:false,outgoing:false}});accounts.push({id:store.state.selectedId,platform,url});
+  }
+  store.mutate('selectAccount',{id:accounts[0].id});
+  const entry=path.join(runtime,'resources/app');fs.mkdirSync(entry,{recursive:true});fs.writeFileSync(path.join(entry,'package.json'),JSON.stringify({name:'flyme-default-microphone-fixture',version:require('../package.json').version,main:'index.cjs'}));
+  fs.writeFileSync(path.join(entry,'index.cjs'),`'use strict';
+const {app,session,dialog,systemPreferences}=require('electron');
+app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+const fixture=globalThis.__defaultMicrophoneFixture={fakeDeviceOnly:true,systemStatus:'granted',systemError:'',prompts:[],checks:[],requests:[],protocolRequests:[],networkBlocked:[],apiAttempts:[]};
+globalThis.fetch=async url=>{fixture.apiAttempts.push(String(url));throw Error('Public permission fixture forbids remote API calls');};
+systemPreferences.getMediaAccessStatus=type=>{if(type!=='microphone')throw Error('Unexpected permission query');if(fixture.systemError)throw Error(fixture.systemError);return fixture.systemStatus;};
+dialog.showMessageBox=async(_window,options)=>{fixture.prompts.push({message:options.message,detail:options.detail});return {response:0};};
+const fixtureOrigins=['https://web.whatsapp.com','https://web.telegram.org','https://foreign-microphone.invalid'];
+const guarded=new WeakSet();function guard(ses){if(guarded.has(ses))return;guarded.add(ses);
+ses.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(request,done)=>{const url=new URL(request.url),allowed=url.protocol==='https:'&&fixtureOrigins.includes(url.origin);if(!allowed)fixture.networkBlocked.push(url.origin+url.pathname);done({cancel:!allowed});});
+ses.protocol.handle('https',request=>{const url=new URL(request.url);fixture.protocolRequests.push(url.origin+url.pathname);if(!fixtureOrigins.includes(url.origin))return new Response('Blocked',{status:403});if(url.pathname==='/favicon.ico')return new Response(null,{status:204});return new Response(${JSON.stringify(html)},{headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; frame-src https://web.whatsapp.com https://web.telegram.org https://foreign-microphone.invalid",'Permissions-Policy':'microphone=*'}});});
+const setCheck=ses.setPermissionCheckHandler.bind(ses),setRequest=ses.setPermissionRequestHandler.bind(ses);
+ses.setPermissionCheckHandler=handler=>setCheck((contents,permission,origin,details)=>{const result=handler(contents,permission,origin,details);if(permission==='media'||permission==='notifications')fixture.checks.push({viewId:contents?.id,origin,permission,mediaType:details.mediaType,isMainFrame:details.isMainFrame,result});return result;});
+ses.setPermissionRequestHandler=handler=>setRequest((contents,permission,callback,details)=>handler(contents,permission,result=>{fixture.requests.push({viewId:contents?.id,permission,mediaTypes:details.mediaTypes,isMainFrame:details.isMainFrame,result});callback(result);},details));
+}
+const fromPartition=session.fromPartition.bind(session);session.fromPartition=(partition,options)=>{const ses=fromPartition(partition,options);guard(ses);return ses;};app.whenReady().then(()=>guard(session.defaultSession));
+require(${JSON.stringify(path.join(root,'src/main.cjs'))});`);
+  phase='launch';await launch();
+  phase='defaults-before-settings';
+  for(const account of accounts){
+    const guest=await select(account);assert.equal(await query(guest),'granted',account.platform);assert.equal(await guest.evaluate(()=>captureCount),0);assert.equal((await permission(account.id)).allowed,true);
+    assert.deepEqual(await guest.evaluate(()=>capture()),{ok:true,state:'live'});await guest.evaluate(()=>stopCapture());
+    assert.equal(await guest.evaluate(()=>queryPermission('camera')),'denied');assert.equal(await guest.evaluate(()=>queryPermission('notifications')),'denied');
+  }
+  assert.deepEqual((await snapshot()).prompts,[]);pass('All four official account views start with audio granted and capture a fake audio track without opening settings or a permission dialog; camera and notifications stay separate');
+  const first=accounts[0];let guest=await select(first);
+  phase='same-origin-and-switch';const original=await permission(first.id);await guest.evaluate(()=>history.pushState({},'',location.pathname+'?chat=second'));assert.equal(await query(guest),'granted');await rejectAction(permissionPayload(original,false),/已变化/);await guest.reload();await guest.waitForFunction(()=>typeof capture==='function');assert.equal(await query(guest),'granted');await select(accounts[1]);await select(first);assert.equal(await query(guest),'granted');pass('Same-origin chat navigation, reload and account switching retain default audio without reviving obsolete account actions');
+  phase='host-card';await openCard();assert.match(await host.locator('#microphone-status').innerText(),/默认|已允许|已启用/);assert.equal(await host.locator('#microphone-allow').isEnabled(),false);assert.equal(await host.locator('#microphone-revoke').isEnabled(),true);assert.match(await host.locator('#microphone-system').innerText(),/尚未检测|实际录音/);await host.locator('#microphone-permissions').screenshot({path:path.join(output,'default-enabled-card.png')});pass('The production settings card reports default permission and does not require a separate enable action or claim a hardware test');
+  phase='account-scoped-disable';await guest.evaluate(()=>capture());const oldTime=await guest.evaluate(()=>performance.timeOrigin);await host.locator('#microphone-revoke').click();await until(async()=>await guest.evaluate(()=>performance.timeOrigin)!==oldTime,'disable reload');await guest.waitForFunction(()=>typeof capture==='function');assert.equal(await query(guest),'denied');assert.equal(await guest.evaluate(()=>typeof stream),'undefined');
+  await guest.reload();await guest.waitForFunction(()=>typeof capture==='function');assert.equal(await query(guest),'denied');await select(accounts[1]);assert.equal(await query(await pageFor(accounts[1])),'granted');await select(first);assert.equal(await query(guest),'denied');await load(guest,'https://foreign-microphone.invalid/temporary-disabled');assert.equal(await query(guest),'denied');await load(guest,first.url);assert.equal(await query(guest),'denied');await openCard();await host.locator('#microphone-allow').click();await until(async()=>await query(guest)==='granted','restore current microphone');assert.deepEqual(await guest.evaluate(()=>capture()),{ok:true,state:'live'});await guest.evaluate(()=>stopCapture());pass('Explicit temporary disable stops capture and survives reload/switching/foreign-origin round trips only in that account; restore enables recording again');
+  phase='origin-boundaries';const stale=await permission(first.id);await load(guest,'https://foreign-microphone.invalid/public');assert.equal(await query(guest),'denied');assert.deepEqual(await guest.evaluate(()=>capture()),{ok:false,name:'NotAllowedError'});await load(guest,'https://web.telegram.org/a/foreign-account-platform');assert.equal(await query(guest),'denied','WhatsApp account must not inherit Telegram default');await load(guest,first.url);assert.equal(await query(guest),'granted');await rejectAction(permissionPayload(stale,false),/已变化/);pass('Default audio follows the account platform and exact official origin, not arbitrary navigated pages or a different platform; returning restores its default');
+  phase='subframe-boundary';await guest.evaluate(()=>{const frame=document.createElement('iframe');frame.id='public-frame';frame.allow='microphone *';frame.src=location.origin+'/microphone-fixture/frame';document.body.append(frame);});const frame=await until(()=>guest.frames().find(frame=>frame!==guest.mainFrame()&&frame.url().includes('/microphone-fixture/frame')),'same-origin frame');await frame.waitForFunction(()=>typeof capture==='function');const beforePrompts=(await snapshot()).prompts.length;assert.deepEqual(await frame.evaluate(()=>capture()),{ok:false,name:'NotAllowedError'});assert.equal((await snapshot()).prompts.length,beforePrompts);await guest.locator('#public-frame').evaluate(node=>node.remove());assert.equal(await query(guest),'granted');pass('A same-origin subframe does not receive the account top-level audio default and cannot start capture or trigger a consent dialog');
+  phase='system-status';await openCard();await app.evaluate(()=>globalThis.__defaultMicrophoneFixture.systemStatus='denied');await host.locator('#microphone-check').click();await until(async()=>/Windows 已阻止/.test(await host.locator('#microphone-system').innerText()));assert.equal((await permission(first.id)).systemStatus,'denied');await app.evaluate(()=>{globalThis.__defaultMicrophoneFixture.systemStatus='granted';globalThis.__defaultMicrophoneFixture.systemError='Public system query unavailable';});await host.locator('#microphone-check').click();await until(async()=>/无法读取系统麦克风权限/.test(await host.locator('#microphone-system').innerText()));assert.equal((await permission(first.id)).systemStatus,'unavailable');await app.evaluate(()=>globalThis.__defaultMicrophoneFixture.systemError='');pass('Windows denial and system-status read failures remain visible independently of the app default; no real OS permission is changed');
+  phase='close-reopen';const oldView=await permission(first.id);await invoke('suspendAccount',{id:first.id});await invoke('openAccount',{id:first.id});guest=await pageFor(first);await guest.waitForFunction(()=>typeof capture==='function');assert.equal(await query(guest),'granted');const newView=await permission(first.id);assert.notEqual(newView.viewId,oldView.viewId);await rejectAction(permissionPayload(oldView,false),/已变化/);assert.deepEqual(await guest.evaluate(()=>capture()),{ok:true,state:'live'});await guest.evaluate(()=>stopCapture());pass('Closing and reopening an account starts with usable audio and rejects actions bound to the destroyed view');
+  phase='restart';await shutdown();await launch();
+  for(const account of accounts){guest=await select(account);assert.equal(await query(guest),'granted');assert.deepEqual(await guest.evaluate(()=>capture()),{ok:true,state:'live'});await guest.evaluate(()=>stopCapture());}
+  assert.deepEqual((await snapshot()).prompts,[]);pass('A real process restart preserves the basic default for every official account without storing a transient view grant');
+  phase='evidence';await shutdown();assert.deepEqual(errors,[]);assert.deepEqual(hashes(),startingSourceHashes);for(const run of runs){assert.deepEqual(run.apiAttempts,[]);assert.deepEqual(run.networkBlocked,[]);assert.ok(run.protocolRequests.length>0);assert.equal(run.fakeDeviceOnly,true);}passed=true;
+})().catch(failure=>{error=failure.stack;console.error('Phase: '+phase+'\n'+error);process.exitCode=1;}).finally(async()=>{
+  if(app)await shutdown().catch(()=>{});const report={passed,phase,checks,error,errors,profile,startingSourceHashes,sourceHashes:hashes(),fakeDeviceOnly:true,realAccountsUsed:false,realMicrophoneUsed:false,systemPermissionsStubbed:true,officialPagesReplacedByLocalProtocolFixtures:true,runs};fs.writeFileSync(path.join(output,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({passed,phase,checks,output},null,2));
+});

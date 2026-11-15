@@ -113,3 +113,75 @@ test('WA复制继承原号码引用且二次绑定确认；同owner离开再恢�
   const changed=harness({platform:'whatsapp'});changed.setIntercept(({action,value})=>{if(action==='resolve-targets')changed.bindings.get('a').sessionId='a:new-epoch';return value;});
   await assert.rejects(changed.scope.actions.saveMessageJob({...form(),targets:['456']}),/会话已变化/);assert.deepEqual(changed.writes,[]);
 });
+
+test('已选群保留稳定ID且来源字段不落盘，源账号A可明确分配给执行账号B',async()=>{
+  for(const platform of ['whatsapp','telegram-k']){
+    const h=harness({platform}),groups=platform==='whatsapp'?['789@g.us','790@g.us']:['menu_-789','menu_-790'];
+    await h.scope.actions.saveMessageJob({...form(),accountId:'b',targets:groups,targetSource:{accountId:'a',ownerId:'123'}});
+    assert.equal(h.writes.length,1);const saved=h.writes[0].value;
+    assert.equal(saved.accountId,'b');assert.equal(saved.ownerId,'124');assert.deepEqual(saved.targets,groups);assert.equal(Object.hasOwn(saved,'targetSource'),false);
+    assert.deepEqual(h.requests.filter(value=>value.action==='resolve-targets').map(value=>({id:value.id,targets:value.input.targets})),[{id:'b',targets:groups}]);
+    assert.ok(h.requests.filter(value=>value.id==='a'&&value.action==='binding').length>=2);
+  }
+});
+
+test('列表来源身份错误或跨平台在保存前拒绝，不把旧群列表归到新登录账号',async t=>{
+  for(const failure of ['owner','platform','source-shape'])await t.test(failure,async()=>{
+    const h=harness(),targetSource={accountId:'a',ownerId:'123'};
+    if(failure==='owner')targetSource.ownerId='old-public-owner';
+    if(failure==='platform')h.accounts[0].platform='whatsapp';
+    if(failure==='source-shape')targetSource.extra=true;
+    await assert.rejects(h.scope.actions.saveMessageJob({...form(),accountId:'b',targets:['menu_-789'],targetSource}),/对象列表来源/);
+    assert.deepEqual(h.writes,[]);assert.equal(h.requests.some(value=>value.action==='resolve-targets'),false);
+  });
+});
+
+test('执行账号解析期间源账号换身份、换会话或换窗口，都拒绝旧列表保存',async t=>{
+  for(const change of ['owner','session','navigation','replaced','closed'])await t.test(change,async()=>{
+    const h=harness();h.setIntercept(({id,action,value})=>{
+      if(id==='b'&&action==='resolve-targets'){
+        if(change==='owner')h.bindings.get('a').ownerId='999';
+        if(change==='session')h.bindings.get('a').sessionId='a:new-session';
+        if(change==='navigation')h.views.get('a').navigationRevision++;
+        if(change==='replaced')h.views.set('a',{navigationRevision:1,view:{webContents:{isDestroyed:()=>false}}});
+        if(change==='closed')h.views.delete('a');
+      }
+      return value;
+    });
+    await assert.rejects(h.scope.actions.saveMessageJob({...form(),accountId:'b',targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'123'}}),/对象列表来源/);
+    assert.deepEqual(h.writes,[]);
+  });
+});
+
+test('来源末次检查期间执行窗口变化仍拒绝保存，不因增加来源校验削弱执行账号边界',async()=>{
+  const h=harness();let sourceChecks=0;
+  h.setIntercept(({id,action,value})=>{if(id==='a'&&action==='binding'&&++sourceChecks===2)h.views.get('b').navigationRevision++;return value;});
+  await assert.rejects(h.scope.actions.saveMessageJob({...form(),accountId:'b',targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'123'}}),/会话已变化/);
+  assert.deepEqual(h.writes,[]);
+});
+
+test('编辑与分配保存都核来源，列表来源不变时仍保留原执行账号',async()=>{
+  const edit=harness();edit.jobs.push(oldJob());
+  await edit.scope.actions.updateMessageJob({id:'public-job',...form(),targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'123'}});
+  assert.equal(edit.writes[0].action,'update');assert.equal(edit.writes[0].value.accountId,'a');assert.equal(Object.hasOwn(edit.writes[0].value,'targetSource'),false);
+  const distribution=harness();await distribution.scope.actions.saveDistributedMessageJobs({...form(),accountIds:['b'],targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'123'}});
+  assert.equal(distribution.writes.length,1);assert.equal(distribution.writes[0].value[0].accountId,'b');assert.deepEqual(distribution.writes[0].value[0].targets,['menu_-789']);assert.equal(Object.hasOwn(distribution.writes[0].value[0],'targetSource'),false);
+  for(const action of ['updateMessageJob','saveDistributedMessageJobs']){
+    const h=harness();h.jobs.push(oldJob());await assert.rejects(h.scope.actions[action]({...form(),...(action==='updateMessageJob'?{id:'public-job'}:{accountIds:['a','b']}),targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'old-owner'}}),/对象列表来源/);assert.deepEqual(h.writes,[]);
+  }
+});
+
+test('多实例最后检查期间源账号变化不得写入其他账号任务',async()=>{
+  const h=harness();let checks=0;
+  h.setIntercept(({id,action,value})=>{if(id==='b'&&action==='binding'&&++checks===2)h.bindings.get('a').ownerId='new-owner';return value;});
+  await assert.rejects(h.scope.actions.saveDistributedMessageJobs({...form(),accountIds:['b'],targets:['menu_-789'],targetSource:{accountId:'a',ownerId:'123'}}),/对象列表来源/);
+  assert.deepEqual(h.writes,[]);
+});
+
+test('群回执必须保留所选群ID，合法格式的别群或漏群也不能保存',async t=>{
+  for(const platform of ['whatsapp','telegram-k'])for(const failure of ['replacement','missing','extra-group'])await t.test(platform+' '+failure,async()=>{
+    const h=harness({platform}),groups=platform==='whatsapp'?['789@g.us','790@g.us','791@g.us']:['menu_-789','menu_-790','menu_-791'],person=platform==='whatsapp'?'456@lid':'menu_456';
+    h.setIntercept(({action,value})=>action!=='resolve-targets'?value:{...value,targets:failure==='replacement'?[groups[0],groups[2]]:failure==='missing'?[groups[0]]:[groups[0],groups[1],groups[2]],references:{}});
+    await assert.rejects(h.scope.actions.saveMessageJob({...form(),targets:[groups[0],groups[1],person]}),/群对象回执/);assert.deepEqual(h.writes,[]);
+  });
+});

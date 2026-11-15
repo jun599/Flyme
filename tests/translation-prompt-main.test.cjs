@@ -1,10 +1,12 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const {translationPromptIdentity}=require('../src/core.cjs');
+const {isGeminiEndpoint}=require('../src/service-config.js');
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 function harness(){
   const calls=[],services={one:{provider:'openai',prompt:'Use formal language',endpoint:'https://one.invalid/v1',model:'one'},two:{provider:'openai',prompt:'Use casual language',endpoint:'https://two.invalid/v1',model:'two'},google:{provider:'google'}};
   const scope={readOnlyInspection:false,AbortController,googleServiceQueries:new Set(),translationAttempts:new Map(),translationPromptIdentity,decode:value=>value,recordDiagnostic:()=>{},diagnosticErrorCode:()=>'',store:{state:{selectedId:'account',settings:{translation:{provider:'openai',prompt:'Translate concisely'},ai:{endpoint:'https://assistant.invalid/v1',model:'assistant',prompt:'assistant-only'},removeEndpoint:false}},translationService:(id,conversation)=>{calls.push({id,conversation});return services[conversation]||services.one;}},translate:async(service,input)=>{calls.push({service:JSON.parse(JSON.stringify(service)),text:input.text});return{text:'result'};}};
+  scope.isGeminiEndpoint=isGeminiEndpoint;
   const serviceStart=source.indexOf('async function withCurrentService('),serviceEnd=source.indexOf('function isForegroundView(',serviceStart);
   const start=source.indexOf('function translationCacheIdentity('),end=source.indexOf('async function exportConfiguration(',start);assert.ok(start>0&&end>start);vm.runInNewContext(source.slice(serviceStart,serviceEnd)+source.slice(start,end),scope);
   return {scope,calls,services};
@@ -64,6 +66,28 @@ test('生产ChatBridge构造明确接入缓存identity与source subject，不依
   assert.match(line,/getCacheIdentity:translationCacheIdentity/);
   assert.match(line,/translate:\(input,record,subject\)=>translateFor\(input,record,undefined,subject\)/);
   assert.match(line,/translateOverride:\(input,record,provider,subject\)=>translateFor\(input,record,provider,subject\)/);
+});
+
+test('AI重译遵循助手的Gemini协议，缓存与原兼容服务隔离且只取翻译prompt',async()=>{
+  const h=harness(),settings=h.scope.store.state.settings;
+  const old=h.scope.translationCacheIdentity('account','one','openai');
+  settings.ai={provider:'gemini',endpoint:'https://generativelanguage.googleapis.com/v1beta',model:'gemini-3.8-flash'};
+  await h.scope.translateFor({text:'Public source',from:'en',to:'zh'},{id:'account'},'openai');
+  const service=h.calls.at(-1).service;assert.equal(service.provider,'gemini');assert.equal(service.prompt,settings.translation.prompt);
+  assert.equal(h.scope.translationCacheIdentity('account','one','openai'),translationPromptIdentity(service));
+  assert.notEqual(h.scope.translationCacheIdentity('account','one','openai'),old);
+});
+
+test('生产语音缓存身份纳入句号设置，两向切换可复用且不混读旧格式未知的缓存',()=>{
+  const service={provider:'google'},seen=[],store={state:{settings:{removeEndpoint:false}},translationService:(id,cid)=>{seen.push([id,cid]);return service;}};
+  const line=source.split(/\r?\n/).find(value=>value.trim().startsWith('getTranslationIdentity:'));assert.ok(line);
+  const callback=vm.runInNewContext('('+line.trim().slice('getTranslationIdentity:'.length).replace(/,$/,'')+')',{store});
+  const identity=()=>callback('public-account','public-conversation'),withPeriod=identity(),legacyIdentity=JSON.stringify(service);
+  store.state.settings.removeEndpoint=true;const withoutPeriod=identity();
+  assert.notEqual(withPeriod,withoutPeriod);assert.notEqual(withPeriod,legacyIdentity);assert.notEqual(withoutPeriod,legacyIdentity);
+  store.state.settings.removeEndpoint=false;assert.equal(identity(),withPeriod);
+  store.state.settings.removeEndpoint=true;assert.equal(identity(),withoutPeriod);
+  assert.deepEqual(seen,Array.from({length:4},()=>['public-account','public-conversation']));
 });
 
 test('独立工具只使用全局服务和显式语言，不读取账号覆盖、自动翻译开关或附带上下文',async()=>{

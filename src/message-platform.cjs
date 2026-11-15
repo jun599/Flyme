@@ -28,7 +28,7 @@ function normalizeMessageTargets({platform,targets}={}) {
 // Fixed page-world actions from shipped WA calls and the pinned tweb contract.
 // No arbitrary JS, paths, credentials, cross-platform fallback or send retry.
 async function runMessagePlatform(input) {
-  const blocked=code=>({ready:false,submitted:false,code,...(input?.action==='resolve-targets'?{resolved:false}:{})});
+  const blocked=code=>({ready:false,submitted:false,code,...(input?.action==='resolve-targets'?{resolved:false}:input?.action==='targets'?{targetState:'error',targets:[]}: {})});
   const own=(object,key)=>object&&(typeof object==='object'||typeof object==='function')?Object.getOwnPropertyDescriptor(object,key):undefined;
   const read=(object,key)=>{for(let at=object,n=0;at&&n<8;at=Object.getPrototypeOf(at),n++){const d=own(at,key);if(d)return Object.hasOwn(d,'value')?d.value:typeof d.get==='function'?Reflect.apply(d.get,object,[]):undefined;}};
   if(!input||!['binding','targets','resolve-targets','submit','prepare','commit','cancel'].includes(input.action))return blocked('invalid-action');
@@ -54,7 +54,9 @@ async function runMessagePlatform(input) {
         for(const name of ['user_auth','account_switched','logging_out']){const listener=()=>{state.epoch++;};Reflect.apply(read(root,'addEventListener'),root,[name,listener]);state.listeners.push([name,listener]);}
         Object.defineProperty(window,SLOT,{value:state,configurable:true,writable:true});
       }
-      for(const [key,value]of state.operations)if(!value.called&&Date.now()-(value.preparedAt??value.startedAt)>(value.prepared?15000:120000)){value.cancelled=true;state.operations.delete(key);}
+      // This is idle cleanup. The host owns the deadline/cancellation for a
+      // running media decode or upload; a read-only binding probe cannot end it.
+      for(const [key,value]of state.operations)if(!value.called&&!value.mediaActive&&Date.now()-(value.preparedAt??value.startedAt)>(value.prepared?15000:120000)){value.cancelled=true;state.operations.delete(key);}
       const epoch=state.epoch,mirrors=read(proxy,'mirrors'),peers=read(mirrors,'peers'),messages=read(mirrors,'messages'),accountNumber=read(Reflect.apply(getTabState,proxy,[]),'accountNumber');
       const id=value=>typeof value==='number'&&Number.isSafeInteger(value)&&value!==0?String(value):typeof value==='string'&&/^-?[1-9]\d{0,15}$/.test(value)&&Number.isSafeInteger(Number(value))?value:'';
       const ownerId=id(read(root,'myId')),self=ownerId&&read(peers,ownerId);
@@ -81,7 +83,9 @@ async function runMessagePlatform(input) {
         try{
           // Nothing asynchronous precedes this invocation in the commit phase.
           await manager('appMessagesManager','sendText',[operation.options]);
-          if(!current())return {ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
+          // Cancellation prevents another handoff, but cannot revoke this call.
+          // Preserve its result only while the captured login/operation is valid.
+          if(!current(true))return {ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
           return {ready:true,ownerId,submitted:true,state:'submitted'};
         }catch{return {ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};}
       }
@@ -154,7 +158,7 @@ async function runMessagePlatform(input) {
         const entries=Object.entries(peers);if(entries.length>10000)return blocked('chat-collection-unavailable');
         const candidates=entries.filter(([uid,peer])=>eligible(uid,peer)&&(read(peer,'_')!=='user'||uid!=='777000'&&!read(read(peer,'pFlags'),'bot')&&own(messages,uid+'_history'))).map(([uid])=>'menu_'+uid);
         const results=await limited(candidates,async raw=>{try{return await resolveTarget(raw);}catch(error){if(!current())throw error;if(['target-send-forbidden','target-requires-payment','target-contact-restricted'].includes(error?.nativeCode))return null;throw error;}});
-        return {ready:true,ownerId,sessionId,targets:results.filter(Boolean).map(target=>{const title=read(target.peer,'title')||read(target.peer,'first_name')||read(target.peer,'sortName')||read(target.peer,'username')||target.uid;return {uid:'menu_'+target.uid,name:String(title).slice(0,200),kind:target.kind};})};
+        return {ready:true,ownerId,sessionId,targetState:'ready',targets:results.filter(Boolean).map(target=>{const title=read(target.peer,'title')||read(target.peer,'first_name')||read(target.peer,'sortName')||read(target.peer,'username')||target.uid;return {uid:'menu_'+target.uid,name:String(title).slice(0,200),kind:target.kind,selectable:true};})};
       }
       if(input.action==='resolve-targets'){
         if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>10000||input.targets.some(raw=>typeof raw!=='string'||!raw.trim()||raw.length>200||/[\0-\x1f]/.test(raw)))return blocked('invalid-target');
@@ -207,14 +211,46 @@ async function runMessagePlatform(input) {
     }
     const sessionId=state&&state.loader===loader&&state.collection===collection&&state.socket===socket?state.serial+':'+state.epoch:'';
     if(input.action==='binding')return{ready:ready&&!!sessionId,ownerId,sessionId,...(!ready?{code:'native-text-send-unavailable'}:!sessionId?{code:'native-login-generation-unavailable'}:{})};
-    // Binding needs only identity/session/callee; commit revalidates its one
-    // prepared Chat below. Neither action consumes the whole target list.
-    const allowed=[],seen=new Set();
-    if(['targets','prepare','resolve-targets'].includes(input.action))for(const chat of models){
-      const uid=serial(read(chat,'__x_id')??read(chat,'id'));if(!eligible(chat))continue;
-      if(!seen.has(uid)){seen.add(uid);allowed.push({uid,chat});}
+    if(input.action==='targets'){
+      if(!sessionId)return blocked('native-login-generation-unavailable');
+      const epoch=state.epoch,synced=read(socket,'state')==='CONNECTED'&&read(socket,'hasSynced')===true;
+      const targets=[],seen=new Set();let pending=false,failedCount=0;
+      // Listing is read-only: a confirmed group ID remains a group while its
+      // metadata or permissions load. Prepare/commit keep the stricter send
+      // contract below and never infer a target from a title or list position.
+      for(const chat of models){
+        let uid,kind,name;
+        try{
+          uid=serial(read(chat,'__x_id')??read(chat,'id'));if(!uid||seen.has(uid))continue;
+          if((read(chat,'__x_groupType')??read(chat,'groupType'))==='COMMUNITY')continue;
+          kind=uid.endsWith('@g.us')?'group':'contact';
+          for(const key of ['formattedTitle','__x_formattedTitle','name']){const value=read(chat,key);if(typeof value==='string'&&value.trim()){name=value.trim().slice(0,200);break;}}
+          if(!name){name=(kind==='group'?'群名未加载':'名称未加载')+' · '+uid;pending=true;}
+          const canSend=read(chat,'canSend'),suspended=read(chat,'isSuspendedOrTerminated'),terminated=typeof suspended==='function'?Reflect.apply(suspended,chat,[]):undefined;
+          const forbidden=canSend===false||terminated===true,unconfirmed=!forbidden&&(canSend!==true||terminated!==false);
+          if(unconfirmed)pending=true;
+          const reasonCode=forbidden?'target-send-forbidden':unconfirmed?'target-permission-unconfirmed':!synced?'session-not-synchronized':'';
+          targets.push({uid,name,kind,selectable:!reasonCode,...(reasonCode?{reasonCode}:{})});seen.add(uid);
+        }catch{
+          // One broken model must not erase the other groups. Expose partial
+          // failure and keep this identifiable row unavailable until re-read.
+          failedCount++;
+          if(uid&&!seen.has(uid)){targets.push({uid,name:name||'对象资料读取失败 · '+uid,kind:kind||(uid.endsWith('@g.us')?'group':'contact'),selectable:false,reasonCode:'target-read-failed'});seen.add(uid);}
+        }
+      }
+      if(owner()!==ownerId||state!==own(window,SLOT)?.value||state.epoch!==epoch||(own(window,'require')?.value||own(window,'importFn')?.value)!==loader||read(Reflect.apply(loader,window,['WAWebChatCollection']),'ChatCollection')!==collection)return blocked('login-session-changed');
+      const targetState=failedCount?'error':!synced||pending?'loading':'ready';
+      const code=failedCount?'target-read-failed':!synced?'session-not-synchronized':pending?'target-details-pending':!ready?'native-text-send-unavailable':'';
+      return{ready:ready&&synced,ownerId,sessionId,targetState,code,targets,...(failedCount?{failedCount}:{})};
     }
-    if(input.action==='targets')return{ready,ownerId,code:ready?'':'native-text-send-unavailable',targets:allowed.map(({uid,chat})=>{const title=read(chat,'formattedTitle');return{uid,name:typeof title==='string'?title.slice(0,200):uid,kind:read(chat,'groupMetadata')?'group':'contact'};})};
+    // Binding needs only identity/session/callee; commit revalidates its one
+    // prepared Chat below. Resolve scans identities, then checks permissions
+    // only for the requested ID: an unrelated broken permission getter must
+    // not prevent a healthy selected group from being saved or sent.
+    const candidates=[];
+    if(['prepare','resolve-targets'].includes(input.action))for(const chat of models){
+      const uid=serial(read(chat,'__x_id')??read(chat,'id'));if(uid)candidates.push({uid,chat});
+    }
     if(!ready)return blocked('native-text-send-unavailable');
     if(!sessionId)return blocked('native-login-generation-unavailable');
     const epoch=state.epoch,current=(allowCancelled=false)=>state===own(window,SLOT)?.value&&state.epoch===epoch&&owner()===ownerId&&(own(window,'require')?.value||own(window,'importFn')?.value)===loader&&read(Reflect.apply(loader,window,['WAWebChatCollection']),'ChatCollection')===collection&&read(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket')===socket&&read(socket,'state')==='CONNECTED'&&read(socket,'hasSynced')===true&&(!operation?.cancelled||allowCancelled);
@@ -230,7 +266,7 @@ async function runMessagePlatform(input) {
         // Native network/server errors can resolve with a non-OK result.
         // The call already happened: retain uncertainty and never resend here.
         const result=await Reflect.apply(send,actionModule,[operation.chat,operation.text,{quotedMsg:null,mentionedJidList:[],groupMentions:[],quotedMsgAdminGroupJid:null,botMsgBodyType:null}]);
-        return current()&&read(result,'messageSendResult')===ok?{ready:true,ownerId,submitted:true,state:'submitted'}:{ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
+        return current(true)&&state.operations.get(input.operationId)===operation&&read(result,'messageSendResult')===ok?{ready:true,ownerId,submitted:true,state:'submitted'}:{ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
       }
       catch{return{ready:true,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};}
     }
@@ -245,7 +281,9 @@ async function runMessagePlatform(input) {
       const requestedUid=normalize(raw);let uid=requestedUid;
       if(referencePhone!==undefined&&(typeof referencePhone!=='string'||!/^\d{1,100}$/.test(referencePhone)||uid.endsWith('@g.us')))fail('invalid-target-reference');
       const phone=uid.endsWith('@c.us')?uid.slice(0,-5):referencePhone;
-      let target=allowed.find(value=>value.uid===uid);
+      // Keep the first eligible native Chat for duplicate canonical IDs, as
+      // before. Errors on an actual matching candidate still fail closed.
+      let target=candidates.find(value=>value.uid===uid&&eligible(value.chat));
       if(!target||canonicalize&&uid.endsWith('@c.us')){
         if(!phone)fail('target-not-in-confirmed-collection');
         // Native PN->LID resolution, rather than guessing or making a Chat.

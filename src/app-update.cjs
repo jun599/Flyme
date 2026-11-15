@@ -29,21 +29,42 @@ try { Read-FlymeInstallation $env:FLYME_UPDATE_TARGET $env:FLYME_UPDATE_VERSION 
     return JSON.parse(stdout.replace(/^\uFEFF/,''));
   }catch(error){throw Error('仅支持已登记的 Windows 安装版原目录更新；请先安装本版，开发目录和便携目录不会被自动覆盖。',{cause:error});}
 }
-async function prepareInstall(plan){
-  const planFile=path.join(path.dirname(plan.installer),'plan.json'),ready=path.join(path.dirname(plan.installer),'ready.json');
-  fs.writeFileSync(planFile,JSON.stringify({...plan,parentPid:process.pid,ready}),{flag:'wx'});
-  // A short launcher avoids both PowerShell's DETACHED_PROCESS failure and
-  // the Electron parent's child-process cleanup when it quits.
-  const launch=String.raw`$ErrorActionPreference='Stop'; try { Start-Process -FilePath $env:FLYME_UPDATE_PS -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$env:FLYME_UPDATE_CODE) -WindowStyle Hidden } catch { [IO.File]::WriteAllText($env:FLYME_UPDATE_READY,(@{ok=$false;message=$_.Exception.Message}|ConvertTo-Json -Compress),(New-Object Text.UTF8Encoding($false))); exit 1 }`;
-  const child=spawn(powershell(),command(launch),{cwd:path.dirname(planFile),env:{...process.env,FLYME_UPDATE_PLAN:planFile,FLYME_UPDATE_PS:powershell(),FLYME_UPDATE_READY:ready,FLYME_UPDATE_CODE:command(worker()+'\nInvoke-FlymeUpdate $env:FLYME_UPDATE_PLAN').at(-1)},detached:false,windowsHide:true,stdio:'ignore'});
-  let failure;child.once('error',error=>{failure=error;});child.once('exit',code=>{if(code!==0)failure=Error(`更新启动进程已退出（${code}）`);});
+async function prepareInstall(plan,{signal,timeoutMs=20000,stopTimeoutMs=10000,workerSource=worker}={}){
+  const job=path.dirname(plan.installer),planFile=path.join(job,'plan.json'),ready=path.join(job,'ready.json'),stopped=path.join(job,'stopped.json'),token=crypto.randomUUID();
+  fs.writeFileSync(planFile,JSON.stringify({...plan,parentPid:process.pid,ready,token}),{flag:'wx'});
+  // Start-Process keeps the installer independent of Electron's shutdown.
+  // Its supervisor retains the actual Process handle, never a reusable PID.
+  const source=workerSource();
+  const child=spawn(powershell(),command(worker()+'\nWatch-FlymeUpdate $env:FLYME_UPDATE_PLAN'),{cwd:job,env:{...process.env,FLYME_UPDATE_PLAN:planFile,FLYME_UPDATE_PS:powershell(),FLYME_UPDATE_CODE:command(source+'\nInvoke-FlymeUpdate $env:FLYME_UPDATE_PLAN').at(-1)},detached:false,windowsHide:true,stdio:'ignore'});
+  let failure,exited=false,spawnFailed=false;
+  child.once('error',error=>{failure=error;spawnFailed=!child.pid;});
+  child.once('exit',code=>{exited=true;if(code!==0)failure=Error(`更新监督进程已退出（${code}）`);});
+  let cancelling;
+  const cancel=()=>cancelling??=(async()=>{
+    if(fs.existsSync(path.join(job,'commit.json')))throw Error('更新已提交，不能取消安装');
+    fs.writeFileSync(path.join(job,'cancel.json'),JSON.stringify({token}),{flag:'wx'});
+    const deadline=Date.now()+stopTimeoutMs;
+    while(!spawnFailed){
+      if(exited&&fs.existsSync(stopped)){
+        const status=JSON.parse(fs.readFileSync(stopped,'utf8').replace(/^\uFEFF/,''));
+        if(status.token===token&&status.helperStopped===true)return;
+        throw Error('更新辅助进程退出回执无效');
+      }
+      if(Date.now()>deadline)throw Error('无法确认更新辅助进程已退出，已保留更新缓存');
+      await pause(80);
+    }
+  })();
   try{
-    const deadline=Date.now()+20000;
-    while(!fs.existsSync(ready)){if(failure)throw failure;if(Date.now()>deadline)throw Error('更新安装进程准备超时，软件未退出');await pause(80);}
+    const deadline=Date.now()+timeoutMs;
+    while(!fs.existsSync(ready)){signal?.throwIfAborted();if(failure)throw failure;if(Date.now()>deadline)throw Error('更新安装进程准备超时，软件未退出');await pause(80);}
     const result=JSON.parse(fs.readFileSync(ready,'utf8').replace(/^\uFEFF/,''));
     if(result.ok!==true)throw Error(result.message||'更新安装进程未就绪');
-    child.unref();
-  }catch(error){child.kill();throw error;}
+    if(exited||fs.existsSync(stopped))throw Error('更新辅助进程在提交前已退出，软件未退出');
+    signal?.throwIfAborted();child.unref();return {cancel};
+  }catch(error){
+    try{await cancel();}catch(cause){throw Object.assign(Error(error.message+'；'+cause.message,{cause}),{preserveUpdateJob:true});}
+    throw error;
+  }
 }
 class AppUpdate {
   constructor({version,directory,cacheDirectory,supported,onState=()=>{},quit,fetchImpl=(...args)=>fetch(...args),inspect=readInstalled,prepare=prepareInstall}){
@@ -66,7 +87,7 @@ class AppUpdate {
     this.task=this.update().finally(()=>{this.task=null;this.controller=null;});return this.task;
   }
   async update(){
-    let job,handle,completed=false;
+    let job,handle,prepared,completed=false,preserveJob=false;
     this.controller=new AbortController();const timer=setTimeout(()=>this.controller?.abort(),10*60*1000);
     try{
       if(!this.supported)throw Error('请先使用 Windows 安装版；开发或便携目录不支持重启更新');
@@ -95,17 +116,20 @@ class AppUpdate {
       if(received!==latest.size||hash.digest('hex')!==latest.sha256)throw Error('安装包校验失败，未退出或安装，请重试');
       const file=await fs.promises.open(partial,'r');try{const head=Buffer.alloc(2);await file.read(head,0,2,0);if(head.toString()!=='MZ')throw Error('下载文件不是 Windows 安装包');}finally{await file.close();}
       fs.renameSync(partial,installer);this.report({phase:'preparing',message:'正在准备重启更新',percent:100});
-      await this.prepare({directory:this.directory,oldVersion:this.version,version:latest.version,installer,sha256:latest.sha256,size:latest.size,result:path.join(this.cacheDirectory,'result.json')});
+      prepared=await this.prepare({directory:this.directory,oldVersion:this.version,version:latest.version,installer,sha256:latest.sha256,size:latest.size,result:path.join(this.cacheDirectory,'result.json')},{signal:this.controller.signal});
       this.controller.signal.throwIfAborted();
       this.report({phase:'installing',message:'正在退出并安装更新'});
       fs.writeFileSync(path.join(job,'commit.json'),JSON.stringify({version:latest.version,sha256:latest.sha256}),{flag:'wx'});
       completed=true;this.quit();return this.snapshot();
     }catch(error){
-      const message=this.controller.signal.aborted?'更新已取消或超时，当前版本未被替换':error.message;
+      preserveJob=error.preserveUpdateJob===true;
+      let cleanupError;
+      if(prepared&&!completed)try{await prepared.cancel();}catch(cause){preserveJob=true;cleanupError=cause;}
+      const message=(this.controller.signal.aborted&&!preserveJob?'更新已取消或超时，当前版本未被替换':error.message)+(cleanupError?'；'+cleanupError.message:'');
       this.report({phase:'error',message});throw Error(message,{cause:error});
     }finally{
       clearTimeout(timer);this.controller.abort();if(handle)await handle.close();
-      if(job&&!completed){for(const name of fs.readdirSync(job)){const file=path.join(job,name);if(fs.lstatSync(file).isFile())fs.unlinkSync(file);}fs.rmdirSync(job);}
+      if(job&&!completed&&!preserveJob){for(const name of fs.readdirSync(job)){const file=path.join(job,name);if(fs.lstatSync(file).isFile())fs.unlinkSync(file);}fs.rmdirSync(job);}
     }
   }
 }

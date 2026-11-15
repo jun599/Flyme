@@ -38,6 +38,7 @@ test('渲染端当前有效翻译受账号总开关约束，聊天偏好与独�
   for(const accountOn of [false,true])for(const chatOn of [false,true]){
     const account={platform:'demo',translation:{incoming:accountOn,outgoing:accountOn,prohibitChinese:true,to:'zh',provider:'google'},chatSettings:{'public-peer':{translation:{incoming:chatOn,outgoing:chatOn,to:'fr'}}}},before=JSON.stringify(account);
     const context={selectedAccount:()=>account,conversation:()=>({id:'public-peer'}),state:{sharedStyles:{demo:{fontSize:20}}}};
+    context.FlymeTranslationPolicy=require('../src/renderer/translation-policy.js');
     vm.runInNewContext(renderer.slice(begin,end)+'\nglobalThis.effective=effectiveTranslation();',context);
     assert.equal(context.effective.incoming,accountOn&&chatOn);assert.equal(context.effective.outgoing,accountOn&&chatOn);assert.equal(context.effective.prohibitChinese,true);assert.equal(context.effective.to,'fr');assert.equal(context.effective.provider,'google');assert.equal(context.effective.fontSize,20);assert.equal(JSON.stringify(account),before);
   }

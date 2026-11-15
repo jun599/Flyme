@@ -31,7 +31,14 @@ async function runWhatsAppTool(input) {
     if(!Array.isArray(models)||models.length>10000)return result('models-unconfirmed');
     const idOf=chat=>{const id=read(chat,'id')??read(chat,'__x_id');if(typeof id==='string')return id;const user=read(id,'user'),server=read(id,'server'),serialized=read(id,'_serialized');if(typeof user!=='string'||typeof server!=='string'||serialized!==undefined&&serialized!==user+'@'+server)return '';return user+'@'+server;};
     const validId=id=>typeof id==='string'&&id.length<=256&&/^[^@\u0000-\u0020\u007f]+@[^@\u0000-\u0020\u007f]+$/.test(id);
-    const unread=chat=>{const value=read(chat,'unreadCount')??read(chat,'__x_unreadCount');if(typeof value!=='number'||!Number.isFinite(value))throw Error('unread-shape');return !!value;};
+    const unread=chat=>{
+      const value=read(chat,'__x_unreadCount')??read(chat,'unreadCount');
+      // Match the unread badge's native-model contract. WA's plain sentinel
+      // placeholders are not unread chats; do not coerce arbitrary objects.
+      if(value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&Reflect.ownKeys(value).length===1&&typeof own(value,'sentinel')?.value==='string')return false;
+      if(!Number.isSafeInteger(value)||Math.abs(value)>10000000)throw Error('unread-shape');
+      return value!==0;
+    };
     if(input.command==='mark-read-plan'){
       const targets=[],seen=new Set();for(const chat of models){if(!unread(chat))continue;const id=idOf(chat);if(!validId(id)||seen.has(id))return result('models-unconfirmed');seen.add(id);targets.push(id);}
       if(!current())return result('scope-changed');

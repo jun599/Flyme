@@ -6,7 +6,7 @@ function harness({crashed=false}={}){
   const script=deferred(),calls=[],contents=new EventEmitter();let destroyed=false;
   Object.assign(contents,{isDestroyed:()=>destroyed,isCrashed:()=>crashed,getURL:()=>contents.url,executeJavaScript:code=>{calls.push({kind:'script',code});return script.promise;},reload:()=>calls.push({kind:'reload'})});contents.url='https://web.telegram.org/a/';
   const account={id:'public-tgz',platform:'telegram-z',isOff:false},record={id:account.id,view:{webContents:contents},chatRevision:7,navigationRevision:2};
-  const scope={quitting:false,store:{state:{selectedId:account.id,accounts:[account]}},views:new Map([[account.id,record]]),accountById:id=>{assert.equal(id,account.id);return account;}};
+  const scope={quitting:false,viewPromises:new Map(),proxyRouter:{isCurrent:()=>true},store:{state:{selectedId:account.id,accounts:[account]}},views:new Map([[account.id,record]]),accountById:id=>{assert.equal(id,account.id);return account;}};
   const start=source.indexOf('  navigate:async ('),end=source.indexOf('  checkProxyAvailable:',start);assert.ok(start>0&&end>start);vm.runInNewContext('this.actions={'+source.slice(start,end)+'};',scope);
   return{scope,account,record,contents,script,calls,run:input=>scope.actions.navigate({command:'reload',accountId:account.id,...input}),crash(){crashed=true;contents.emit('render-process-gone',{}, {reason:'crashed'});},destroy(){destroyed=true;contents.emit('destroyed');}};
 }

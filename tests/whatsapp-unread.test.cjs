@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),{EventEmitter}=require('node:events');
 const {ChatBridge}=require('../src/chat-bridge.cjs');
 const source=fs.readFileSync(require.resolve('../src/chat-preload.cjs'),'utf8');
-const begin=source.indexOf('function readWhatsAppUnreadInMainWorld()'),end=source.indexOf('function publishWhatsAppUnread(',begin);
+const begin=source.indexOf('function readWhatsAppUnreadInMainWorld('),end=source.indexOf('function publishWhatsAppUnread(',begin);
 assert.ok(begin>0&&end>begin);
 const reader=source.slice(begin,end);
 const plain=value=>JSON.parse(JSON.stringify(value));
@@ -110,7 +110,7 @@ test('未读UI按平台口径说明Telegram计数，保留WA消息条数和本�
 test('guest汇总独立于当前会话和翻译配置，检查模式不读取native模型，重复汇总不重复IPC',()=>{
   let nativeReads=0,now=10000;const sent=[];
   const ipcRenderer={on(){},send:(channel,payload)=>sent.push({channel,payload})};
-  const context=vm.createContext({require:()=>({ipcRenderer,contextBridge:{executeInMainWorld(){nativeReads++;return{state:'ready',count:1};}}}),crypto:{randomUUID:()=> 'guest-unread-token'},window:{addEventListener(){}},document:{readyState:'loading',addEventListener(){}},location:{origin:'https://web.whatsapp.com'},setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}});
+  const context=vm.createContext({require:()=>({ipcRenderer,contextBridge:{executeInMainWorld({args}){nativeReads++;assert.equal(args[0],true);return{snapshot:{state:'ready',count:1},nextAuditAt:now+1000};}}}),crypto:{randomUUID:()=> 'guest-unread-token'},window:{addEventListener(){}},document:{readyState:'loading',addEventListener(){}},location:{origin:'https://web.whatsapp.com'},setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}});
   vm.runInContext(source,context);sent.length=0;
   context.fixtureNow=()=>now;vm.runInContext("Date.now=fixtureNow;adapterName='whatsapp';config={settings:{readOnlyInspection:false},translation:{incoming:false,outgoing:false}};publishWhatsAppUnread();",context);
   assert.equal(nativeReads,1);assert.deepEqual(plain(sent),[{channel:'free:chat:unread',payload:{pageToken:'guest-unread-token',source:'whatsapp-native',state:'ready',count:1}}]);

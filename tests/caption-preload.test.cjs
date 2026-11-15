@@ -38,15 +38,54 @@ async function approvePreview(h,text='Approved caption'){
   throw Error('Preview approval did not settle');
 }
 function nativePreviewCall(h,hd=false){const model=h.models[0],input={chat:h.chat,options:{caption:model.caption},childPrep:model.mediaPrep,source:model.originalAttachment},extra={publicExtra:true};return{model,input,extra,invoke:()=>hd?h.hdModule.sendHdImagePair(input,extra):model.sendToChat(input,extra)};}
-function startPreviewAdapter(h){
+function startPreviewAdapter(h,{faults=new Set()}={}){
+  // Match startup: the isolated preload registers its capture listeners before
+  // the asynchronous config IPC installs the main-world preview guard.
+  h.command('disable');
   const ipcListeners=new Map(),requests=[],sent=[],intervals=new Map();let intervalId=0;
   h.window.top=h.window;h.window.postMessage=value=>{h.messages.push(value);queueMicrotask(()=>h.dispatch('message',false,h.window,{source:h.window,data:value}));};
-  const electron={ipcRenderer:{on:(channel,listener)=>ipcListeners.set(channel,listener),send:(channel,payload)=>sent.push({channel,payload:plain(payload)}),invoke:(channel,payload)=>new Promise((resolve,reject)=>requests.push({channel,payload:plain(payload),resolve,reject}))},contextBridge:{executeInMainWorld:({func,args})=>Reflect.apply(func,undefined,args)}};
+  const electron={ipcRenderer:{on:(channel,listener)=>ipcListeners.set(channel,listener),send:(channel,payload)=>sent.push({channel,payload:plain(payload)}),invoke:(channel,payload)=>new Promise((resolve,reject)=>requests.push({channel,payload:plain(payload),resolve,reject}))},contextBridge:{executeInMainWorld:({func,args})=>{if(faults.has(args[0].action))throw Error('Private native caption exception');return Reflect.apply(func,undefined,args);}}};
   Object.assign(h.context,{process:{isMainFrame:true},queueMicrotask,require:name=>{assert.equal(name,'electron');return electron;},setInterval:listener=>{const id=++intervalId;intervals.set(id,listener);return id;},clearInterval:id=>intervals.delete(id)});
   vm.runInContext(source.slice(source.indexOf('(function startManualCaptionAdapter')),h.context);
   const state=h.window[Symbol.for('free.rebuild.caption.v1')],config={platform:state.platform,pageToken:'preview-test-page',configRevision:1,conversationKey:state.platform+':'+h.chat.id._serialized,translation:{outgoing:true,prohibitChinese:true},settings:{readOnlyInspection:false}};
-  ipcListeners.get('free:chat:config')({},config);return{requests,sent,intervals,config,ipcListeners};
+  ipcListeners.get('free:chat:config')({},config);return{requests,sent,intervals,config,ipcListeners,faults};
 }
+
+test('附言初始化执行异常只报告一次，正常恢复只清对应阶段且不上传异常正文',t=>{
+  const h=previewFixture(t),adapter=startPreviewAdapter(h,{faults:new Set(['configure'])});
+  const states=()=>adapter.sent.filter(item=>item.channel==='free:chat:caption-adapter-state');
+  for(let index=0;index<3;index++)for(const configure of adapter.intervals.values())configure();
+  assert.equal(states().length,1);assert.equal(states()[0].payload.phase,'configure');assert.equal(states()[0].payload.state,'failed');
+  adapter.faults.clear();for(const configure of adapter.intervals.values())configure();
+  assert.equal(states().length,2);assert.equal(states()[1].payload.state,'ready');assert.equal(adapter.requests.length,0);
+  assert.doesNotMatch(JSON.stringify(adapter.sent),/Private native/);h.dispatch('pagehide',false,h.window);
+});
+
+test('附言读取或批准抛错立即结束未提交事务，保留媒体与附言，显式重试可恢复',async t=>{
+  for(const phase of ['next','resolve'])await t.test(phase,async t=>{
+    const h=previewFixture(t),adapter=startPreviewAdapter(h);adapter.faults.add(phase);
+    h.dispatch('click',true,h.button);await new Promise(setImmediate);
+    if(phase==='resolve'){assert.equal(adapter.requests.length,1);adapter.requests[0].resolve({text:'Public translated caption'});await new Promise(setImmediate);}
+    const state=h.window[Symbol.for('free.rebuild.caption.v1')];
+    assert.equal(state.pending.size,0);assert.equal(!!state.wa.active,false);assert.equal(h.calls.length,0);assert.equal(h.idle.length,0);assert.equal(h.root.isConnected,true);assert.equal(h.models[0].caption,'公开附言');assert.match(h.status(),/接入执行异常/);
+    const failures=adapter.sent.filter(item=>item.channel==='free:chat:caption-adapter-state'&&item.payload.state==='failed');assert.deepEqual(failures.map(item=>item.payload.phase),[phase]);
+    assert.equal(adapter.sent.filter(item=>item.channel==='free:chat:blocked-send'&&item.payload.code==='caption-prepare-failed').length,0,'cleanup must not replace the specific host phase error with a generic failure');
+    adapter.faults.clear();const previous=adapter.requests.length;h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(adapter.requests.length,previous+1);
+    adapter.requests.at(-1).resolve({text:'Public translated caption'});await new Promise(setImmediate);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Public translated caption');
+    assert.ok(adapter.sent.some(item=>item.channel==='free:chat:caption-adapter-state'&&item.payload.phase===phase&&item.payload.state==='ready'));
+    h.dispatch('pagehide',false,h.window);
+  });
+});
+
+test('WA附言清理自身失败保留详细提示，恢复后下一次用户手势才清理并重新准备',async t=>{
+  const h=previewFixture(t),adapter=startPreviewAdapter(h,{faults:new Set(['next','invalidate'])});
+  h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(adapter.requests.length,0);assert.equal(h.calls.length,0);
+  assert.equal(h.window[Symbol.for('free.rebuild.caption.v1')].pending.size,1);
+  assert.deepEqual(adapter.sent.filter(item=>item.channel==='free:chat:caption-adapter-state'&&item.payload.state==='failed').map(item=>item.payload.phase),['next','invalidate']);
+  adapter.faults.clear();for(const configure of adapter.intervals.values())configure();assert.equal(adapter.requests.length,0);assert.equal(h.calls.length,0);
+  h.dispatch('click',true,h.button);await new Promise(setImmediate);assert.equal(adapter.requests.length,1);adapter.requests[0].resolve({text:'Public retried caption'});await new Promise(setImmediate);await h.flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].caption,'Public retried caption');
+  h.dispatch('pagehide',false,h.window);
+});
 
 test('生产callback群频道停用附言翻译：双WA普通与HD原样发送，禁中文独立且零API',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])for(const kind of ['group','channel'])for(const outgoing of [false,true])for(const prohibitChinese of [false,true])await t.test(`${platform}/${hd}/${kind}/${outgoing}/${prohibitChinese}`,async t=>{
@@ -92,6 +131,46 @@ test('预览前置：包装onEnter和重复Enter均由媒体事务处理，IME�
 test('预览前置：原生Enter换行配置使用修饰Enter发送，按钮Enter/空格也门控',async t=>{
   for(const mode of ['modified-enter','button-enter','button-space'])await t.test(mode,async t=>{
     const h=previewFixture(t);h.enter.enterIsNewLine=true;const event=h.dispatch('keydown',true,mode==='modified-enter'?h.editor:h.button,{key:mode==='button-space'?' ':'Enter',ctrlKey:mode==='modified-enter'});assert.equal(event.prevented,true);assert.equal(h.root.isConnected,true);await approvePreview(h);await h.flush();assert.equal(h.calls.length,1);
+  });
+});
+
+test('预览前置：无旧图标的媒体编辑器Enter使用当前原生回调，原事件与附件完整保留',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])for(const hd of [false,true])await t.test(platform+'/'+hd,async t=>{
+    const h=previewFixture(t,{platform,hd});h.button.querySelector=()=>null;
+    h.context.document.querySelectorAll=()=>{throw Error('Enter must not scan buttons');};
+    const event=h.dispatch('keydown',true,h.editor,{key:'Enter'});
+    assert.equal(event.prevented,true);assert.equal(h.root.isConnected,true);
+    const request=h.command('next');assert.equal(request.state,'pending');
+    let observed;
+    const current={...h.enter,onEnter(value){observed=value;h.props.onSendMedia();}};
+    Object.getOwnPropertyDescriptor(h.editor,'__reactFiber$preview').value.memoizedProps=current;
+    h.command('resolve',{requestId:request.requestId,ok:true,text:'Public keyboard caption'});
+    await new Promise(setImmediate);await h.flush();
+    assert.equal(observed,event);assert.equal(h.calls.length,1);
+    assert.equal(h.calls[0].caption,'Public keyboard caption');
+    assert.equal(h.calls[0].file,h.models[0].originalAttachment);
+    assert.equal(h.models[0].caption,'公开附言');
+  });
+});
+
+test('预览前置：无旧图标Enter服务失败保留预览，编辑器脱离或原生Flow变化不提交',async t=>{
+  const changes={
+    disconnected:h=>{h.editor.isConnected=false;},
+    callback:h=>{h.enter.onEnter=undefined;},
+    newline:h=>{h.enter.enterIsNewLine=true;},
+    flow:h=>{Object.getOwnPropertyDescriptor(h.editor,'__reactFiber$preview').value.return.memoizedProps={...h.props,mediaCollection:{getModelsArray:()=>h.models}};},
+    owner:h=>{h.owner.value='17770000000@c.us';},
+    caption:h=>{h.models[0].caption='用户新附言';},
+    service:()=>{}
+  };
+  for(const [name,change]of Object.entries(changes))await t.test(name,async t=>{
+    const h=previewFixture(t);h.button.querySelector=()=>null;
+    h.dispatch('keydown',true,h.editor,{key:'Enter'});
+    const request=h.command('next');assert.equal(request.state,'pending');change(h);
+    h.command('resolve',{requestId:request.requestId,ok:name!=='service',text:'Public caption',error:'Public provider unavailable'});
+    await new Promise(setImmediate);await h.flush();
+    assert.equal(h.calls.length,0);assert.equal(h.root.isConnected,true);
+    assert.equal(h.chat.attachMediaContents,h.collection);assert.match(h.status(),/未发送/);
   });
 });
 

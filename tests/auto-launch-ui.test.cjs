@@ -10,7 +10,8 @@ function uiHarness(persisted=false){
   const values={'setting-theme':'light','setting-layout':'horizontal','setting-helper-style':'panel','setting-message-notice':'background','setting-client-show-type':'1','setting-client-close-type':'2','setting-translation-provider':'none','setting-ai-endpoint':'https://api.openai.com/v1','setting-locale':'zh-CN'};
   for(const[id,value]of Object.entries(values))node(id).value=value;node('setting-auto-launch').checked=persisted;
   const calls=[],toasts=[];let gate=Promise.resolve();
-  const context=vm.createContext({window:{FreeSettingsIntent:{autoLaunchPatch}},state:{settings:{autoLaunch:persisted,locale:'zh-CN'}},autoLaunchTouched:false,settingsDirty:false,settingsEditRevision:0,fillCount:0,$:selector=>node(selector.slice(1)),t:key=>key,toast:message=>toasts.push(message)});
+  const serviceSettings=require('./fixtures/service-settings-double.cjs')(node);
+  const context=vm.createContext({serviceSettings,window:{FreeSettingsIntent:{autoLaunchPatch}},state:{settings:{autoLaunch:persisted,locale:'zh-CN'}},autoLaunchTouched:false,settingsDirty:false,settingsEditRevision:0,fillCount:0,$:selector=>node(selector.slice(1)),t:key=>key,toast:message=>toasts.push(message)});
   context.fillSettings=()=>{context.fillCount++;context.autoLaunchTouched=false;node('setting-auto-launch').checked=context.state.settings.autoLaunch;};
   context.mutate=async(action,input)=>{assert.equal(action,'saveSettings');const payload=JSON.parse(JSON.stringify(input));calls.push(payload);await gate;context.state.settings={...context.state.settings,...payload};return context.state;};
   context.invoke=async(action,input)=>{assert.equal(action,'setLocale');await gate;return {settings:{...context.state.settings,locale:input.locale}};};

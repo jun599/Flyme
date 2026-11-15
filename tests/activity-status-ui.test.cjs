@@ -6,7 +6,7 @@ function harness(platform='whatsapp'){
   const nodes=new Map(),node=s=>{if(!nodes.has(s))nodes.set(s,{textContent:'',hidden:true,dataset:{}});return nodes.get(s);};
   Object.defineProperty(node('#chat-action-notice'),'textContent',{get:()=>node('#chat-action-notice-text').textContent+(node('#telegram-arrival-recheck').hidden?'':node('#telegram-arrival-recheck').textContent)});
   const account={id:'public',platform,isOff:false,translation:{incoming:true}},scope={selectedAccount:()=>account,currentView:{conversationId:'public-peer',conversationKey:'public-conversation',waActivity:{state:'unavailable',reason:'dedup-capacity-reached',messagesReady:false,connection:{state:'connected'}},chatStatus:{supported:true,canRead:true,canCompose:true,translatedCount:0}},state:{selectedId:'public',runtime:{readOnlyInspection:false},settings:{translation:{provider:'google'}}},blockedChatAction:null,$:node,scheduleView(){},effectiveTranslation:()=>({provider:'google',group:true}),conversation:()=>({kind:'private'}),workspaceVisible:()=>true,toast(){}};
-  vm.runInNewContext(section('function messageActivityNotice(','function renderSelectedAccount(')+section('function renderChatStatus(','function renderTranslationProviderFields(')+section('async function handleChatEvent(','function setTranslationPanel('),scope);
+  vm.runInNewContext(section('function messageActivityNotice(','function renderSelectedAccount(')+section('function renderChatStatus(','function renderTelegramLocalization(')+section('async function handleChatEvent(','function setTranslationPanel('),scope);
   return{scope,account,node,render(){scope.renderChatActionNotice();scope.renderChatStatus();},event:event=>scope.handleChatEvent(event)};
 }
 test('Socket仍connected时两种WA均明确提示提醒检测暂停，保持聊天输入能力独立',()=>{
@@ -65,6 +65,15 @@ test('来信存储与计数失败中英文均明确暂停，不将平台输入�
     assert.equal(h.node('#chat-status').dataset.canCompose,'true');assert.equal(h.node('#chat-status').dataset.activityState,'unavailable');
   }
 });
+test('附言执行恢复仅清同账号同会话同阶段错误，保留其他发送错误',async()=>{
+  const h=harness();h.scope.currentView.waActivity={state:'ready'};const scope={accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation',code:'caption-adapter-stage'};
+  await h.event({...scope,stage:'blocked',error:'Public caption stage failure'});const blocked=h.scope.blockedChatAction;
+  for(const extra of [{accountId:'other'},{conversationKey:'other'},{conversationId:'other'},{code:'caption-adapter-configure'}]){await h.event({...scope,...extra,stage:'caption-adapter-ready'});assert.equal(h.scope.blockedChatAction,blocked);}
+  await h.event({...scope,stage:'caption-adapter-ready'});assert.equal(h.scope.blockedChatAction,null);
+  await h.event({...scope,code:'caption-native-uncertain',stage:'blocked',error:'Native send result unknown'});const uncertain=h.scope.blockedChatAction;
+  await h.event({...scope,stage:'caption-adapter-ready'});assert.equal(h.scope.blockedChatAction,uncertain);
+});
+
 test('空附言媒体的新尝试清同账号同聊天旧媒体错误，但不宣告送达或清除禁止中文',async()=>{
   const h=harness();h.scope.currentView.waActivity={state:'ready'};
   const scope={accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation'};
@@ -93,6 +102,7 @@ test('动态禁中文错误在没有聊天对象时仍显示，新动态尝试�
 
 test('生产视图回调保留同文档账号级动态错误，聊天变化/新文档/切账号和关闭按各自作用域清理',async()=>{
   const h=harness(),other={...h.account,id:'other-public-account'},noop=()=>{};
+  h.scope.microphonePermissions={refresh:noop};h.scope.serviceSettings={fill:noop};
   Object.assign(h.scope,{contextMenu:null,localeInitialized:true,accountUnread:new Map(),activePlatformFamily:'all',translationServiceKey:null,settingsDirty:true,lastSelectedId:'public',renderSnapshots:new Map(),
     renderChanged:key=>['selected-view','selected-state'].includes(key),renderSelectedAccount:()=>h.scope.renderChatActionNotice(),setText:(node,text)=>{node.textContent=text;},cancelPendingChat:async()=>{}});
   for(const key of ['renderSidebarApps','renderAccounts','renderToolLanguages','refreshContextMenu'])h.scope[key]=noop;

@@ -1,5 +1,6 @@
 'use strict';
 const {MEDIA_SCHEME}=require('./task-media-protocol.cjs');
+const submissionReceiptIdentity=receipts=>JSON.stringify(receipts.map(({index,assetId,status,messageId,groupedId,localUpdateId})=>({index,assetId,status,messageId,groupedId,localUpdateId})));
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 // Desktop-only local attachments. Web content cannot supply an import path:
@@ -62,18 +63,28 @@ class TaskMediaBridge {
   }
   resolvePreview(draftId,assetId) {
     if(this.closed||this.isReadOnly()||typeof assetId!=='string'||!UUID.test(assetId))throw new Error('媒体预览不可用');
-    const item=this.snapshot(draftId).mediaList.find(value=>value.assetId===assetId&&value.available&&value.previewable);
-    if(!item)throw new Error('媒体预览不可用');
+    this.context(draftId);const item=this.store.viewDraftAsset(draftId,assetId);
+    if(!item.available||!item.previewable)throw new Error('媒体预览不可用');
     return{type:item.type,size:item.size,openStream:options=>this.store.openStream(assetId,options)};
   }
   async *submissionChunks(input) {
     this.writable();const account=this.account(input.accountId),job=this.getJobs().jobs.find(value=>value.id===input.jobId);
     const current=()=>{
       this.writable();const snapshot=this.getJobs(),now=snapshot.jobs.find(value=>value.id===input.jobId),member=now?.members.find(value=>value.uid===input.uid);
-      if(snapshot.runtime?.halted||snapshot.runtime?.storageError||!job||now?.accountId!==account.id||now.platform!==account.platform||now.ownerId!==input.ownerId||now.status!=='waitSending'||member?.status!=='sending'||member.attemptId!==input.attemptId||JSON.stringify(now.mediaList)!==JSON.stringify(input.mediaList)||input.signal?.aborted)throw new Error('媒体任务或发送意图已变化，未开始上传');
+      if(snapshot.runtime?.halted||snapshot.runtime?.storageError)throw Object.assign(new Error('媒体任务存储不可用，未开始上传'),{code:'media-progress-storage-unavailable'});
+      if(!job||now?.accountId!==account.id||now.platform!==account.platform||now.ownerId!==input.ownerId||member?.attemptId!==input.attemptId||JSON.stringify(now.mediaList)!==JSON.stringify(input.mediaList))throw new Error('媒体任务或发送意图已变化，未开始上传');
+      if(now.status!=='waitSending'||member.status!=='sending'||input.signal?.aborted)throw Object.assign(new Error('媒体任务已暂停或停止，未开始上传'),{code:'cancelled-before-submit'});
+      return member;
     };
-    current();
+    const member=current(),saved=member.mediaResults||[];
+    // Only the durable member record may authorize skipping a local asset.
+    // Telegram's display-update result may settle after the request snapshot was
+    // taken. It cannot change which native submission the durable receipt proves.
+    if(submissionReceiptIdentity(saved)!==submissionReceiptIdentity(input.mediaResults||[]))throw new Error('媒体逐项回执已变化，未开始上传');
+    if(saved.some(receipt=>receipt.status==='uncertain'))throw new Error('媒体提交结果尚未确认，未开始上传');
+    const skipped=new Set(saved.filter(receipt=>receipt.status==='submitted').map(receipt=>receipt.index));
     for(let index=0;index<input.mediaList.length;index++){
+      if(skipped.has(index))continue;
       const ref=input.mediaList[index];current();const identity=this.store.submissionIdentity(ref);
       const reuse=yield{kind:'start',index,ref,identity};
       current();

@@ -9,7 +9,7 @@ const COMMON=['pageToken','challenge','configRevision','conversationId','convers
 // At most one audio is processed and 25 MB waits; queued pages retain only
 // metadata until their IPC upload, and cancellation releases queued bytes.
 const MAX_QUEUED_AUDIO_BYTES=AUDIO_LIMITS.maxAudioBytes;
-const safeError=error=>({CANCELLED:'语音翻译已取消',TIMEOUT:'语音转写请求超时',UNAUTHORIZED:'音频服务密钥无效或无权限',FORBIDDEN:'音频服务拒绝访问',RATE_LIMITED:'音频服务额度或请求频率受限',AUDIO_TOO_LARGE:'音频超过上传大小限制',UNSUPPORTED_AUDIO:'音频格式不受支持',INVALID_CONFIG:'请在全局设置单独配置音频转写模型和服务',INVALID_RESPONSE:'音频服务返回的转写内容无效',RESPONSE_TOO_LARGE:'音频服务响应过大',TEXT_TOO_LARGE:'语音转写文字过长',NETWORK_ERROR:'音频服务连接失败'}[error?.code]??'语音转写或翻译未完成，请检查服务配置后重试');
+const safeError=error=>({CANCELLED:'语音翻译已取消',TIMEOUT:'语音转写请求超时',UNAUTHORIZED:'音频服务密钥无效或无权限',FORBIDDEN:'音频服务拒绝访问',RATE_LIMITED:'音频服务额度或请求频率受限',AUDIO_TOO_LARGE:'音频超过上传大小限制',UNSUPPORTED_AUDIO:'音频格式不受支持',INVALID_CONFIG:'请在全局设置单独配置音频转写模型和服务',INVALID_RESPONSE:'音频服务返回的转写内容无效',RESPONSE_TOO_LARGE:'音频服务响应过大',TEXT_TOO_LARGE:'语音转写文字过长',NETWORK_ERROR:'音频服务连接失败',CLEANUP_FAILED:'远端测试或转写音频删除失败，请检查语音服务'}[error?.code]??'语音转写或翻译未完成，请检查服务配置后重试')+(error?.cleanupIncomplete===true?'；远端音频清理状态未能确认':'');
 
 // Separate one-click audio capability: no URL, file path, model or endpoint is
 // accepted from a guest. Native extraction remains in the page-owned adapter.
@@ -149,7 +149,7 @@ class VoiceBridge {
     const languages=this.getTranslation(record.id,payload.conversationId),from=languages?.from,to=languages?.to;
     if(typeof from!=='string'||!from||from.length>50||typeof to!=='string'||!to||to.length>50){this.cancel(request);throw new Error('语音翻译语言配置无效');}
     const audioHash=createHash('sha256').update(request.audio.data).digest('hex');
-    const service={endpoint:request.config.endpoint,apiKeyEncrypted:request.config.apiKeyEncrypted,audioModel:request.config.audioModel};
+    const service={endpoint:request.config.endpoint,apiKeyEncrypted:request.config.apiKeyEncrypted,audioModel:request.config.audioModel,...(request.config.provider==='gemini'?{provider:'gemini'}:{})};
     const transcriptKey=createHash('sha256').update(JSON.stringify([record.id,audioHash,service])).digest('hex');
     const cacheKey=createHash('sha256').update(JSON.stringify([record.id,audioHash,service,from,to,this.getTranslationIdentity(record.id,payload.conversationId)])).digest('hex');
     const ensure=()=>{if(!this.current(request))throw new Error('页面、账号、会话或配置已变化，旧语音结果已丢弃');};

@@ -14,7 +14,7 @@ const account=id=>({id,platform:'whatsapp',name:'Public fixture '+id});
 function harness({invoke=async action=>action==='messageTargets'?targets():emptySnapshot(),acceptModal=true,addDroppedTaskMedia}={}){
   const calls=[],queries=[],roots=[],subscriptions=[],toasts=[],unsubscribed=[],observers=new Set();
   let current=null,queryCount=0,modalCount=0,revision=0,subscriptionId,frameSequence=0;
-  const frames=new Map();let knownIds=new Set();
+  const frames=new Map(),timers=new Map();let knownIds=new Set(),timerSequence=0;
   const modal={open:true,dataset:{existing:'preserve'},listeners:[],addEventListener(...args){this.listeners.push(args);},close(){this.open=false;for(const [type,listener]of this.listeners)if(type==='close')listener();}};
   const decode=value=>String(value).replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
   const attrs=text=>Object.fromEntries([...text.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map(match=>[match[1],match[2]===undefined?true:decode(match[2])]));
@@ -54,7 +54,7 @@ function harness({invoke=async action=>action==='messageTargets'?targets():empty
     const controls=(selector,items)=>selector.includes(':checked')?items.filter(input=>input.checked):items;
     Object.defineProperty(root,'innerHTML',{get:()=>root._html,set(value){root.writes.push(value);root._html=value;
       if(value.includes('id="message-job-form"')){
-        for(const selector of ['#message-job-form','#job-add-text','#job-message-list','#job-add-media','#job-media-dropzone','#job-media-list','#job-media-state','#job-save-result','#job-refresh-error','#job-refresh','#message-jobs-storage','#message-jobs-list','#modal-error','#job-save','#job-editing-state','#job-cancel-edit','#message-jobs-capability','section.message-jobs'])nodes.set(selector,node());
+        for(const selector of ['#message-job-form','#job-add-text','#job-message-list','#job-add-media','#job-media-dropzone','#job-media-list','#job-media-state','#job-save-result','#job-refresh-error','#job-refresh','#message-jobs-storage','#message-jobs-list','#modal-error','#job-save','#job-editing-state','#job-cancel-edit','#message-jobs-capability','#job-target-state','#job-target-refresh','section.message-jobs'])nodes.set(selector,node());
         if(value.includes('id="job-account-options"'))nodes.set('#job-account-options',node());
         const all=[...parseControls(value,'input'),...parseControls(value,'textarea'),...parseControls(value,'select')],form=nodes.get('#message-job-form'),fields=new Map(all.filter(value=>value.name).map(value=>[value.name,value]));
         root.accountInputs=all.filter(value=>Object.hasOwn(value.dataset,'jobAccount'));root.allTargets=all.filter(value=>Object.hasOwn(value.dataset,'allTargets'));
@@ -74,7 +74,7 @@ function harness({invoke=async action=>action==='messageTargets'?targets():empty
   const window={free:{addDroppedTaskMedia,onMessageJobs(listener){subscriptions.push(listener);let called=false;return()=>{if(!called){called=true;unsubscribed.push(listener);}};}}};
   class TestFormData{constructor(form){this.form=form;}get(name){return this.form.elements.namedItem(name)?.value||'';}}
   class TestMutationObserver{constructor(callback){this.callback=callback;}observe(){observers.add(this);}disconnect(){observers.delete(this);}}
-  vm.runInNewContext(source,{window,document,crypto:{randomUUID:()=>`public-dialog-${++modalCount}`},Date,FormData:TestFormData,MutationObserver:TestMutationObserver,console,requestAnimationFrame:callback=>{frames.set(++frameSequence,callback);return frameSequence;},cancelAnimationFrame:id=>frames.delete(id)},{filename:'src/renderer/message-jobs.js'});
+  vm.runInNewContext(source,{window,document,crypto:{randomUUID:()=>`public-dialog-${++modalCount}`},Date,FormData:TestFormData,MutationObserver:TestMutationObserver,console,setTimeout:(callback,delay)=>{const id=++timerSequence;timers.set(id,{callback,delay});return id;},clearTimeout:id=>timers.delete(id),requestAnimationFrame:callback=>{frames.set(++frameSequence,callback);return frameSequence;},cancelAnimationFrame:id=>frames.delete(id)},{filename:'src/renderer/message-jobs.js'});
   const paint=()=>{for(const [id,callback]of [...frames]){frames.delete(id);callback();}};
   const progress=(value,{paint:draw=true,listener=0}={})=>{
     let delta=value;
@@ -85,7 +85,7 @@ function harness({invoke=async action=>action==='messageTargets'?targets():empty
   const open=(id,extra={})=>window.FreeMessageJobs.open({account:account(id),accounts:[account(id)],kind:'broadcast',invoke:async(action,input)=>{calls.push({action,input});if(action==='getMessageJobs'&&input?.subscriptionId)subscriptionId=input.subscriptionId;const result=await invoke(action,input);if(action==='getMessageJobs'){knownIds=new Set(result.jobs.map(job=>job.id));return {...structuredClone(result),revision:result.revision??revision,...(input?.subscriptionId?{subscriptionId:input.subscriptionId}:{})};}return result;},showModal:async(title,content)=>{if(!acceptModal)return false;replace(content,{loading:true});return true;},escapeHTML:value=>String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char])),toast:value=>toasts.push(value),...extra});
   const row=id=>current.nodes.get('#message-jobs-list').children.find(value=>value.dataset.jobRecord===id);
   const expand=id=>{const details=row(id).details;details.open=true;details.ontoggle();};
-  return {calls,queries,roots,modal,subscriptions,toasts,unsubscribed,frames,paint,progress,open,replace,document,row,expand,field:name=>current.nodes.get('#message-job-form').elements.namedItem(name),action:(command,id)=>current.actions.find(value=>value.dataset.jobCommand===command&&(!id||value.dataset.jobId===id)),get current(){return current;},get queryCount(){return queryCount;},get subscriptionId(){return subscriptionId;},window};
+  return {calls,queries,roots,modal,subscriptions,toasts,unsubscribed,frames,timers,runTimer:async()=>{const first=timers.entries().next().value;if(first){timers.delete(first[0]);await first[1].callback();}},paint,progress,open,replace,document,row,expand,field:name=>current.nodes.get('#message-job-form').elements.namedItem(name),action:(command,id)=>current.actions.find(value=>value.dataset.jobCommand===command&&(!id||value.dataset.jobId===id)),get current(){return current;},get queryCount(){return queryCount;},get subscriptionId(){return subscriptionId;},window};
 }
 
 test('showModal 拒绝后不读取IPC、不访问或改写现有DOM、不取消其他订阅',async()=>{
@@ -131,16 +131,83 @@ test('旧弹窗请求失败只终止旧请求，不把错误写入后打开的B�
 });
 
 test('仍属当前弹窗的加载失败明确显示错误，不伪造对象或保存成功',async()=>{
-  const ui=harness({invoke:async()=>{throw new Error('public fixture load failed');}});
+  const ui=harness({invoke:async action=>{if(action==='messageTargets')throw new Error('public fixture load failed');return emptySnapshot();}});
   await ui.open('A');
-  assert.equal(ui.current.textContent,'public fixture load failed');assert.deepEqual(ui.current.writes,[]);
-  assert.equal(ui.calls.length,1);assert.equal(ui.subscriptions.length,0);assert.deepEqual(ui.toasts,[]);
+  assert.match(ui.current.nodes.get('#job-target-state').textContent,/读取失败.*public fixture load failed/);assert.ok(ui.current.nodes.get('#job-target-refresh'));assert.equal(ui.current.targetInputs.length,0);
+  assert.equal(ui.calls.length,2);assert.equal(ui.subscriptions.length,1);assert.deepEqual(ui.toasts,[]);assert.equal(ui.timers.size,0);
 });
 
 const savedJob=(extra={})=>({id:'public-job',accountId:'B',platform:'whatsapp',ownerId:'public-owner-B',kind:'cron',title:'Public scheduled job',status:'paused',execTime:new Date(2030,0,2,9,35).getTime(),outTime:new Date(2030,0,2,11,45,12,345).getTime(),specifiedDate:'2030-01-02',hours:9,minutes:35,stepMin:5,stepMax:15,sendType:'scheduled',dailySend:'everyDay',messageList:['Public first message','Public second message'],mediaList:[],members:[{uid:'loaded-peer',status:'waiting'},{uid:'manual-peer',status:'waiting'}],...extra});
 const jobSnapshot=jobs=>({runtime:{halted:false,activeAccountIds:[]},jobs});
 const originalTargets=id=>({ready:true,ownerId:'public-owner-'+id,targets:[{uid:'loaded-peer',name:'Public peer',kind:'contact'}]});
 const submit=ui=>{const form=ui.current.nodes.get('#message-job-form');return form.onsubmit({currentTarget:form,preventDefault(){}});};
+
+const groupTargets=(items,extra={})=>({ready:true,targetState:'ready',ownerId:'public-owner-A',targets:items.map(([uid,name,selectable=true])=>({uid,name,kind:'group',selectable,...(!selectable?{reasonCode:'target-send-forbidden'}:{})})),...extra});
+const refreshTargets=ui=>ui.current.nodes.get('#job-target-refresh').onclick();
+
+test('群列表同步未完有限补读，群稍后出现时更新且不丢输入草稿',async()=>{
+  let snapshot=groupTargets([],{ready:false,targetState:'loading',code:'session-not-synchronized'});
+  const ui=harness({invoke:async action=>action==='messageTargets'?snapshot:emptySnapshot()});await ui.open('A');
+  ui.field('title').value='Public retained draft';assert.match(ui.current.nodes.get('#job-target-state').textContent,/正在加载/);assert.equal(ui.timers.size,1);
+  snapshot=groupTargets([['100@g.us','Public late group']]);await ui.runTimer();
+  assert.match(ui.current.nodes.get('[data-target-kind="group"]').innerHTML,/Public late group/);assert.equal(ui.field('title').value,'Public retained draft');assert.equal(ui.timers.size,0);
+  assert.deepEqual(ui.calls.filter(value=>value.action==='messageTargets').map(value=>value.input.ownerId),[undefined,'public-owner-A']);assert.ok(!ui.calls.some(value=>/save|Action/.test(value.action)));
+});
+
+test('群列表补读最多三次，只在同步或资料未就绪时执行，关闭立即清理',async()=>{
+  const pending=groupTargets([],{ready:false,targetState:'loading',code:'session-not-synchronized'}),ui=harness({invoke:async action=>action==='messageTargets'?pending:emptySnapshot()});await ui.open('A');
+  for(const delay of [1000,2000,4000]){assert.equal([...ui.timers.values()][0].delay,delay);await ui.runTimer();}
+  assert.equal(ui.calls.filter(value=>value.action==='messageTargets').length,4);assert.equal(ui.timers.size,0);assert.match(ui.current.nodes.get('#job-target-state').textContent,/稍后点击刷新/);
+  await refreshTargets(ui);assert.equal(ui.timers.size,1);ui.modal.close();assert.equal(ui.timers.size,0);
+});
+
+test('刷新按群ID保留选择，同名和重排不换群，保存携带原列表账号身份',async()=>{
+  let snapshot=groupTargets([['100@g.us','Same name'],['200@g.us','Same name']]);
+  const ui=harness({invoke:async action=>action==='messageTargets'?snapshot:emptySnapshot()});await ui.open('A');ui.current.targetInputs.find(value=>value.value==='200@g.us').checked=true;
+  snapshot=groupTargets([['200@g.us','Renamed selected group'],['300@g.us','Same name'],['100@g.us','Same name']]);await refreshTargets(ui);
+  assert.deepEqual(ui.current.targetInputs.filter(value=>value.checked).map(value=>value.value),['200@g.us']);
+  ui.current.nodes.get('#job-message-list').children[0].children[0].value='Public exact group message';await submit(ui);
+  const saved=ui.calls.find(value=>value.action==='saveMessageJob');assert.deepEqual([...saved.input.targets],['200@g.us']);assert.deepEqual({...saved.input.targetSource},{accountId:'A',ownerId:'public-owner-A'});
+});
+
+test('群列表移除已选群时保留不可发送行并阻止保存，不能偷偷删选中或替换目标',async()=>{
+  let snapshot=groupTargets([['100@g.us','Public selected group']]);const ui=harness({invoke:async action=>action==='messageTargets'?snapshot:emptySnapshot()});await ui.open('A');ui.current.targetInputs[0].checked=true;
+  snapshot=groupTargets([['200@g.us','Public different group']]);await refreshTargets(ui);const selected=ui.current.targetInputs.find(value=>value.value==='100@g.us');assert.equal(selected.checked,true);assert.equal(selected.disabled,false);
+  ui.current.nodes.get('#job-message-list').children[0].children[0].value='Public preserve target';await submit(ui);assert.ok(!ui.calls.some(value=>value.action==='saveMessageJob'));assert.match(ui.current.nodes.get('#modal-error').textContent,/不可发送.*100@g.us/);selected.checked=false;selected.onchange();assert.equal(selected.disabled,true);ui.current.targetInputs.find(value=>value.value==='200@g.us').checked=true;await submit(ui);assert.deepEqual([...ui.calls.find(value=>value.action==='saveMessageJob').input.targets],['200@g.us']);
+});
+
+test('刷新失败保留群和选择，明确报错且不把旧选择当作新验证成功',async()=>{
+  let fail=false;const ui=harness({invoke:async action=>{if(action==='messageTargets'){if(fail)throw Error('Public target refresh error');return groupTargets([['100@g.us','Public retained group']]);}return emptySnapshot();}});await ui.open('A');ui.current.targetInputs[0].checked=true;fail=true;await refreshTargets(ui);
+  assert.equal(ui.current.targetInputs[0].checked,true);assert.equal(ui.current.targetInputs[0].disabled,false);assert.match(ui.current.nodes.get('#job-target-state').textContent,/读取失败.*Public target refresh error/);assert.equal(ui.timers.size,0);
+  fail=false;await refreshTargets(ui);assert.equal(ui.current.targetInputs[0].checked,true);assert.equal(ui.current.targetInputs[0].disabled,false);
+});
+
+test('部分对象失败或资料未就绪不妨碍已核对的群；全选跳过禁止发送项',async()=>{
+  for(const extra of [{targetState:'loading',code:'target-details-pending'},{targetState:'error',code:'target-read-failed',failedCount:1}]){
+    const ui=harness({invoke:async action=>action==='messageTargets'?groupTargets([['100@g.us','Public ready group'],['200@g.us','Public unavailable',false]],extra):emptySnapshot()});await ui.open('A');
+    const all=ui.current.allTargets.find(value=>value.dataset.allTargets==='group');all.checked=true;all.onchange();assert.deepEqual(ui.current.targetInputs.filter(value=>value.checked).map(value=>value.value),['100@g.us']);assert.equal(ui.current.targetInputs[0].disabled,false);assert.equal(ui.current.targetInputs[1].disabled,true);ui.modal.close();
+  }
+});
+
+test('群列表刷新迟到不覆盖新弹窗，换登录身份的结果不能替换旧列表',async()=>{
+  const gate=deferred();let reads=0;const ui=harness({invoke:async(action,input)=>action==='messageTargets'?(input.accountId==='A'&&++reads>1?gate.promise:groupTargets([[input.accountId==='A'?'100@g.us':'200@g.us','Public '+input.accountId]])):emptySnapshot()});await ui.open('A');const pending=refreshTargets(ui);await flush();await ui.open('B');const current=ui.current;gate.resolve(groupTargets([['999@g.us','Public stale group']]));await pending;assert.equal(ui.current,current);assert.doesNotMatch(current.innerHTML,/Public stale group/);
+  let changed=false;const next=harness({invoke:async action=>action==='messageTargets'?groupTargets([['100@g.us','Public original']],{ownerId:changed?'public-new-owner':'public-owner-A'}):emptySnapshot()});await next.open('A');next.current.targetInputs[0].checked=true;changed=true;await refreshTargets(next);assert.match(next.current.nodes.get('#job-target-state').textContent,/登录账号已变化/);assert.equal(next.current.targetInputs[0].disabled,false);assert.equal(next.current.targetInputs[0].checked,true);next.current.targetInputs[0].checked=false;next.current.targetInputs[0].onchange();assert.equal(next.current.targetInputs[0].disabled,true);
+});
+
+test('任务进度刷新不重复扫描大型群列表或发起对象读取',async()=>{
+  let reads=0;const snapshot=groupTargets(Array.from({length:2000},(_,i)=>[(10000+i)+'@g.us','Public group '+i]));for(const item of snapshot.targets){const kind=item.kind;Object.defineProperty(item,'kind',{get(){reads++;return kind;}});}
+  const ui=harness({invoke:async action=>action==='messageTargets'?snapshot:emptySnapshot()});await ui.open('A');reads=0;
+  for(let i=0;i<20;i++)ui.progress({jobs:[],runtime:{halted:false,activeAccountIds:[]}});
+  assert.equal(reads,0);assert.equal(ui.calls.filter(value=>value.action==='messageTargets').length,1);assert.equal(ui.timers.size,0);
+});
+
+test('群列表补读遇到保存中的短暂占用会在保存结束后恢复，仍有次数上限',async()=>{
+  const gate=deferred();let current=groupTargets([['100@g.us','Public ready group']],{targetState:'loading',code:'target-details-pending'});
+  const ui=harness({invoke:async action=>action==='messageTargets'?current:action==='saveMessageJob'?gate.promise:emptySnapshot()});await ui.open('A');ui.current.targetInputs[0].checked=true;ui.current.nodes.get('#job-message-list').children[0].children[0].value='Public selected group';
+  const saving=submit(ui);await flush();await ui.runTimer();assert.equal(ui.calls.filter(value=>value.action==='messageTargets').length,1);assert.equal(ui.timers.size,0);
+  gate.resolve(savedJob({accountId:'A',ownerId:'public-owner-A'}));await saving;assert.equal(ui.timers.size,1);
+  current=groupTargets([['100@g.us','Public ready group'],['200@g.us','Public loaded later']]);await ui.runTimer();assert.equal(ui.calls.filter(value=>value.action==='messageTargets').length,2);assert.equal(ui.current.targetInputs.length,2);assert.equal(ui.timers.size,0);
+});
 
 test('定时任务编辑重读原账号/owner并回填目标、全部消息和毫秒计划，保存固定原账号且仍暂停',async()=>{
   const original=savedJob({mediaList:[{path:'public-fixture.png',type:'image'}]}),snapshot=jobSnapshot([original]);
@@ -253,6 +320,26 @@ test('同一原任务媒体区追加图片和视频、保持顺序、取消选�
   assert.equal(ui.calls.filter(value=>value.action==='openTaskMediaDraft').length,1);assert.deepEqual(Object.keys(ui.calls.find(value=>value.action==='addTaskMedia').input),['draftId']);
   await removeMedia(ui,0).onclick();assert.deepEqual(mediaNames(ui),['Public clip.mp4']);assert.equal(ui.calls.find(value=>value.action==='removeTaskMedia').input.itemId,'public-item-first');assert.notEqual(ui.calls.find(value=>value.action==='removeTaskMedia').input.itemId,'first');
   assert.ok(!ui.current.innerHTML.includes('type="file"'),'Renderer must use the native picker instead of reading file paths');
+});
+
+test('媒体忙碌和保存失败只更新按钮状态，不重建原图片视频或打断预览',async()=>{
+  const pendingImport=deferred(),pendingSave=deferred(),selections=[mediaItem('first'),mediaItem('clip',{type:'video/mp4'}),pendingImport.promise];
+  const service=mediaService({choose:()=>selections.shift(),intercept:action=>action==='saveMessageJob'?pendingSave.promise:undefined}),ui=harness({invoke:service.invoke});
+  await ui.open('A');await mediaButton(ui).onclick();await mediaButton(ui).onclick();
+  const previews=mediaCards(ui).map(card=>card.children[0]);previews[1].currentTime=3;
+  const assertPreviews=disabled=>{
+    for(let index=0;index<previews.length;index++){
+      assert.equal(mediaCards(ui)[index].children[0],previews[index],'button-only state changes must not reload the preview');
+      assert.equal(removeMedia(ui,index).disabled,disabled);
+    }
+    assert.equal(previews[1].currentTime,3);assert.equal(mediaButton(ui).disabled,disabled);
+  };
+  const adding=mediaButton(ui).onclick();await flush();
+  try{assertPreviews(true);}finally{pendingImport.reject(new Error('Public import failure'));await adding;}
+  assertPreviews(false);assert.match(ui.current.nodes.get('#modal-error').textContent,/Public import failure|媒体文件导入失败/);
+  ui.field('manualInput').value='public-peer';const saving=submit(ui);await flush();
+  try{assertPreviews(true);}finally{pendingSave.reject(new Error('Public save failure'));await saving;}
+  assertPreviews(false);assert.match(ui.current.nodes.get('#modal-error').textContent,/Public save failure/);
 });
 
 test('媒体-only可经单实例/多实例保存，payload只传草稿ID，caption原文保留且保存即释放草稿',async()=>{
@@ -488,17 +575,17 @@ test('按钮合同：waiting不重复继续，暂停态不再暂停，结束/停
   });
 });
 
-test('按钮合同：其他任务的未明/活动提交允许显式加入等待队列，自己未明/提交中仍不可开始',async t=>{
+test('按钮合同：历史未明不阻塞其他任务，活动提交须排队，只有未明或提交中的本任务不能盲重发',async t=>{
   for(const kind of ['other-uncertain','other-active','own-uncertain','own-sending','own-uncertain-active','other-account'])await t.test(kind,async()=>{
     const own=kind.startsWith('own-'),sending=kind==='own-sending',job=savedJob({status:'paused',members:[{uid:'public-own-member',status:own?(sending?'sending':'uncertain'):'waiting',submitted:own?null:false}]}),blocking=savedJob({id:'public-blocker',title:'Public unresolved blocker',accountId:kind==='other-account'?'C':'B',status:kind==='other-active'?'waitSending':'blocked',members:[{uid:'public-blocker-member',status:kind==='other-active'?'sending':'uncertain',submitted:null}]}),snapshot=jobSnapshot([job,...(own?[]:[blocking])]);
     if(['other-active','own-sending','own-uncertain-active'].includes(kind))snapshot.runtime.activeAccountIds=['B'];if(kind==='other-account')snapshot.runtime.activeAccountIds=['C'];
     const ui=harness({invoke:async(action,input)=>{if(action==='messageTargets')return targets();if(action==='messageJobAction'){assert.equal(input.id,job.id);assert.equal(input.command,'start');job.status='waiting';return job;}return snapshot;}});await ui.open('A',{accounts:[account('A'),account('B'),account('C')]});
     if(own){assert.equal(allowedAction(ui,'start')||allowedAction(ui,'resume'),false,'a task with its own unresolved or in-flight member must not restart');assert.match(actionFeedback(ui),sending?/提交|等待|尚未结束/:/未明|核对|确认提交/);if(snapshot.runtime.activeAccountIds.length){assert.equal(allowedAction(ui,'remove'),false);ui.expand(job.id);for(const select of ui.current.resolutions)assert.equal(select.disabled,true,'active native submission cannot be overridden by result confirmation');}assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);return;}
     assert.ok(allowedAction(ui,'start'),'another task can block dispatch without cancelling this task’s authorization to queue');const button=ui.action('start');
-    if(kind==='other-account')assert.doesNotMatch(button.textContent,/加入等待队列/,'another account does not require queue-specific authorization');
-    else{assert.match(button.textContent,/加入等待队列/,'the control must honestly say this authorizes queueing, not immediate sending');assert.match(actionFeedback(ui),/同账号/);assert.match(actionFeedback(ui),kind==='other-uncertain'?/未明|核对/:/执行|提交|处理|正在/);if(kind==='other-uncertain')assert.match(actionFeedback(ui),/Public unresolved blocker/);}
+    if(kind==='other-account'||kind==='other-uncertain'){assert.equal(button.textContent,'开始','settled unknown results and other accounts do not hold this account’s execution lock');assert.doesNotMatch(actionFeedback(ui),/Public unresolved blocker|未明|核对/);}
+    else{assert.match(button.textContent,/加入等待队列/,'the control must honestly say this authorizes queueing, not immediate sending');assert.match(actionFeedback(ui),/同账号/);assert.match(actionFeedback(ui),/执行|提交|处理|正在/);}
     await button.onclick();const actions=ui.calls.filter(call=>call.action==='messageJobAction');assert.equal(actions.length,1);assert.equal(actions[0].input.command,'start');assert.equal(actions[0].input.id,job.id);assert.equal(job.status,'waiting');assert.equal(ui.action('start'),undefined);assert.equal(ui.action('resume'),undefined);assert.match(actionFeedback(ui),/等待|排队/,'waiting is an authorized scheduler state, not a native send result');
-    if(kind==='other-uncertain'){assert.match(actionFeedback(ui),/未明|核对/);assert.equal(blocking.members[0].status,'uncertain','queueing cannot resolve or resend the blocking task');}if(kind==='other-active')assert.match(actionFeedback(ui),/同账号.*提交|排队|等待/);
+    if(kind==='other-uncertain'){assert.doesNotMatch(actionFeedback(ui),/Public unresolved blocker|未明|核对/);assert.equal(blocking.members[0].status,'uncertain','starting another task cannot resolve or resend the unknown target');}if(kind==='other-active')assert.match(actionFeedback(ui),/同账号.*提交|排队|等待/);
   });
 });
 
@@ -547,10 +634,11 @@ test('任务行：命令成功后列表读取失败只读恢复，刷新成功�
 });
 
 test('同命令标签变化保留全部按钮、鼠标目标和删除确认，不能因排队文案改变重建动作区',async()=>{
-  const blocker=savedJob({id:'public-label-blocker',title:'Public label blocker',status:'blocked',members:[{uid:'public-old-uncertain',status:'uncertain',submitted:null}]}),candidate=savedJob({id:'public-label-candidate',status:'paused',members:[{uid:'public-new-waiting',status:'waiting',submitted:false}]});let snapshot=jobSnapshot([blocker,candidate]);
+  const blocker=savedJob({id:'public-label-blocker',title:'Public label blocker',status:'blocked',members:[{uid:'public-old-uncertain',status:'uncertain',submitted:null}]}),candidate=savedJob({id:'public-label-candidate',status:'paused',members:[{uid:'public-already-complete',status:'complete',submitted:true},{uid:'public-new-waiting',status:'waiting',submitted:false}]});let snapshot=jobSnapshot([blocker,candidate]);
   const ui=harness({invoke:async(action,input)=>{if(action==='messageTargets')return targets();if(action==='messageJobAction'){assert.equal(input.command,'remove');assert.equal(input.id,candidate.id);snapshot={...snapshot,jobs:snapshot.jobs.filter(job=>job.id!==candidate.id)};return {removed:true,id:candidate.id};}return snapshot;}});await ui.open('A',{accounts:[account('A'),account('B')]});
-  const row=ui.row(candidate.id),actions=row.querySelector('.message-job-actions'),buttons=new Map(ui.current.actions.filter(button=>button.dataset.jobId===candidate.id).map(button=>[button.dataset.jobCommand,button])),pressed=buttons.get('remove');assert.match(buttons.get('start').textContent,/加入等待队列/);await pressed.onclick();assert.equal(pressed.dataset.confirmed,'1');assert.match(pressed.textContent,/再次点击确认删除/);assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);
-  snapshot=structuredClone(snapshot);snapshot.jobs[0].status='paused';snapshot.jobs[0].members[0]={...snapshot.jobs[0].members[0],status:'complete',submitted:true};ui.progress(snapshot);
+  const row=ui.row(candidate.id),actions=row.querySelector('.message-job-actions'),buttons=new Map(ui.current.actions.filter(button=>button.dataset.jobId===candidate.id).map(button=>[button.dataset.jobCommand,button])),pressed=buttons.get('remove');assert.equal(buttons.get('start').textContent,'开始');await pressed.onclick();assert.equal(pressed.dataset.confirmed,'1');assert.match(pressed.textContent,/再次点击确认删除/);assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);
+  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[candidate.accountId];ui.progress(snapshot);assert.equal(buttons.get('start').textContent,'加入等待队列');assert.equal(pressed.disabled,true);assert.equal(pressed.dataset.confirmed,'1');
+  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[];snapshot.jobs[0].status='paused';snapshot.jobs[0].members[0]={...snapshot.jobs[0].members[0],status:'complete',submitted:true};ui.progress(snapshot);
   const current=new Map(ui.current.actions.filter(button=>button.dataset.jobId===candidate.id).map(button=>[button.dataset.jobCommand,button]));assert.deepEqual([...current.keys()],[...buttons.keys()],'the legal commands are unchanged; only the start label changed');assert.equal(ui.row(candidate.id),row);assert.equal(row.querySelector('.message-job-actions'),actions);assert.ok([...buttons].every(([command,button])=>current.get(command)===button),'label-only changes must keep every existing command node, including a pressed mouse target');assert.equal(current.get('remove'),pressed);assert.equal(pressed.dataset.confirmed,'1');assert.match(pressed.textContent,/再次点击确认删除/,'a label refresh must preserve the outstanding deletion confirmation');assert.equal(current.get('start').textContent,'开始');await pressed.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction'&&call.input.command==='remove').length,1,'the second explicit click completes the existing confirmation without a third click');
 });
 
@@ -559,6 +647,46 @@ test('本任务未明优先于同账号其他blocker，数组顺序不能让不�
     const other=savedJob({id:'public-other-uncertain',title:'Public other unresolved task',status:'blocked',members:[{uid:'public-other-member',status:'uncertain',submitted:null}]}),own=savedJob({id:'public-own-uncertain',status,members:[{uid:'public-own-member',status:'uncertain',submitted:null}]}),snapshot=jobSnapshot(ownFirst?[own,other]:[other,own]),ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A',{accounts:[account('A'),account('B')]});
     assert.equal(allowedAction(ui,'start',own.id)||allowedAction(ui,'resume',own.id),false,'own unresolved results always block reauthorization');const feedback=actionFeedback(ui,own.id);assert.match(feedback,/有提交结果未明的对象|本任务.*未明/,'the row must first explain its own unresolved result');assert.doesNotMatch(feedback,/可加入等待队列/,'an own-uncertain task cannot claim that queue authorization is available');assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);
   });
+});
+
+test('结果未明与未提交对象并存时可显式继续其余对象，未明项不被确认或重试',async t=>{
+  for(const status of ['paused','blocked'])for(const pending of ['none','own','other'])await t.test(status+'-'+pending,async()=>{
+    const job=savedJob({status,members:[{uid:'public-unknown',status:'uncertain',submitted:null,reasonCode:'execution-timeout',executionPhase:'native-submit'},{uid:'public-waiting',status:'waiting',submitted:false}]}),snapshot=jobSnapshot([job]);
+    if(pending!=='none'){snapshot.runtime.activeAccountIds=[job.accountId];snapshot.runtime.pendingJobIds=[pending==='own'?job.id:'public-other-task'];}
+    const ui=harness({invoke:async(action,input)=>action==='messageTargets'?targets():action==='getMessageJobs'?snapshot:input.command==='start'||input.command==='resume'?{...job,status:'waiting'}:{ok:true}});await ui.open('A');
+    const button=ui.action(status==='paused'?'start':'resume',job.id);assert.ok(button);assert.equal(button.disabled,pending==='own');assert.match(button.textContent,pending==='own'?/原提交尚未结束/:pending==='other'?/加入等待队列/:/其余对象/);
+    assert.match(actionFeedback(ui),pending==='own'?/本任务原提交尚未结束/:pending==='other'?/原生提交尚未结束/:/未明的对象会跳过/);ui.expand(job.id);assert.match(ui.row(job.id).textContent,/等待原站回执：本阶段等待超时/);assert.doesNotMatch(ui.row(job.id).textContent,/execution-timeout/);
+    assert.equal(ui.current.retries.length,0);assert.equal(ui.current.resolutions[0].disabled,pending!=='none');assert.ok(allowedAction(ui,'stop',job.id));if(status==='blocked')assert.ok(allowedAction(ui,'pause',job.id));
+    if(pending==='own'){assert.doesNotMatch(actionFeedback(ui),/可加入等待队列/);await button.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);return;}
+    await button.onclick();const actions=ui.calls.filter(call=>call.action==='messageJobAction');assert.equal(actions.length,1);assert.equal(actions[0].input.command,status==='paused'?'start':'resume');assert.equal(job.members[0].status,'uncertain');
+  });
+});
+
+test('同账号忙碌状态不变时，原调用归属变化也更新按钮，未绘制的锁进度不能被旧按钮越过',async()=>{
+  const job=savedJob({status:'blocked',members:[{uid:'public-unknown',status:'uncertain',submitted:null},{uid:'public-waiting',status:'waiting',submitted:false}]}),snapshot=jobSnapshot([job]);
+  snapshot.runtime.activeAccountIds=[job.accountId];snapshot.runtime.pendingJobIds=['public-other-task'];
+  const ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A');
+  const row=ui.row(job.id),button=ui.action('resume',job.id);assert.equal(button.textContent,'加入等待队列');assert.equal(button.disabled,false);
+  const progress=(revision,pendingJobIds)=>({subscriptionId:ui.subscriptionId,revision,jobs:[],removed:[],runtime:{halted:false,activeAccountIds:[job.accountId],pendingJobIds}});
+  ui.progress(progress(1,[job.id]));assert.equal(ui.row(job.id),row);assert.equal(ui.action('resume',job.id),button);assert.equal(button.textContent,'原提交尚未结束');assert.equal(button.disabled,true);assert.doesNotMatch(actionFeedback(ui),/可加入等待队列/);assert.ok(allowedAction(ui,'pause',job.id));assert.ok(allowedAction(ui,'stop',job.id));
+  ui.progress(progress(2,['public-other-task']));assert.equal(button.textContent,'加入等待队列');assert.equal(button.disabled,false);
+  ui.progress(progress(3,[job.id]),{paint:false});assert.equal(button.disabled,false,'the previous painted button is still visible before the next frame');
+  await button.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0,'latest runtime ownership must be checked before mutation');assert.match(ui.current.nodes.get('#modal-error').textContent,/本任务原提交尚未结束/);assert.equal(button.disabled,true);
+});
+
+test('部分附件已提交且剩余明确未提交，只提供续发剩余附件，保留原逐项回执',async()=>{
+  const mediaList=[mediaItem('first'),mediaItem('second'),mediaItem('third')],mediaResults=[{index:0,assetId:mediaList[0].assetId,status:'submitted',messageId:'public-native-ack'},{index:1,assetId:mediaList[1].assetId,status:'not-submitted'}];
+  const member={uid:'public-partial',status:'fail',submitted:null,reasonCode:'native-media-preparation-failed',mediaResults},job=savedJob({status:'complete',mediaList,members:[member]}),snapshot=jobSnapshot([job]);
+  const ui=harness({invoke:async(action,input)=>action==='messageTargets'?targets():action==='getMessageJobs'?snapshot:input.command==='retryFailed'?{...job,status:'paused',members:[{...member,status:'waiting'}]}:{ok:true}});await ui.open('A');ui.expand(job.id);
+  const text=ui.row(job.id).textContent;assert.match(text,/部分附件未提交/);assert.doesNotMatch(text,/失败，未提交/);assert.match(text,/first\.png · 原站已确认提交/);assert.match(text,/second\.png · 明确未提交/);assert.match(text,/已提交附件会保留，不会整批重发/);
+  assert.equal(ui.current.retries.length,1);assert.equal(ui.current.retries[0].textContent,'重试剩余附件');await ui.current.retries[0].onclick();
+  const actions=ui.calls.filter(call=>call.action==='messageJobAction');assert.equal(actions.length,1);assert.deepEqual(structuredClone(actions[0].input),{command:'retryFailed',id:job.id,uid:member.uid});assert.deepEqual(member.mediaResults,mediaResults);
+});
+
+test('部分附件含未明回执或原调用尚未结束时，不提供剩余附件重试；旧按钮也不能越过新锁',async()=>{
+  const mediaList=[mediaItem('first'),mediaItem('second')],member={uid:'public-partial',status:'fail',submitted:null,mediaResults:[{index:0,assetId:mediaList[0].assetId,status:'submitted',messageId:'public-native-ack'}]},job=savedJob({status:'complete',mediaList,members:[member]}),snapshot=jobSnapshot([job]),ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A');ui.expand(job.id);const old=ui.current.retries[0];assert.ok(old);
+  const locked=structuredClone(snapshot);locked.runtime.activeAccountIds=[job.accountId];ui.progress(locked);assert.equal(ui.current.retries.length,0);await old.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);assert.match(ui.current.nodes.get('#modal-error').textContent,/仅明确未提交/);
+  const unknown=structuredClone(snapshot);unknown.jobs[0].members[0].mediaResults.push({index:1,assetId:mediaList[1].assetId,status:'uncertain'});ui.progress(unknown);assert.equal(ui.current.retries.length,0);assert.match(ui.row(job.id).textContent,/second\.png · 提交结果未明/);
 });
 
 test('打开前先接进度，慢完整快照只回放更新revision，同token旧delta和其他工具delta不能倒退',async()=>{
@@ -592,11 +720,11 @@ test('原生按钮点击前即合并delta事实，旧合法外观不能发出已
   assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);assert.match(ui.current.nodes.get('#modal-error').textContent,/任务状态已变化/);assert.equal(ui.action('pause'),undefined);
 });
 
-test('未变化的大任务不重新扫描成员，关联账号blocker变化仍刷新原按钮文案',async()=>{
+test('未变化的大任务不重新扫描成员，原生执行锁变化仍刷新原按钮文案',async()=>{
   const large=savedJob({id:'public-cached-large',accountId:'C',status:'waiting'}),blocker=savedJob({id:'public-cached-blocker',accountId:'B',status:'blocked',members:[{uid:'public-uncertain',status:'uncertain'}]}),candidate=savedJob({id:'public-cached-candidate',accountId:'B',status:'paused'}),ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([large,blocker,candidate])});
   await ui.open('A');let reads=0;
   const measured={...large,members:Array.from({length:1000},(_,index)=>({uid:'public-counted-'+index,get status(){reads++;return 'waiting';}}))};
-  ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:1,jobs:[measured],removed:[],runtime:{halted:false,activeAccountIds:[]}});ui.paint();const measuredReads=reads,button=ui.action('start',candidate.id);assert.match(button.textContent,/加入等待队列/);
+  ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:1,jobs:[measured],removed:[],runtime:{halted:false,activeAccountIds:['B']}});ui.paint();const measuredReads=reads,button=ui.action('start',candidate.id);assert.match(button.textContent,/加入等待队列/);
   ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:2,jobs:[{...blocker,status:'paused',members:[{uid:'public-uncertain',status:'complete',submitted:true}]}],removed:[],runtime:{halted:false,activeAccountIds:[]}});ui.paint();
   assert.equal(reads,measuredReads,'unchanged task members are neither rescanned nor rendered');assert.equal(ui.action('start',candidate.id),button);assert.equal(button.textContent,'开始');
 });

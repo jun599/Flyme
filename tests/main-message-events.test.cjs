@@ -34,16 +34,17 @@ test('智能回复上下文未就绪诊断用固定短码落盘，公开错误�
 });
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 
-function clipboardPermissionHarness(){
-  const id='public-copy',flags={focused:true,windowFocused:true,visible:true,minimized:false,destroyed:false},listeners={},account={id,platform:'whatsapp',isOff:false};let clock=1000,check,request;
+function clipboardPermissionHarness(platform='whatsapp'){
+  const id='public-copy',flags={focused:true,windowFocused:true,visible:true,minimized:false,destroyed:false},listeners={},account={id,platform,isOff:false};let clock=1000,check,request;
   const contents={isDestroyed:()=>flags.destroyed,getURL:()=> 'https://web.whatsapp.com/public-chat',isFocused:()=>flags.focused,on:(name,callback)=>{listeners[name]=callback;}};
   const record={id,view:{webContents:contents}},scope={id,record,contents,account,activationTicket:0,views:new Map([[id,record]]),currentView:record,shown:true,quitting:false,store:{state:{selectedId:id,accounts:[account],settings:{messageNotice:'background'}}},performance:{now:()=>clock},
     win:{isDestroyed:()=>false,isVisible:()=>flags.visible,isMinimized:()=>flags.minimized,isFocused:()=>flags.windowFocused},
     ses:{setPermissionCheckHandler:callback=>{check=callback;},setPermissionRequestHandler:callback=>{request=callback;}},
-    permissionScope:require('../src/permissions.cjs').permissionScope,clipboardWriteScope:require('../src/permissions.cjs').clipboardWriteScope,
+    clipboardWriteScope:require('../src/permissions.cjs').clipboardWriteScope,reportView:()=>{},
     beginNativeModal:()=>assert.fail('Clipboard copying must not open media/notification prompt'),dialog:{}};
-  const p0=source.indexOf('  const grants=new Set();'),p1=source.indexOf("  // Free's standard web guests",p0),g0=source.indexOf('  const armClipboardWrite='),g1=source.indexOf("  contents.on('will-navigate'",g0),f0=source.indexOf('function isForegroundView('),f1=source.indexOf('function clearForegroundMessages(',f0);
-  assert.ok(p0>0&&p1>p0&&g0>0&&g1>g0&&f0>0&&f1>f0);vm.runInNewContext(source.slice(f0,f1)+source.slice(p0,p1)+source.slice(g0,g1)+'\nglobalThis.advanceClipboardNavigation=()=>{navigationEpoch++;};globalThis.clipboardGrants=()=>grants.size;',scope);
+  record.permissions=new(require('../src/permissions.cjs').ViewPermissions)(contents,()=>!scope.quitting&&scope.views.get(id)===record&&scope.store.state.accounts.some(account=>account.id===id&&!account.isOff),platform);
+  const p0=source.indexOf('  let navigationEpoch=0,clipboardWriteGesture=null;'),p1=source.indexOf("  // Free's standard web guests",p0),g0=source.indexOf('  const armClipboardWrite='),g1=source.indexOf("  contents.on('will-navigate'",g0),f0=source.indexOf('function isForegroundView('),f1=source.indexOf('function clearForegroundMessages(',f0);
+  assert.ok(p0>0&&p1>p0&&g0>0&&g1>g0&&f0>0&&f1>f0);vm.runInNewContext(source.slice(f0,f1)+source.slice(p0,p1)+source.slice(g0,g1)+'\nglobalThis.advanceClipboardNavigation=()=>{navigationEpoch++;};globalThis.clipboardGrants=()=>record.permissions.grants.size;',scope);
   return{scope,flags,account,listeners,contents,record,setClock:value=>{clock=value;},gesture:()=>listeners['before-mouse-event']({},{type:'mouseUp',button:'left'}),request:(permission='clipboard-sanitized-write',details={isMainFrame:true,requestingUrl:contents.getURL()})=>new Promise(resolve=>request(contents,permission,resolve,details)),check:(permission='clipboard-sanitized-write')=>check(contents,permission,'https://web.whatsapp.com/',{isMainFrame:true,requestingUrl:contents.getURL()})};
 }
 
@@ -55,6 +56,34 @@ test('通知关闭后check和request均拒绝，包括本会话已有授权且�
   const h=clipboardPermissionHarness();let prompts=0;h.scope.beginNativeModal=()=>()=>{};h.scope.dialog.showMessageBox=async()=>{prompts++;return{response:1};};
   assert.equal(h.check('notifications'),false);assert.equal(await h.request('notifications'),true);assert.equal(h.check('notifications'),true);assert.equal(prompts,1);
   h.scope.store.state.settings.messageNotice='off';assert.equal(h.check('notifications'),false);assert.equal(await h.request('notifications'),false);assert.equal(prompts,1);
+});
+
+test('媒体提示只描述已校验能力，系统拒绝和读取失败明确报告且不写授权',async()=>{
+  const h=clipboardPermissionHarness('custom'),prompts=[],failures=[];h.scope.beginNativeModal=()=>()=>{};
+  h.scope.systemPreferences={getMediaAccessStatus:()=> 'granted'};
+  h.scope.microphoneSystemMessage=require('../src/permissions.cjs').microphoneSystemMessage;
+  h.scope.reportView=(_record,value)=>{if(value?.error)failures.push(value.error);};
+  h.scope.dialog.showMessageBox=async(_window,value)=>{prompts.push(value.message);return {response:1};};
+  assert.equal(await h.request('media',{isMainFrame:true,mediaType:'audio'}),true);
+  assert.match(prompts[0],/请求麦克风权限/);assert.doesNotMatch(prompts[0],/摄像头/);
+  h.record.permissions.clear();h.scope.systemPreferences.getMediaAccessStatus=()=> 'denied';
+  assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio']}),false);
+  assert.equal(h.record.permissions.microphone().allowed,false);assert.match(failures.at(-1),/Windows 已阻止/);assert.equal(prompts.length,1);
+  h.scope.systemPreferences.getMediaAccessStatus=()=>{throw Error('public permission read failure');};
+  assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio']}),false);
+  assert.match(failures.at(-1),/public permission read failure/);assert.equal(prompts.length,1);
+});
+
+test('官方账号原生音频请求无需弹窗，视频组合只询问摄像头，明确停用后仍须恢复',async()=>{
+  const h=clipboardPermissionHarness(),prompts=[];h.scope.beginNativeModal=()=>()=>{};
+  h.scope.systemPreferences={getMediaAccessStatus:()=> 'granted'};h.scope.microphoneSystemMessage=require('../src/permissions.cjs').microphoneSystemMessage;
+  h.scope.dialog.showMessageBox=async(_window,value)=>{prompts.push(value.message);return {response:0};};
+  assert.equal(h.record.permissions.microphone().allowed,true);
+  assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio']}),true);assert.equal(prompts.length,0);
+  assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio','video']}),false);assert.match(prompts[0],/请求摄像头权限/);assert.doesNotMatch(prompts[0],/麦克风/);
+  assert.equal(h.record.permissions.microphone().allowed,true);h.record.permissions.revokeMicrophone();
+  assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio']}),false);assert.match(prompts[1],/请求麦克风权限/);
+  h.scope.quitting=true;assert.equal(await h.request('media',{isMainFrame:true,mediaTypes:['audio']}),false);
 });
 
 test('剪贴板写入拒绝后台/非当前账号/旧view/失焦/跨来源/frame/关闭/刷新和过期输入',async()=>{
@@ -354,6 +383,7 @@ test('代理配置失败销毁半建view而保留错误，不破坏后来替换�
     const replacement={id:'fixture',view:{webContents:{isDestroyed:()=>false,close:()=>closed.push('replacement')}}};
     const account={id:'fixture',proxy:{enabled:false}},ses={setPermissionCheckHandler(){},setPermissionRequestHandler(){}};
     const scope={PLATFORMS:require('../src/core.cjs').PLATFORMS,quitting:false,win:{isDestroyed:()=>false},views,viewPromises,viewOperations:new Map(),nativeUnread:new Map(),viewCreationErrors:new Map(),backgroundViews:null,reportView(){},dismissMessageNotice(){},currentView:null,chatBridge:{drop(){}},contactBridge:{register(){}},activityBridge:null,voiceBridge:null,messageJobs:null,mediaLocalSync:null,telegramLocalization:null,contactExportBridge:{register(){}},proxyRouter:{release:async value=>released.push(value)},session:{fromPartition:()=>ses},accountById:()=>account,store:{state:{settings:{spellcheck:false}}},path:require('node:path'),__dirname:'fixture-src',detachView(){},
+      ViewPermissions:require('../src/permissions.cjs').ViewPermissions,
       WebContentsView:class{constructor(){this.webContents={once(){},isDestroyed:()=>false,close:()=>closed.push('failed')};}},
       configureProxy:async()=>{if(replaced)views.set(account.id,replacement);throw new Error('fixture proxy configuration failed');}
     };

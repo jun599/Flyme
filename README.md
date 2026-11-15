@@ -1,6 +1,6 @@
 # Flyme
 
-Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.37**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
+Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.41**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
 
 保留独立账号 session、自动翻译、原生输入框两步发送、独立翻译工具、消息级翻译／重试、联系人备注和本地群发任务。不搭建本软件配套后台，不包含原厂激活、计费、云同步或云更新。项目依据静态行为和功能规格重建，不是恢复出的原厂源码，也不宣称完整等价。
 
@@ -14,7 +14,7 @@ npm run prepare-runtime
 npm start
 ```
 
-运行时准备脚本复用已有的 Electron 官方 Windows x64 ZIP 缓存；没有缓存时，先取得官方 ZIP，再通过 `ELECTRON_ZIP` 指定其绝对路径。仓库不包含 Electron 二进制或 node_modules。
+运行时准备脚本固定并校验 Electron 44.4.3 官方 Windows x64 ZIP 及展开文件哈希；没有缓存时，先取得官方 ZIP，再通过 `ELECTRON_ZIP` 指定其绝对路径。仓库不包含 Electron 二进制或 node_modules。
 
 程序默认使用项目下的 `data/`。调试或测试时，把 `FREE_REBUILD_DATA_DIR` 指向新建的隔离目录，不要重置真实数据。账号由使用者自行登录，第三方平台、Google 翻译及用户配置的 API 需要对应网络。
 
@@ -56,6 +56,8 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 本次更新
 
+0.1.41 同步已构建安装包的 101 份业务源码，包含 0.1.38–0.1.41 的群发/群目标处理、密集群来信刷新优化、焦点与顶部标签、九项代码审查修复，以及 OpenAI/Gemini 官方翻译、AI 助手和独立语音设置。官方账号麦克风默认允许，仍保留账号和来源校验，不自动录音。官方地址自动填写，模型可选，测试当前草稿再保存；Google 网页翻译独立保留。旧格式译文缓存首次升级可能不命中，新格式的相同配置缓存可复用。源码功能验收与本次打包的检查和边界见[0.1.41 交付说明](docs/installer-0.1.41-status.md)、[原生服务](docs/native-services-20261114.md)、[麦克风默认权限](docs/microphone-defaults-20261115.md)。真实 API、音频硬件、其他电脑及长期多账号运行不因隔离测试而视为已验收。
+
 0.1.37 将 Telegram Z/A 接口接入改为静态 AST 结构识别及共享模块加载，不再逐版补构建 hash 和导出别名；保留账号、会话、发送与沙箱校验。解析在 Worker 执行，相同 URL 合并并缓存；Acorn 依赖已锁定。本机指定私聊对象、消息元数据、当前官方接口和公开短句服务检查通过，安装包在项目外验证依赖闭包。未重新实测媒体发送、真人新来信或 50–60 个真实账号长期负载；未知接口结构仍需适配。[本版验收](docs/installer-0.1.37-status.md)、[技术对照](docs/telegram-module-discovery-20261112.md)。
 
 0.1.36 同步自已验收的本地安装包，包含 0.1.33–0.1.36 的智能回复、Google 有限重试、群翻译总开关、媒体发送、Telegram 对象/新来信/附言/语音接入以及用户主动触发的安装更新。当前 92 份业务源码逐项匹配冻结和安装载荷。真实 Telegram Z 公开短句及五条自发媒体检查通过；其他设备、K 实机和 50–60 个真实账号长期负载尚未验收，Windows 弹窗受本机系统设置阻塞。[本版验收与限制](docs/installer-0.1.36-status.md)、[当前功能对照](docs/free-flyme-comparison-current.md)。
@@ -86,7 +88,7 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 源码范围
 
-`src/` 为96份业务源码，与本地0.1.37交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
+`src/` 为101份业务源码，与本地0.1.41交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
 
 真实 data、登录目录、密钥、原安装包和分析捕获、构建产物、本机现场诊断脚本及真实服务器部署配置不在本仓库。部分历史文档中的 output/release/evidence 链接仅是本地证据索引，对应材料不随源码上传。
 

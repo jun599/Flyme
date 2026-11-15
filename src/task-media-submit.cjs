@@ -12,7 +12,7 @@ async function runTaskMediaPlatform(input) {
   const own=(object,key)=>object&&(typeof object==='object'||typeof object==='function')?Object.getOwnPropertyDescriptor(object,key):undefined;
   const read=(object,key)=>{for(let at=object,n=0;at&&n<8;at=Object.getPrototypeOf(at),n++){const d=own(at,key);if(d)return Object.hasOwn(d,'value')?d.value:typeof d.get==='function'?Reflect.apply(d.get,object,[]):undefined;}};
   const denied=code=>({ready:false,submitted:false,state:'not-submitted',code});
-  if(!input||!['allocate','append','finish','commit-item','commit-album','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
+  if(!input||!['restore-progress','allocate','append','finish','commit-item','commit-album','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
   if(input.platform==='whatsapp'?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!/^\/k(?:\/|$)/.test(location.pathname))return denied('platform-origin-unconfirmed');
   const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1'),state=own(window,slot)?.value;
   const types=['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm'];
@@ -48,11 +48,21 @@ async function runTaskMediaPlatform(input) {
   }
   const current=(allowCancelled=false)=>operation.current(allowCancelled)&&state.operations.get(input.operationId)===operation;
   if(!current())return denied('login-session-changed');
+  const advanceCursor=index=>{while(operation.mediaSkipped?.has(index))index++;return index;};
+  if(input.action==='restore-progress'){
+    if(operation.transfer||operation.mediaActive||operation.mediaBatch?.length||operation.mediaCursor||operation.mediaSkipped||!Array.isArray(input.receipts)||input.receipts.length>operation.mediaList.length)return denied('media-progress-unconfirmed');
+    const indexes=new Set();
+    for(const item of input.receipts){
+      if(!item||!Number.isSafeInteger(item.index)||item.index<0||item.index>=operation.mediaList.length||indexes.has(item.index)||item.assetId!==operation.mediaList[item.index].assetId||item.status!=='submitted'||typeof item.messageId!=='string'||!item.messageId||item.messageId.length>512||/[\0-\x1f]/.test(item.messageId))return denied('media-progress-unconfirmed');
+      indexes.add(item.index);
+    }
+    operation.mediaSkipped=indexes;operation.mediaCursor=advanceCursor(0);return{ready:true,submitted:false,progressRestored:true};
+  }
   // Native Web K's composer disables grouping for the entire selection when
   // an animation is included. GIF is its animated video/document path.
   const album=input.platform==='telegram-k'&&operation.mediaList?.length>1&&!operation.mediaList.some(ref=>ref.type==='image/gif'),albumCommit=input.action==='commit-album';
   if(albumCommit&&!album)return denied('invalid-media-operation');
-  if(!Array.isArray(operation.mediaList)||!operation.mediaList.length||operation.mediaList.length>50||!Number.isSafeInteger(input.index)||input.index<0||input.index>=operation.mediaList.length||(operation.mediaCursor??0)!==(albumCommit?input.index+1:input.index))return denied('media-order-unconfirmed');
+  if(!Array.isArray(operation.mediaList)||!operation.mediaList.length||operation.mediaList.length>50||!Number.isSafeInteger(input.index)||input.index<0||input.index>=operation.mediaList.length||operation.mediaSkipped?.has(input.index)||(operation.mediaCursor??0)!==(albumCommit?advanceCursor(input.index+1):input.index))return denied('media-order-unconfirmed');
   const ref=operation.mediaList[input.index];
   if(!validMedia(ref))return denied('media-format-unavailable');
   if(input.action==='allocate'){
@@ -80,6 +90,7 @@ async function runTaskMediaPlatform(input) {
   }
   if(input.action==='finish'){
     if(transfer.finished||transfer.bytes!==ref.size||!current())return denied('media-size-unconfirmed');
+    operation.mediaActive=true;
     try{
       const file=transfer.file??new File(transfer.chunks,ref.name,{type:ref.type});
       if(!transfer.file){
@@ -129,6 +140,7 @@ async function runTaskMediaPlatform(input) {
       transfer.chunks=[];transfer.file=file;transfer.metadata=metadata&&Object.freeze(metadata);transfer.finished=true;operation.preparedAt=Date.now();
       if(transfer.cache)state.mediaFiles.set(transfer.cache.key,{...transfer.cache,file,metadata:transfer.metadata});
     }catch{return denied('media-decode-unavailable');}
+    finally{operation.mediaActive=false;}
   }
   if(!transfer.file||!current())return denied('media-transfer-unavailable');
   if((input.action==='commit-item'||albumCommit)&&!transfer.native)return denied('media-preparation-required');
@@ -139,8 +151,7 @@ async function runTaskMediaPlatform(input) {
   const batch=albumCommit?operation.mediaBatch:[{index:input.index,ref,transfer}];
   const unknown=code=>({ready:false,ownerId:operation.ownerId,submitted:false,uncertain:true,code,mediaSubmitted:0,receipts:batch.map(item=>({index:item.index,assetId:item.ref.assetId,status:'uncertain'}))});
   if(albumCommit){
-    const start=Math.floor(input.index/10)*10,end=Math.min(start+9,operation.mediaList.length-1);
-    if(input.index!==end||!Array.isArray(batch)||batch.length!==end-start+1||batch.some((item,offset)=>item.index!==start+offset||item.ref!==operation.mediaList[item.index]||!item.transfer?.native||item.transfer.called))return denied('media-album-order-unconfirmed');
+    if(!Array.isArray(batch)||!batch.length||batch.length>10||batch.at(-1).index!==input.index||batch.some((item,offset)=>offset>0&&item.index!==advanceCursor(batch[offset-1].index+1)||item.ref!==operation.mediaList[item.index]||operation.mediaSkipped?.has(item.index)||!item.transfer?.native||item.transfer.called))return denied('media-album-order-unconfirmed');
   }
   operation.mediaActive=true;let handedOff=false;
   try{
@@ -163,20 +174,87 @@ async function runTaskMediaPlatform(input) {
         if(typeof wait!=='function')return denied('native-media-contract-unavailable');
         const prepared=await Reflect.apply(wait,prep,[]);
         if(!ownerCurrent()||read(prepared,'type')!==kind)return denied('native-media-preparation-unconfirmed');
-        transfer.native={kind,data,expectedKey,prep,pn,lid};return{ready:true,finished:true,itemPrepared:true,submitted:false};
+        transfer.native={kind,data,expectedKey,prep,prepared,pn,lid};return{ready:true,finished:true,itemPrepared:true,submitted:false};
       }
-      const {kind,data,expectedKey,prep}=transfer.native;
-      let observed=false;
+      const {kind,data,expectedKey,prep,prepared}=transfer.native;
+      let observed=false,checkLocal=()=>{},disposeLocal=()=>{},localStillValid=()=>false;
+      const localAccepted=new Promise(resolve=>{
+        // The retained native contract adds the model before upload, then
+        // persists uploaded media fields with WAWebMediaUpdateMsg. The key
+        // callback alone proves neither step. This optional observation keeps
+        // the original send/upload/error handling intact and never reads DOM.
+        let collection,get,on,off,chatMsgs,chatGet,uploaded,failed,filehash;
+        try{
+          collection=read(load('WAWebMsgCollection'),'MsgCollection');get=read(collection,'get');on=read(collection,'on');off=read(collection,'off');
+          chatMsgs=read(operation.chat,'msgs');chatGet=read(chatMsgs,'get');
+          uploaded=read(read(load('WAWebMediaTypes'),'UploadStage'),'UPLOADED');failed=read(read(load('WAWebAck'),'ACK'),'FAILED');filehash=read(prepared,'filehash');
+          if([get,on,off,chatGet].some(fn=>typeof fn!=='function')||uploaded===undefined||failed===undefined||typeof filehash!=='string'||!filehash||Reflect.apply(get,collection,[read(data,'id')]))return;
+        }catch{return;}// Unavailable optional observation still waits for the original result.
+        let listening=true,message,mediaData;
+        const subscriptions=[],unsubscribe=entry=>{
+          if(!entry.active)return;entry.active=false;
+          try{Reflect.apply(entry.off,entry.object,[entry.event,entry.handler]);}
+          catch{console.warn('Flyme media observation listener cleanup failed');}
+        },subscribe=(object,event,handler)=>{
+          const on=read(object,'on'),off=read(object,'off');
+          if(typeof on!=='function'||typeof off!=='function')throw Error('native-media-observation-unavailable');
+          const entry={object,event,handler,off,active:true};subscriptions.push(entry);Reflect.apply(on,object,[event,handler]);
+        };
+        disposeLocal=()=>{listening=false;for(const entry of subscriptions)unsubscribe(entry);};
+        const matches=()=>{
+          if(!observed||!ownerCurrent(true)||!message||Reflect.apply(get,collection,[read(data,'id')])!==message||Reflect.apply(chatGet,chatMsgs,[read(data,'id')])!==message)return false;
+          const media=read(message,'mediaObject');
+          if(keyText(read(message,'id'))!==expectedKey||![pn,lid].includes(serial(read(message,'from')))||serial(read(message,'to'))!==operation.uid||read(message,'type')!==kind||String(read(message,'caption')??'')!==caption)return false;
+          if(read(message,'isSendFailure')===true||read(message,'ack')===failed||read(media,'uploadStage')!==uploaded||read(message,'filehash')!==filehash||read(media,'filehash')!==filehash)return false;
+          const size=read(message,'size');
+          return typeof read(message,'directPath')==='string'&&!!read(message,'directPath')&&!!read(message,'mediaKey')&&!!read(message,'encFilehash')&&Number.isSafeInteger(size)&&size>0&&read(media,'size')===size;
+        };
+        localStillValid=()=>{try{return matches();}catch{return false;}};
+        const inspect=()=>{
+          if(!listening)return;
+          if(!message){
+            const found=Reflect.apply(get,collection,[read(data,'id')]);
+            if(!found||keyText(read(found,'id'))!==expectedKey)return;
+            message=found;subscribe(message,'change',checkLocal);
+            // Once found, unrelated incoming messages no longer enter this path.
+            for(const entry of subscriptions)if(entry.object===collection)unsubscribe(entry);
+          }
+          // MediaObject itself is not an event model. Its consolidate() updates
+          // this message's mediaData asynchronously, so observe that exact model.
+          const nextData=read(message,'mediaData');
+          if(nextData&&nextData!==mediaData){
+            for(const entry of subscriptions)if(entry.object===mediaData)unsubscribe(entry);
+            mediaData=nextData;subscribe(mediaData,'change',checkLocal);
+          }
+          if(!matches())return;
+          disposeLocal();resolve({localAccepted:true,message});
+        };
+        checkLocal=()=>{try{inspect();}catch{disposeLocal();}};
+        function changed(value){try{if(keyText(read(value,'id'))===expectedKey)checkLocal();}catch{/* Ignore unrelated native event shapes. */}}
+        try{subscribe(collection,'add',changed);subscribe(collection,'change',changed);}catch{disposeLocal();}
+      });
       // productMsgOptions is merged last by the pinned native implementation.
       // Freeze the captured author/recipient/key; do not generate a new author
       // after upload or rely on a swallowed key callback as a cancellation gate.
-      const options={type:kind,caption,filename:ref.name,addEvenWhilePreparing:false,productMsgOptions:data,onMsgKeyCreated:key=>{observed=keyText(key)===expectedKey;}};
-      if(!ownerCurrent()||load('WAWebMediaPrepSendToChat')!==send)return denied('native-media-interrupted');
+      const options={type:kind,caption,filename:ref.name,addEvenWhilePreparing:false,productMsgOptions:data,onMsgKeyCreated:key=>{try{observed=keyText(key)===expectedKey;}catch{observed=false;}checkLocal();}};
+      if(!ownerCurrent()||load('WAWebMediaPrepSendToChat')!==send){disposeLocal();return denied('native-media-interrupted');}
       operation.called=true;transfer.called=true;handedOff=true;
-      const result=await Reflect.apply(send,undefined,[{chat:operation.chat,prep,options}]);
+      let outcome;
+      try{
+        // Do not cancel or replace this promise after local acceptance: native
+        // code still sets FAILED on its model if upload/send later fails.
+        const nativeResult=Promise.resolve(Reflect.apply(send,undefined,[{chat:operation.chat,prep,options}])).then(result=>({result}),error=>({error}));
+        checkLocal();outcome=await Promise.race([nativeResult,localAccepted]);
+        // A synchronous native failure can follow the final model event in the
+        // same turn. Never retain the earlier acceptance over its failed model.
+        if(outcome.localAccepted&&!localStillValid())outcome=await nativeResult;
+      }finally{disposeLocal();}
+      if(outcome.localAccepted){operation.mediaCursor=advanceCursor(input.index+1);operation.transfer=null;return{...receipt(expectedKey),code:'native-media-local-accepted'};}
+      if(outcome.error)return unknown('native-media-result-uncertain');
+      const result=outcome.result;
       const message=read(result,'msg'),key=read(message,'id');
       if(!ownerCurrent(true)||!observed||read(result,'messageSendResult')!==read(resultKinds,'OK')||keyText(key)!==expectedKey||![pn,lid].includes(serial(read(message,'from')))||serial(read(message,'to'))!==operation.uid)return unknown('native-media-result-unconfirmed');
-      operation.mediaCursor=input.index+1;operation.transfer=null;return receipt(expectedKey);
+      operation.mediaCursor=advanceCursor(input.index+1);operation.transfer=null;return receipt(expectedKey);
     }
     const manager=operation.manager;
     if(typeof manager!=='function'||!operation.inputPeer||!current())return denied('native-media-contract-unavailable');
@@ -206,7 +284,7 @@ async function runTaskMediaPlatform(input) {
       if(randomId==='0'||!current())return denied('native-media-interrupted');
       const inputMedia={_:photo?'inputMediaPhoto':'inputMediaDocument',id:{_:photo?'inputPhoto':'inputDocument',id:mediaId,access_hash:hash,file_reference:reference},ttl_seconds:0,pFlags:{}};
       transfer.native={photo,mediaId,anonymousGroup,randomId,inputMedia};
-      if(album){operation.mediaBatch??=[];operation.mediaBatch.push({index:input.index,ref,transfer});operation.mediaCursor=input.index+1;operation.transfer=null;}
+      if(album){operation.mediaBatch??=[];operation.mediaBatch.push({index:input.index,ref,transfer});operation.mediaCursor=advanceCursor(input.index+1);operation.transfer=null;}
       return{ready:true,finished:true,itemPrepared:true,submitted:false};
     }
     if(!targetCurrent())return denied('login-session-changed');
@@ -239,16 +317,27 @@ async function runTaskMediaPlatform(input) {
     if(pending.length)try{const promise=Promise.resolve(manager('apiUpdatesManager','processUpdateMessage',[updates]));for(const entry of pending)entry.promise=promise;promise.then(()=>{for(const entry of pending){entry.state='applied';entry.promise=null;}},()=>{for(const entry of pending){entry.state='failed';entry.promise=null;}});}catch{for(const entry of pending)entry.state='failed';}
     const received=new Map(localRecords.map(({value,entry})=>[value.item.index,{index:value.item.index,assetId:value.item.ref.assetId,messageId:value.messageId,status:'submitted',...(grouped&&/^-?[1-9]\d{0,29}$/.test(value.groupedId)?{groupedId:value.groupedId}:{}),localUpdateState:entry.state,localUpdateId:entry.id}]));
     const receipts=batch.map(item=>received.get(item.index)||{index:item.index,assetId:item.ref.assetId,status:'uncertain'}),confirmed=verified.length===batch.length&&groupConfirmed;
-    operation.mediaCursor=input.index+1;operation.transfer=null;if(albumCommit)operation.mediaBatch=[];
+    operation.mediaCursor=advanceCursor(input.index+1);operation.transfer=null;if(albumCommit)operation.mediaBatch=[];
     return{ready:confirmed,ownerId:operation.ownerId,submitted:confirmed,...(confirmed?{state:'submitted'}:{uncertain:true,code:groupConfirmed?'native-media-result-unconfirmed':'native-media-group-unconfirmed'}),mediaSubmitted:verified.length,receipts};
   }catch{return handedOff?unknown('native-media-result-uncertain'):denied('native-media-preparation-failed');}
-  finally{delete operation.cancelNativeUpload;operation.mediaActive=false;}
+  finally{delete operation.cancelNativeUpload;operation.mediaActive=false;if(!operation.called)operation.preparedAt=Date.now();}
 }
 
-async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProgress,current=()=>true,onTiming,now=()=>performance.now()}={}) {
-  const receipts=[],album=input.platform==='telegram-k'&&input.mediaList?.length>1&&!input.mediaList.some(ref=>ref.type==='image/gif');let entered=false,submitted=0,iterator,exhausted=false,feedback,readVerifyMs=0,transferMs=0,cacheHit=false,bytes=0;
-  const stopped=code=>({submitted:false,...(entered?{uncertain:true}:{state:'not-submitted'}),code,mediaSubmitted:submitted,receipts});
-  const active=()=>!input.signal?.aborted&&current();
+async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProgress,current=()=>true,onPhase,onTiming,now=()=>performance.now()}={}) {
+  const receipts=new Map(),album=input.platform==='telegram-k'&&input.mediaList?.length>1&&!input.mediaList.some(ref=>ref.type==='image/gif'),uncommitted=new Set();let iterator,exhausted=false,feedback,readVerifyMs=0,transferMs=0,cacheHit=false,bytes=0,unconfirmed=false;
+  const received=()=>[...receipts.values()].sort((a,b)=>a.index-b.index),submitted=()=>received().filter(value=>value.status==='submitted').length;
+  const stopped=code=>{const count=submitted(),uncertain=unconfirmed||received().some(value=>value.status==='uncertain');return{submitted:false,...(uncertain?{uncertain:true}:count?{uncertain:false}:{state:'not-submitted'}),code,mediaSubmitted:count,receipts:received()};};
+  const active=()=>!input.signal?.aborted&&current(),phases=new Set();
+  const phase=(name,index)=>{if(index===undefined||phases.has(name+':'+index))return;phases.add(name+':'+index);onPhase?.({phase:name,index});};
+  const progress=async receipt=>{
+    let result;
+    try{result=await recordMediaProgress(receipt);}catch(error){if(error?.code==='cancelled-before-submit')throw error;throw Object.assign(new Error('Media progress could not be persisted'),{code:'media-progress-storage-unavailable'});}
+    if(result!==true){if(result?.code==='cancelled-before-submit')throw Object.assign(new Error('Media submission paused'),{code:result.code});throw Object.assign(new Error('Media progress could not be persisted'),{code:'media-progress-storage-unavailable'});}
+    receipts.set(receipt.index,receipt);
+  };
+  const clearUncommitted=async()=>{
+    for(const index of uncommitted){await progress({index,assetId:input.mediaList[index].assetId,status:'not-submitted'});uncommitted.delete(index);}
+  };
   const report=(phase,index,durationMs,extra={})=>{
     // Diagnostics cannot erase a durable receipt or prevent its persistence.
     try{onTiming?.({phase,index,durationMs:Math.max(0,durationMs),...extra});}catch{}
@@ -258,16 +347,30 @@ async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProg
   try{
     if(!supportsTaskMedia(input.platform,input.mediaList))return stopped('media-format-unavailable');
     if(typeof recordMediaProgress!=='function')return stopped('media-progress-storage-unavailable');
+    if(input.mediaResults!==undefined&&!Array.isArray(input.mediaResults))return stopped('media-progress-unconfirmed');
+    for(const receipt of input.mediaResults||[]){
+      if(!receipt||!Number.isSafeInteger(receipt.index)||receipt.index<0||receipt.index>=input.mediaList.length||receipts.has(receipt.index)||receipt.assetId!==input.mediaList[receipt.index].assetId||!['submitted','uncertain','not-submitted'].includes(receipt.status)||receipt.status==='submitted'&&(typeof receipt.messageId!=='string'||!receipt.messageId))return stopped('media-progress-unconfirmed');
+      receipts.set(receipt.index,receipt);
+    }
+    if(received().some(value=>value.status==='uncertain'))return stopped('native-media-result-unconfirmed');
+    const pending=input.mediaList.map((ref,index)=>index).filter(index=>receipts.get(index)?.status!=='submitted'),batch=[];let nextReadIndex=pending[0];
+    if(!pending.length)return{submitted:true,state:'submitted',mediaSubmitted:submitted(),receipts:received()};
+    if(!active())return stopped('cancelled-before-submit');
+    const restored=received().filter(value=>value.status==='submitted');
+    if(restored.length){const result=await invoke({action:'restore-progress',operationId:input.attemptId,ownerId:input.ownerId,receipts:restored});if(result?.ready!==true||result.progressRestored!==true)return stopped(result?.code||'media-progress-unconfirmed');}
     iterator=chunks(input)[Symbol.asyncIterator]();
     try{
       while(true){
+        phase('read-verify',nextReadIndex);
         const readStarted=now(),next=await iterator.next(feedback),readMs=now()-readStarted;feedback=undefined;
         if(next.done){exhausted=true;break;}
         const event=next.value;
+        if(restored.some(value=>value.index===event.index))continue;
         if(!active())return stopped('cancelled-before-submit');
         const base={operationId:input.attemptId,ownerId:input.ownerId,index:event.index};let result;
         if(event.kind==='start'){
           readVerifyMs=readMs;transferMs=0;bytes=0;const transferStarted=now();
+          phase('media-transfer',event.index);
           result=await invoke({...base,action:'allocate',jobId:input.jobId,...(event.identity===undefined?{}:{identity:event.identity})});
           transferMs+=now()-transferStarted;
           cacheHit=result?.cachedFile===true;feedback={reuse:cacheHit};
@@ -275,37 +378,53 @@ async function executeTaskMedia({input,chunks,invoke,beginSubmit,recordMediaProg
           readVerifyMs+=readMs;const transferStarted=now();
           bytes+=event.chunk.length;result=await invoke({...base,action:'append',base64:event.chunk.toString('base64')});transferMs+=now()-transferStarted;
         }else if(event.kind==='finish'){
+          nextReadIndex=pending.find(index=>index>event.index);
           readVerifyMs+=readMs;report('read-verify',event.index,readVerifyMs,{cacheHit,readSkipped:cacheHit});
           report('media-transfer',event.index,transferMs,{cacheHit,bytes});
+          phase('native-prepare',event.index);
           result=await timed('native-prepare',event.index,()=>invoke({...base,action:'finish'}));
-          if(result?.ready!==true||result.itemPrepared!==true||!active())return stopped(result?.code||'native-media-preparation-unconfirmed');
+          if(!active())return stopped('cancelled-before-submit');
+          if(result?.ready!==true||result.itemPrepared!==true)return stopped(result?.code||'native-media-preparation-unconfirmed');
           // Telegram's native album RPC accepts at most ten already-uploaded
           // items. A single trailing item remains a normal media submission.
-          if(album&&event.index%10!==9&&event.index!==input.mediaList.length-1)continue;
-          const indexes=album?Array.from({length:event.index%10+1},(_,offset)=>event.index-event.index%10+offset):[event.index];
+          batch.push(event.index);
+          if(album&&batch.length<10&&event.index!==pending.at(-1))continue;
+          const indexes=album?[...batch]:[event.index];
           const intentStarted=now();
-          if(!entered&&(typeof beginSubmit!=='function'||await beginSubmit()!==true))return stopped('cancelled-before-submit');
+          phase('durable-intent',event.index);
+          if(typeof beginSubmit!=='function'||await beginSubmit()!==true)return stopped('cancelled-before-submit');
           if(!active())return stopped('cancelled-before-submit');
-          let durable=true;for(const index of indexes)if(await recordMediaProgress({index,assetId:input.mediaList[index].assetId,status:'uncertain'})!==true){durable=false;break;}
+          for(const index of indexes){await progress({index,assetId:input.mediaList[index].assetId,status:'uncertain'});uncommitted.add(index);}
           timing('durable-intent',event.index,intentStarted);
-          if(durable!==true)return stopped('media-progress-storage-unavailable');
-          if(!active())return stopped('cancelled-before-submit');
-          entered=true;
+          if(!active()){await clearUncommitted();return stopped('cancelled-before-submit');}
+          phase('native-submit',event.index);
+          uncommitted.clear();
           result=await timed('native-submit',event.index,()=>invoke({...base,action:album?'commit-album':'commit-item'}));
-          if(Array.isArray(result?.receipts))receipts.push(...result.receipts);
+          unconfirmed=result?.uncertain===true;
+          // Preserve returned ACKs even when their durable write fails.
+          if(Array.isArray(result?.receipts))for(const receipt of result.receipts)receipts.set(receipt.index,receipt);
+          if(result?.submitted===false&&result.uncertain!==true&&result.state==='not-submitted')for(const index of indexes)if(receipts.get(index)?.status!=='submitted')receipts.set(index,{index,assetId:input.mediaList[index].assetId,status:'not-submitted'});
           const acknowledged=album?new Set((result?.receipts||[]).filter(value=>value.status==='submitted'&&indexes.includes(value.index)&&value.assetId===input.mediaList[value.index].assetId).map(value=>value.index)).size:result?.submitted===true&&result.mediaSubmitted===1?1:0;
-          submitted+=acknowledged;
-          if(Array.isArray(result?.receipts))for(const receipt of result.receipts)if(await timed('durable-ack',event.index,()=>recordMediaProgress(receipt))!==true)return stopped('media-progress-storage-unavailable');
+          phase('durable-ack',event.index);
+          for(const index of indexes){const receipt=receipts.get(index);if(receipt?.status!=='uncertain')await timed('durable-ack',event.index,()=>progress(receipt));}
           if(result?.submitted!==true||result.uncertain||result.mediaSubmitted!==indexes.length||acknowledged!==indexes.length)return stopped(result?.code||'native-media-result-unconfirmed');
+          batch.length=0;
         }else return stopped('media-transfer-unconfirmed');
         if(result?.ready!==true)return stopped(result?.code||'media-transfer-unconfirmed');
       }
     }finally{
       if(!exhausted)await iterator.return?.();
     }
-    if(submitted!==input.mediaList.length)return stopped('media-result-unconfirmed');
-    return{submitted:true,state:'submitted',mediaSubmitted:submitted,receipts};
-  }catch{return stopped('media-transfer-failed');}
+    if(submitted()!==input.mediaList.length)return stopped('media-result-unconfirmed');
+    return{submitted:true,state:'submitted',mediaSubmitted:submitted(),receipts:received()};
+  }catch(error){
+    if(error?.code==='media-progress-storage-unavailable')return stopped(error.code);
+    if(error?.code==='cancelled-before-submit'||!active()){
+      try{await clearUncommitted();}catch{return stopped('media-progress-storage-unavailable');}
+      return stopped('cancelled-before-submit');
+    }
+    return stopped('media-transfer-failed');
+  }
   finally{try{await invoke({action:'release',operationId:input.attemptId,ownerId:input.ownerId});}catch{/* A lost page keeps the host's uncertain result; never retry native work. */}}
 }
 module.exports={SEND_TYPES,supportsTaskMedia,runTaskMediaPlatform,executeTaskMedia};

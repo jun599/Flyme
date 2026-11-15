@@ -43,7 +43,7 @@ TGZ绑定只接受已核对的Telegram官网入口/共享ESM构建与对应导�
 | `src/renderer/ui-icons.js`、`sidebar-rail.js`、`sidebar-rail.css` | 本次编写的固定语义 SVG 与侧栏控制。收缩柄尺寸/颜色参考原 `style.27e721d7.css` 的 `.content .fold-btn`（UTF-16 范围 34462 附近），切换语义参考解码 index 的 C22360/C22384/C33851；箭头和导航 SVG 是新绘路径，不称原厂路径。窄栏沿用截图 56px、展开参考原 220px，原另一模式 105px 与截图关系未确证；此前标签管理图标悬停方案已被用户后续取消，当前所有平台均去除该入口 |
 | `scripts/`、`tests/` | 本次编写的启动/运行时准备脚本与回归测试；测试使用已有Playwright工具 |
 | `src/renderer/assets/*.png` | 从用户提供的安装包中提取的平台静态图标及logo；不属于本次原创素材，未据此判断再分发授权 |
-| `runtime/` | 已存在的Electron 44.4.3 Windows x64缓存运行时，包含Chromium/Node及第三方许可文件；不是本次编写的浏览器内核 |
+| `runtime/` | 已存在的Electron 44.4.3 Windows x64缓存运行时，包含Chromium/Node及第三方许可文件；不是本次编写的浏览器内核。2026-11-14 起 prepare-runtime 固定官方 ZIP 名与 SHA-256，并检查 73 个展开文件；展开摘要来自既有运行时，原缓存 ZIP 已不存在，本轮未重下并重新推导。见[固定说明](../scripts/electron-runtime-lock.md) |
 | `runtime/resources/app/` | 本次生成的入口stub，指向本项目`src/main.cjs` |
 | `evidence/` | 原包解包、静态解码、REA证据与调查记录，属于分析材料，不是新写业务源码，不是程序运行依赖 |
 | `release/` | 早期开发构建，已经过时；其中EXE是Electron运行时承载本项目代码，不是新写的原生C++程序，本轮未重新打包 |

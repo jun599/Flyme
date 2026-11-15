@@ -64,8 +64,8 @@ function discoverTelegramContract(source) {
     return candidates[0];
   };
 
-  // The Teact typed facade binds getGlobal and addActionHandler to the same
-  // native store. A `.getGlobal` string elsewhere in the bundle is irrelevant.
+  // Establish the native store first. Optional observers/selectors must not
+  // disable consumers that only need a different part of this same store.
   const facades=[];
   for(const [globalAlias,initializer]of variables){
     if(!exportAlias(globalAlias)||!member(initializer,null,'getGlobal')||!identifier(initializer.object))continue;
@@ -73,15 +73,11 @@ function discoverTelegramContract(source) {
     if(!created||!identifier(created.callee)||created.arguments.length)continue;
     const factory=functions.get(created.callee.name),shape=soleReturn(factory);
     if(factory?.params.length||shape?.type!=='ObjectExpression')continue;
-    const keys=['getGlobal','setGlobal','getActions','getPromiseActions','addActionHandler','withGlobal','execAfterActions'];
+    const keys=['getGlobal','setGlobal','getActions','getPromiseActions','withGlobal','execAfterActions'];
     if(!keys.every(key=>identifier(property(shape,key))))continue;
     const getter=functions.get(property(shape,'getGlobal').name),global=soleReturn(getter);
     if(getter?.params.length||!identifier(global)||!variables.has(global.name))continue;
-    const observer=functions.get(property(shape,'addActionHandler').name);
-    if(!actionObserver(observer))continue;
-    const actionAliases=[...variables].filter(([name,value])=>exportAlias(name)&&member(value,facade,'addActionHandler'));
-    if(actionAliases.length!==1)continue;
-    facades.push({getGlobal:globalAlias,addActionHandler:actionAliases[0][0],globalVariable:global.name});
+    facades.push({getGlobal:globalAlias,name:facade,shape,globalVariable:global.name});
   }
   if(facades.length!==1)throw unsupported('global facade',facades.length);
   const facade=facades[0];
@@ -110,10 +106,29 @@ function discoverTelegramContract(source) {
     return sum?.type==='BinaryExpression'&&sum.operator==='+'&&identifier(sum.right)&&literal(variables.get(sum.right.name),0)&&floor?.arguments.length===1&&member(floor.callee,'Math','floor')&&division?.type==='BinaryExpression'&&division.operator==='/'&&literal(division.right,1000)&&now?.arguments.length===0&&member(now.callee,'Date','now');
   }
 
-  const names={getGlobal:facade.getGlobal,getCurrentList:find('current message list',currentList),addActionHandler:facade.addActionHandler,clock:find('server clock',serverClock)};
-  const result={exports:Object.fromEntries(Object.entries(names).map(([name,local])=>[name,exportAlias(local)])),capabilities:{context:true,arrivals:true,voice:false},unavailable:{}};
+  const result={exports:{getGlobal:exportAlias(facade.getGlobal)},capabilities:{context:false,arrivals:false,voice:false},unavailable:{}};
+  try{
+    result.exports.getCurrentList=exportAlias(find('current message list',currentList));
+    result.capabilities.context=true;
+  }catch(error){
+    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
+    result.unavailable.context=error.message;
+  }
+  try{
+    const observer=property(facade.shape,'addActionHandler');
+    if(!identifier(observer)||!actionObserver(functions.get(observer.name)))throw unsupported('action observer');
+    const aliases=[...variables].filter(([name,value])=>exportAlias(name)&&member(value,facade.name,'addActionHandler'));
+    if(aliases.length!==1)throw unsupported('action observer export',aliases.length);
+    const clock=exportAlias(find('server clock',serverClock));
+    Object.assign(result.exports,{addActionHandler:exportAlias(aliases[0][0]),clock});
+    result.capabilities.arrivals=true;
+  }catch(error){
+    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
+    result.unavailable.arrivals=error.message;
+  }
 
   try{
+    if(!result.capabilities.context)throw unsupported('voice current message list');
     const voiceNames={
       getMessage:find('message getter',fn=>messageGetter(fn,functions)),
       getVoice:find('voice getter',fn=>contentGetter(fn,'voice')),

@@ -9,6 +9,28 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
+
+test('附言接入诊断只接受当前账号主框架、配置与会话，阶段恢复不伪造发送成功',t=>{
+  const h=harness(t);h.account.platform='whatsapp';h.webContents.mainFrame.url='https://web.whatsapp.com/';h.emit('ready',{pageToken:'public-caption-page'});
+  const payload={pageToken:h.record.pageToken,configRevision:h.record.chatConfigRevision,conversationKey:h.record.context.conversationKey,phase:'resolve',state:'failed'};
+  const count=()=>h.host.filter(item=>item.code==='caption-adapter-resolve').length;
+  h.emit('caption-adapter-state',payload);assert.equal(count(),1);assert.equal(h.host.at(-1).stage,'blocked');assert.match(h.host.at(-1).error,/批准附言/);
+  for(const change of [{pageToken:'old-page-token'},{configRevision:payload.configRevision-1},{conversationKey:'other-peer'},{phase:'constructor'},{state:'submitted'},{text:'Private caption'}])h.emit('caption-adapter-state',{...payload,...change});
+  h.emit('caption-adapter-state',payload,{sender:h.webContents,senderFrame:{url:h.webContents.mainFrame.url}});
+  h.select('other-account');h.emit('caption-adapter-state',payload);h.select(h.account.id);
+  h.webContents.mainFrame.url='https://untrusted.test/';h.emit('caption-adapter-state',payload);h.webContents.mainFrame.url='https://web.whatsapp.com/';
+  assert.equal(count(),1);h.emit('caption-adapter-state',{...payload,state:'ready'});assert.equal(count(),2);assert.equal(h.host.at(-1).stage,'caption-adapter-ready');assert.equal(h.host.at(-1).submitted,undefined);assert.equal(h.host.at(-1).error,undefined);
+});
+
+test('Telegram 附言诊断仍按配置平台验证网页路径，关闭账号或只读时不受理',t=>{
+  for(const platform of ['telegram-k','telegram-z']){
+    const h=harness(t);h.account.platform=platform;h.webContents.mainFrame.url='https://web.telegram.org/'+(platform==='telegram-k'?'k':'a')+'/';h.emit('ready',{pageToken:'public-caption-page'});
+    const payload={pageToken:h.record.pageToken,configRevision:h.record.chatConfigRevision,conversationKey:h.record.context.conversationKey,phase:'stage',state:'failed'};
+    h.emit('caption-adapter-state',payload);const count=h.host.length;
+    h.webContents.mainFrame.url='https://web.telegram.org/'+(platform==='telegram-k'?'a':'k')+'/';h.emit('caption-adapter-state',payload);assert.equal(h.host.length,count);
+    h.webContents.mainFrame.url='https://web.telegram.org/'+(platform==='telegram-k'?'k':'a')+'/';h.account.isOff=true;h.emit('caption-adapter-state',payload);h.account.isOff=false;h.settings.readOnlyInspection=true;h.emit('caption-adapter-state',payload);assert.equal(h.host.length,count);
+  }
+});
 function harness(t, translator = async ({ text }) => ({ text: '译文：' + text }), options={}) {
   const ipcMain = new EventEmitter(), handlers = new Map();
   ipcMain.handle = (channel, handler) => handlers.set(channel, handler);
@@ -61,6 +83,22 @@ function harness(t, translator = async ({ text }) => ({ text: '译文：' + text
   };
 }
 const incoming = text => ({ direction: 'incoming', text,timestamp:Math.floor(Date.now()/1000),conversationId:'peer-a',conversationKey:'conversation-a' });
+
+for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])test(`${platform} 接收 IPC 优先级贯通：手动重试、新来信、今日历史；不改变历史规则`,async t=>{
+  const started=[],ops=new Map();
+  const h=harness(t,({text})=>{started.push(text);const op=deferred();ops.set(text,op);return op.promise;});
+  h.account.platform=platform;h.settings.historyTranslation=true;h.emit('ready',{pageToken:'public-priority-page'});
+  const queue=h.bridge.translationQueue;queue.limit=1;queue.receivingLimit=1;
+  const gate=deferred(),blocked=queue.run({},'incoming',()=>gate.promise);
+  const message=(text,extra={})=>h.invoke({...incoming(text),pageToken:h.record.pageToken,star:false,newArrival:false,...extra});
+  const history=message('Public same-day history'),fresh=message('Public new arrival',{newArrival:true}),manual=message('Public explicit retry',{retry:true});
+  await new Promise(setImmediate);assert.equal(started.length,0);gate.resolve();await blocked;
+  assert.deepEqual(started,['Public explicit retry']);ops.get(started.at(-1)).resolve({text:'公开手译结果'});await manual;
+  assert.deepEqual(started,['Public explicit retry','Public new arrival']);ops.get(started.at(-1)).resolve({text:'公开来信结果'});await fresh;
+  assert.deepEqual(started,['Public explicit retry','Public new arrival','Public same-day history']);ops.get(started.at(-1)).resolve({text:'公开历史结果'});await history;
+  const metrics=queue.metrics();assert.equal(metrics.manual.completed,1);assert.equal(metrics.new.completed,1);assert.equal(metrics.history.completed,2);
+  await assert.rejects(message('Public invalid arrival',{newArrival:'true'}),/新消息标志/);
+});
 
 test('生产配置传递已验证的当前会话类型，语音仅附独立布尔开关且不改变文字设置',t=>{
   const h=harness(t);h.bridge.getVoiceSettings=()=>({voiceEnabled:true,voiceAuto:true});
@@ -572,13 +610,13 @@ test('群策略停用沿received隐藏且早于缓存历史retry，私聊source�
     const h=whatsappHarness(t,platform,async()=>{throw new Error('HTTP 429 public service failure');});h.webContents.mainFrame.url='https://web.whatsapp.com/';
     h.record.context={conversationId:'123-456@g.us',conversationKey:platform+':123-456@g.us',conversationType:'group'};
     h.bridge.translateOverride=()=>{throw new Error('A policy-disabled explicit override must not call a service');};
-    await h.bridge.translationCache.setAsync('en','zh','Public policy cached','Public retained cached translation');
+    await h.bridge.cacheFor(h.record).setAsync('en','zh','Public policy cached','Public retained cached translation');
     for(const peer of ['123-456@g.us','77777@newsletter'])for(const history of [false,true])for(const retry of [false,true])for(const direction of ['incoming','self']){
       h.settings.historyTranslation=history;
       const payload=nativeIncoming(h,'Public policy cached',peer,{direction,retry,timestamp:h.midnight/1000-1,...(retry?{actionSwitchType:'google'}:{})});
       assert.deepEqual(await h.invoke(payload),{code:-777,manual:'received',text:''});
     }
-    assert.equal(h.calls.length,0);assert.equal(h.bridge.translationCache.get('en','zh','Public policy cached'),'Public retained cached translation');
+    assert.equal(h.calls.length,0);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Public policy cached'),'Public retained cached translation');
     await assert.rejects(h.invoke(nativeIncoming(h,'Public private source still reaches service')),/HTTP 429/);assert.equal(h.calls.length,1);
     h.account.translation.group=true;
     await assert.rejects(h.invoke(nativeIncoming(h,'Public group real failure','123-456@g.us')),/HTTP 429/);assert.equal(h.calls.length,2);
@@ -614,19 +652,19 @@ test('两种 WhatsApp 的己方也进入气泡展示，语言方向是发送目�
 
 test('有效接收关闭先返回禁用状态：自动或旧手译retry均不读缓存/发API，账号默认开启不能越过对象关闭',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])await t.test(platform,async t=>{
-    const wa=platform.startsWith('whatsapp'),h=wa?whatsappHarness(t,platform):harness(t);h.account.platform=platform;
-    h.bridge.translationCache.set('en','zh','Have you eaten?','公开缓存译文');
+    const wa=platform.startsWith('whatsapp'),h=wa?whatsappHarness(t,platform):harness(t);h.account.platform=platform;if(!wa)h.emit('ready',{pageToken:'public-policy-page'});
+    h.bridge.cacheFor(h.record).set('en','zh','Have you eaten?','公开缓存译文');
     h.bridge.getTranslation=()=>({...h.account.translation,incoming:false});
     const original=h.bridge.cacheFor;let reads=0;h.bridge.cacheFor=()=>{reads++;throw new Error('关闭状态不应解析缓存命名空间');};
     try{
       for(const direction of wa?['incoming','self']:['incoming']){
-        const payload=wa?h.message('Have you eaten?',{direction}):incoming('Have you eaten?');
+        const payload=wa?h.message('Have you eaten?',{direction}):{...incoming('Have you eaten?'),pageToken:h.record.pageToken};
         for(const options of [{},{retry:true},{retry:true,actionSwitchType:'google'},{retry:true,actionSwitchType:'gpt'}])assert.deepEqual(await h.invoke({...payload,...options}),{code:-777,manual:'received',text:''});
       }
-      h.service.provider='none';assert.deepEqual(await h.invoke(wa?h.message('Uncached public body'):incoming('Uncached public body')),{code:-777,manual:'received',text:''});
+      h.service.provider='none';assert.deepEqual(await h.invoke(wa?h.message('Uncached public body'):{...incoming('Uncached public body'),pageToken:h.record.pageToken}),{code:-777,manual:'received',text:''});
       assert.equal(reads,0);assert.equal(h.calls.length,0);
     }finally{h.bridge.cacheFor=original;}
-    assert.equal(h.bridge.translationCache.get('en','zh','Have you eaten?'),'公开缓存译文');
+    assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Have you eaten?'),'公开缓存译文');
   });
 });
 
@@ -636,7 +674,7 @@ test('关闭不清持久缓存，重新开启后相同消息零额外API复用�
   await h.bridge.flushCaches();
   const before=fs.readFileSync(h.cacheFile,'utf8');h.account.translation.incoming=false;
   for(const direction of ['incoming','self'])assert.deepEqual(await h.invoke({...payload,direction}),{code:-777,manual:'received',text:''});
-  assert.equal(fs.readFileSync(h.cacheFile,'utf8'),before);assert.equal(h.bridge.translationCache.get('en','zh',payload.text),'译文：Have you eaten?');assert.equal(h.calls.length,1);
+  assert.equal(fs.readFileSync(h.cacheFile,'utf8'),before);assert.equal(h.bridge.cacheFor(h.record).get('en','zh',payload.text),'译文：Have you eaten?');assert.equal(h.calls.length,1);
   h.account.translation.incoming=true;
   for(const direction of ['incoming','self'])assert.equal((await h.invoke({...payload,direction})).text,'译文：Have you eaten?');
   assert.equal(h.calls.length,1);assert.equal(fs.readFileSync(h.cacheFile,'utf8'),before);
@@ -644,12 +682,12 @@ test('关闭不清持久缓存，重新开启后相同消息零额外API复用�
 
 test('有效接收关闭拒绝旧手译retry但保留页面/来源/选择校验；开启后历史手动仍可显式翻译',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])await t.test(platform,async t=>{
-    const wa=platform.startsWith('whatsapp'),h=wa?whatsappHarness(t,platform):harness(t);h.account.platform=platform;h.account.translation.incoming=false;h.settings.historyTranslation=false;
-    const payload=wa?h.message('Explicit public translation',{timestamp:1,isOld:true}):{...incoming('Explicit public translation'),timestamp:1,isOld:true};
+    const wa=platform.startsWith('whatsapp'),h=wa?whatsappHarness(t,platform):harness(t);h.account.platform=platform;h.account.translation.incoming=false;h.settings.historyTranslation=false;if(!wa)h.emit('ready',{pageToken:'public-policy-page'});
+    const payload=wa?h.message('Explicit public translation',{timestamp:1,isOld:true}):{...incoming('Explicit public translation'),pageToken:h.record.pageToken,timestamp:1,isOld:true};
     assert.deepEqual(await h.invoke({...payload,retry:true}),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,0);
     assert.deepEqual(await h.invoke(payload),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,0);
     h.select(null);await assert.rejects(h.invoke({...payload,retry:true}),/切换/);assert.equal(h.calls.length,0);h.select(h.account.id);
-    if(wa){await assert.rejects(h.invoke({...payload,pageToken:'old-public-page',retry:true}),/页面/);assert.equal(h.calls.length,0);}
+    await assert.rejects(h.invoke({...payload,pageToken:'old-public-page',retry:true}),/页面/);assert.equal(h.calls.length,0);
     h.account.translation.incoming=true;assert.equal((await h.invoke(payload)).manual,'old');assert.equal(h.calls.length,0);
     assert.deepEqual(await h.invoke({...payload,retry:true}),{text:'译文：Explicit public translation'});assert.equal(h.calls.length,1);
   });
@@ -658,16 +696,16 @@ test('有效接收关闭拒绝旧手译retry但保留页面/来源/选择校验�
 test('关闭有效接收后丢弃迟到API，已显示结果的缓存保存不复显译文或清已有缓存',async t=>{
   for(const stage of ['api','cache'])await t.test(stage,async t=>{
     const operation=deferred(),h=stage==='cache'?diskCacheHarness(t):whatsappHarness(t,'whatsapp',()=>operation.promise);
-    h.bridge.translationCache.set('en','zh','Earlier public cache','保留旧缓存');
+    h.bridge.cacheFor(h.record).set('en','zh','Earlier public cache','保留旧缓存');
     const hold=stage==='cache'?holdCacheWrite(h):null,pending=h.invoke(h.message('Late after disabled'));
     let saving,rejected;if(hold){assert.equal((await pending).text,'译文：Late after disabled');saving=h.bridge.flushCaches();await hold.entered;}else{rejected=assert.rejects(pending,/变化|丢弃/);await new Promise(setImmediate);}
     h.account.translation.incoming=false;
     if(hold)hold.release();else operation.resolve({text:'不得展示迟到译文'});
     if(hold)await saving;else await rejected;
-    if(stage==='api')assert.equal(h.bridge.translationCache.get('en','zh','Late after disabled'),undefined);
+    if(stage==='api')assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Late after disabled'),undefined);
     // Persistence of a result accepted before disabling does not re-run display.
     assert.deepEqual(await h.invoke(h.message('Late after disabled')),{code:-777,manual:'received',text:''});
-    assert.equal(h.bridge.translationCache.get('en','zh','Earlier public cache'),'保留旧缓存');assert.equal(h.commands('send').length,0);
+    assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Earlier public cache'),'保留旧缓存');assert.equal(h.commands('send').length,0);
   });
 });
 
@@ -734,13 +772,13 @@ test('手动重译不能绕过页面、群聊、未知类型或只读检查边�
   h.record.context.conversationType='unknown';await assert.rejects(h.invoke(h.message('Unknown text',{retry:true})),/类型/);
   h.record.context.conversationType='private';h.settings.readOnlyInspection=true;
   for(const retry of [true,false])await assert.rejects(h.invoke(h.message('Readonly text',{retry})),/只读/);
-  assert.equal(h.calls.length,0);assert.equal(h.bridge.translationCache.get('en','zh','Readonly text'),undefined);
+  assert.equal(h.calls.length,0);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Readonly text'),undefined);
 });
 
 test('发送译文先写反向缓存再等待确认；己方气泡读取原输入且不需要第二次API',async t=>{
   const h=whatsappHarness(t,'whatsapp',async()=>({text:'Approved English'}));const request=await h.prepare({text:'批准的中文'});
   assert.equal(request.stage,'ready');assert.equal(h.commands('send').length,0);
-  assert.equal(h.bridge.translationCache.get('en','zh','Approved English'),'批准的中文');
+  assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Approved English'),'批准的中文');
   h.account.translation.incoming=false;h.account.translation.outgoing=false;
   assert.deepEqual(await h.invoke(h.message('Approved English',{direction:'self'})),{code:-777,manual:'received',text:''});assert.equal(h.calls.length,1);
   h.account.translation.incoming=true;assert.deepEqual(await h.invoke(h.message('Approved English',{direction:'self'})),{text:'批准的中文'});assert.equal(h.calls.length,1);
@@ -748,16 +786,16 @@ test('发送译文先写反向缓存再等待确认；己方气泡读取原输�
 
 test('气泡重译失败或同步抛错都释放额度，不伪造缓存；只读切换后的在途结果被丢弃',async t=>{
   const h=whatsappHarness(t,'whatsapp',()=>{throw Error('Synchronous failure');});
-  await assert.rejects(h.invoke(h.message('Failed body')),/Synchronous/);assert.equal(h.record.chatInFlight,0);assert.equal(h.bridge.translationCache.get('en','zh','Failed body'),undefined);
-  const operation=deferred();h.bridge.translate=()=>operation.promise;const pending=h.invoke(h.message('Late readonly'));await Promise.resolve();h.settings.readOnlyInspection=true;operation.resolve({text:'Must discard'});await assert.rejects(pending,/丢弃/);assert.equal(h.bridge.translationCache.get('en','zh','Late readonly'),undefined);assert.equal(h.record.chatInFlight,0);
+  await assert.rejects(h.invoke(h.message('Failed body')),/Synchronous/);assert.equal(h.record.chatInFlight,0);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Failed body'),undefined);
+  const operation=deferred();h.bridge.translate=()=>operation.promise;const pending=h.invoke(h.message('Late readonly'));await Promise.resolve();h.settings.readOnlyInspection=true;operation.resolve({text:'Must discard'});await assert.rejects(pending,/丢弃/);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Late readonly'),undefined);assert.equal(h.record.chatInFlight,0);
 });
 
 test('清缓存不让在途旧结果重新写入；新请求不与清除前的请求合并',async t=>{
   const operations=[],h=whatsappHarness(t,'whatsapp',()=>{const p=deferred();operations.push(p);return p.promise;});
   const old=h.invoke(h.message('Clear race')),rejected=assert.rejects(old,/缓存|丢弃/);await Promise.resolve();await h.bridge.clearCache();
   const current=h.invoke(h.message('Clear race'));await Promise.resolve();assert.equal(h.calls.length,2);
-  operations[0].resolve({text:'Old result'});await rejected;assert.equal(h.bridge.translationCache.get('en','zh','Clear race'),undefined);
-  operations[1].resolve({text:'Current result'});await current;assert.equal(h.bridge.translationCache.get('en','zh','Clear race'),'Current result');
+  operations[0].resolve({text:'Old result'});await rejected;assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Clear race'),undefined);
+  operations[1].resolve({text:'Current result'});await current;assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Clear race'),'Current result');
 });
 
 test('手动 GPT 重译在宿主配置修订后失效，新配置不合并旧请求且不下发密钥',async t=>{
@@ -766,8 +804,8 @@ test('手动 GPT 重译在宿主配置修订后失效，新配置不合并旧请
   const stale=h.invoke(payload),rejected=assert.rejects(stale,/变化|丢弃/);await Promise.resolve();
   const before=h.record.chatConfigRevision;h.bridge.update();assert.equal(h.record.chatConfigRevision,before+1);
   const fresh=h.invoke(payload);await Promise.resolve();assert.equal(operations.length,2);
-  operations[0].resolve({text:'Old GPT response'});await rejected;assert.equal(h.bridge.translationCache.get('en','zh',payload.text),undefined);
-  operations[1].resolve({text:'New GPT response'});assert.deepEqual(await fresh,{text:'New GPT response'});assert.equal(h.bridge.translationCache.get('en','zh',payload.text),'New GPT response');
+  operations[0].resolve({text:'Old GPT response'});await rejected;assert.equal(h.bridge.cacheFor(h.record).get('en','zh',payload.text),undefined);
+  operations[1].resolve({text:'New GPT response'});assert.deepEqual(await fresh,{text:'New GPT response'});assert.equal(h.bridge.cacheFor(h.record).get('en','zh',payload.text),'New GPT response');
   const configs=h.guest.filter(item=>item.channel==='free:chat:config');assert.doesNotMatch(JSON.stringify(configs),/private-|apiKey|password|endpoint/);
 });
 
@@ -1012,7 +1050,7 @@ test('跨星标来源组策略及进行中配置变化仍阻断，后台展示�
   h.record.context={conversationId:'',conversationKey:'',conversationType:'unknown'};
   assert.deepEqual(await h.invoke({...payload,sourceConversationId:'123-456@g.us',sourceConversationKey:'whatsapp-pure:123-456@g.us',sourceConversationType:'group'}),{code:-777,manual:'received',text:''});
   const operation=h.invoke(payload),rejection=assert.rejects(operation,/配置|变化|取消/);await new Promise(setImmediate);h.bridge.update();wait.resolve({text:'Late text'});await rejection;
-  assert.equal(h.bridge.translationCache.get('en','zh','Public star'),undefined);
+  assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Public star'),undefined);
   await assert.rejects(h.bridge.prepare(h.record,{pageToken:h.record.pageToken,text:'不能从星标页发送',draftId:'star-send',conversationId:'',conversationKey:''}),/可识别/);assert.equal(h.commands('send').length,0);
 });
 
@@ -1022,12 +1060,40 @@ test('提示词缓存按稳定身份侧文件隔离，默认/自定义/恢复默
   const cacheFile=path.join(directory,'translation-cache.json');let identity='';
   const h=harness(t,async({text})=>({text:(identity?'custom:':'default:')+text}),{cacheFile,getCacheIdentity:()=>identity,settings:{historyTranslation:true}});h.account.platform='whatsapp';h.emit('ready',{pageToken:'wa-unit-page-token'});
   const payload={...incoming('Public text'),pageToken:'wa-unit-page-token',timestamp:Date.now()/1000,star:false};
-  assert.equal((await h.invoke(payload)).text,'default:Public text');await h.bridge.flushCaches();const defaultBytes=fs.readFileSync(cacheFile,'utf8');
-  identity='a'.repeat(64);h.bridge.update();assert.equal((await h.invoke(payload)).text,'custom:Public text');await h.bridge.flushCaches();assert.equal(fs.readFileSync(cacheFile,'utf8'),defaultBytes);
-  const sidecar=path.join(directory,'translation-cache.prompt-'+identity+'.json');assert.ok(fs.existsSync(sidecar));
+  assert.equal((await h.invoke(payload)).text,'default:Public text');await h.bridge.flushCaches();const defaultFile=h.bridge.cacheFor(h.record).file,defaultBytes=fs.readFileSync(defaultFile,'utf8');
+  identity='a'.repeat(64);h.bridge.update();assert.equal((await h.invoke(payload)).text,'custom:Public text');await h.bridge.flushCaches();assert.equal(fs.readFileSync(defaultFile,'utf8'),defaultBytes);
+  const sidecar=h.bridge.cacheFor(h.record).file;assert.notEqual(sidecar,defaultFile);assert.ok(fs.existsSync(sidecar));
   await h.prepare({text:'公开反向原文'});assert.equal(h.bridge.cacheFor(h.record).get('en','zh','custom:公开反向原文'),'公开反向原文');
   identity='';h.bridge.update();assert.equal((await h.invoke(payload)).text,'default:Public text');assert.equal(h.calls.length,3);
   const reopened=harness(t,async()=>{throw Error('Should reuse persisted prompt cache');},{cacheFile,getCacheIdentity:()=>'a'.repeat(64),settings:{historyTranslation:true}});reopened.account.platform='whatsapp';reopened.emit('ready',{pageToken:'wa-unit-page-token'});assert.equal((await reopened.invoke(payload)).text,'custom:Public text');
+});
+
+for(const initial of [false,true])test(`句号设置${initial}双向切换按已处理译文分缓存，重启复用且清理兼容历史文件`,async t=>{
+  const fs=require('node:fs'),path=require('node:path'),directory=fs.mkdtempSync(path.join(path.resolve(__dirname,'../output'),'free-cache-format-'));
+  const instances=[],cacheFile=path.join(directory,'translation-cache.json'),oldPrompt='a'.repeat(64),legacySidecar=path.join(directory,'translation-cache.prompt-'+oldPrompt+'.json');
+  t.after(async()=>{for(const h of instances){h.bridge.close();await h.bridge.closeCaches();}fs.rmSync(directory,{recursive:true,force:true});});
+  const text='Public punctuation source',legacy=JSON.stringify({'en->zh':{[text]:'Unknown legacy formatted value'}});
+  fs.writeFileSync(cacheFile,legacy);fs.writeFileSync(legacySidecar,legacy);
+  const make=removeEndpoint=>{
+    let h;h=whatsappHarness(t,'whatsapp',async()=>({text:h.settings.removeEndpoint?'Public translation':'Public translation.'}),{cacheFile,getCacheIdentity:()=>oldPrompt,settings:{removeEndpoint,historyTranslation:true}});
+    instances.push(h);return h;
+  };
+  const expected=removeEndpoint=>removeEndpoint?'Public translation':'Public translation.',h=make(initial),payload=h.message(text),files=new Set();
+  for(const setting of [initial,!initial,initial,!initial]){
+    h.settings.removeEndpoint=setting;h.bridge.update();
+    assert.equal((await h.invoke(payload)).text,expected(setting));
+    assert.equal((await h.invoke(payload)).text,expected(setting),'同一设置相同消息不再调用API');
+    files.add(h.bridge.cacheFor(h.record).file);
+  }
+  assert.equal(h.calls.length,2);assert.equal(files.size,2);await h.bridge.flushCaches();
+  assert.equal(fs.readFileSync(cacheFile,'utf8'),legacy);assert.equal(fs.readFileSync(legacySidecar,'utf8'),legacy,'历史格式不猜测迁移、不覆盖');
+  h.bridge.close();await h.bridge.closeCaches();
+  const reopened=make(initial);
+  for(const setting of [initial,!initial]){reopened.settings.removeEndpoint=setting;reopened.bridge.update();assert.equal((await reopened.invoke(reopened.message(text))).text,expected(setting));}
+  assert.equal(reopened.calls.length,0,'重启后两种格式均从自己的持久缓存恢复');
+  await reopened.bridge.clearCache();
+  for(const file of [cacheFile,legacySidecar,...files])assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),{},'显式清理同时覆盖历史和当前格式命名空间');
+  assert.equal((await reopened.invoke(reopened.message(text))).text,expected(!initial));assert.equal(reopened.calls.length,1);
 });
 
 function captionPayload(h,text='公开附言'){
@@ -1060,7 +1126,7 @@ test('群频道附言停用翻译按原文返回且独立禁中文，四平台�
 test('附件附言handler固定来源及有限能力，译后返回不向平台发任何send命令',async t=>{
   const h=harness(t,async()=>({text:'Public translated caption'})),payload=captionPayload(h),result=await h.caption(payload);
   assert.deepEqual(result,{text:'Public translated caption',translated:true});assert.equal(h.calls.length,1);assert.equal(h.commands('send').length,0);
-  assert.equal(h.bridge.translationCache.get('en','zh','Public translated caption'),'公开附言');
+  assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Public translated caption'),'公开附言');
   for(const change of [{pageToken:'old-page'},{configRevision:0},{conversationId:'other-peer'},{conversationKey:'wrong-peer'},{path:'C:/not-allowed'},{text:'x'.repeat(12001)}])await assert.rejects(h.caption({...payload,...change}));
   await assert.rejects(h.caption(payload,{sender:h.webContents,senderFrame:{url:h.webContents.mainFrame.url}}),/无权/);
   h.webContents.mainFrame.url='https://untrusted.invalid/';await assert.rejects(h.caption(payload),/所属网页/);
@@ -1084,7 +1150,7 @@ test('附言API失败、禁汉字和请求期间对象/配置变化均失败且�
     const operation=h.caption(payload),rejection=assert.rejects(operation,/未完成|保留/);await new Promise(setImmediate);
     if(mutation==='api')wait.reject(new Error('Provider secret error'));
     else{if(mutation==='context')h.record.context.conversationId='other-peer';else if(mutation==='config')h.bridge.update();else if(mutation==='selection')h.select(null);wait.resolve({text:mutation==='han'?'还是中文':'Translated caption'});}
-    await rejection;assert.equal(h.commands('send').length,0);assert.equal(h.bridge.captionRequests.size,0);assert.equal(h.bridge.translationCache.get('en','zh','Translated caption'),undefined);
+    await rejection;assert.equal(h.commands('send').length,0);assert.equal(h.bridge.captionRequests.size,0);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Translated caption'),undefined);
   }
 });
 test('手动附言空白、数字/URL/邮箱以及关闭发送翻译都不调用API',async t=>{
@@ -1130,7 +1196,9 @@ test('清提示词缓存拒绝同名硬链接/链接目录，不改链接目标�
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));const cacheFile=path.join(directory,'translation-cache.json'),foreign=path.join(directory,'foreign.json'),sidecar=path.join(directory,'translation-cache.prompt-'+'c'.repeat(64)+'.json');
   fs.writeFileSync(cacheFile,'{}');fs.writeFileSync(foreign,'keep linked target');fs.linkSync(foreign,sidecar);
   const h=harness(t,undefined,{cacheFile});assert.throws(()=>h.bridge.clearCache(),/链接/);assert.equal(fs.readFileSync(foreign,'utf8'),'keep linked target');assert.equal(fs.readFileSync(cacheFile,'utf8'),'{}');
-  h.bridge.getCacheIdentity=()=>'c'.repeat(64);assert.throws(()=>h.bridge.cacheFor(h.record),/链接/);
+  h.bridge.getCacheIdentity=()=>'c'.repeat(64);const currentFile=h.bridge.cacheFor(h.record).file;assert.notEqual(currentFile,sidecar);
+  fs.linkSync(foreign,currentFile);
+  const reopened=harness(t,undefined,{cacheFile,getCacheIdentity:()=>'c'.repeat(64)});assert.throws(()=>reopened.bridge.cacheFor(reopened.record),/链接/);assert.equal(fs.readFileSync(foreign,'utf8'),'keep linked target');
 });
 
 test('Windows清缓存识别同一命名空间的大写hash路径别名',async t=>{
@@ -1141,25 +1209,46 @@ test('Windows清缓存识别同一命名空间的大写hash路径别名',async t
   const h=harness(t,undefined,{cacheFile});await h.bridge.clearCache();h.bridge.getCacheIdentity=()=>'d'.repeat(64);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Public input'),undefined);
 });
 
+for(const platform of ['telegram-k','telegram-z'])test(platform+' 接收翻译拒绝缺失/旧pageToken，当前页正常翻译',async t=>{
+  const h=harness(t);h.account.platform=platform;h.emit('ready',{pageToken:'public-current-tg-page'});
+  for(const direction of ['incoming','self'])for(const pageToken of [undefined,'public-old-tg-page'])await assert.rejects(h.invoke({...incoming('Old Telegram text'),direction,pageToken}),/消息所属页面已变化/);
+  assert.equal(h.calls.length,0);
+  assert.equal((await h.invoke({...incoming('Current Telegram text'),pageToken:h.record.pageToken})).text,'译文：Current Telegram text');assert.equal(h.calls.length,1);
+});
+
+for(const platform of ['telegram-k','telegram-z'])for(const reuseToken of [false,true])test(`${platform} 等待缓存清理前绑定页面代次，导航后${reuseToken?'即使token重复也':'仍'}拒绝旧请求`,async t=>{
+  const h=harness(t),clearing=deferred();h.account.platform=platform;h.emit('ready',{pageToken:'public-old-tg-page'});
+  h.bridge.cacheClearTask=clearing.promise;
+  const payload={...incoming('Old waiting Telegram text'),pageToken:h.record.pageToken},old=h.invoke(payload),rejected=assert.rejects(old,/消息所属页面已变化/);
+  await new Promise(setImmediate);assert.equal(h.calls.length,0);
+  h.bridge.beginNavigation(h.record);h.emit('ready',{pageToken:reuseToken?payload.pageToken:'public-new-tg-page'});
+  const fresh=h.invoke({...incoming('Fresh waiting Telegram text'),pageToken:h.record.pageToken});
+  await new Promise(setImmediate);assert.equal(h.calls.length,0);
+  clearing.resolve();await rejected;assert.equal((await fresh).text,'译文：Fresh waiting Telegram text');h.bridge.cacheClearTask=null;
+  assert.equal(h.calls.length,1);assert.equal(h.calls[0].text,'Fresh waiting Telegram text');assert.equal(h.record.chatInFlight,0);
+  assert.equal(h.bridge.cacheFor(h.record).get('auto','zh',payload.text),undefined);assert.equal(h.commands('send').length,0);
+});
+
 test('TG K/Z成功重译更新同配置的自动缓存，失败重译保留上一结果',async t=>{
   for(const platform of ['telegram-k','telegram-z']){
-    let count=0,fail=false;const h=harness(t,async()=>{if(fail)throw Error('Fixture service failure');return{text:'Public result '+(++count)};});h.account.platform=platform;
-    const first=await h.invoke(incoming('Repeated public text')),retry=await h.invoke({...incoming('Repeated public text'),retry:true}),next=await h.invoke(incoming('Repeated public text'));
+    let count=0,fail=false;const h=harness(t,async()=>{if(fail)throw Error('Fixture service failure');return{text:'Public result '+(++count)};});h.account.platform=platform;h.emit('ready',{pageToken:'public-retry-page'});
+    const payload={...incoming('Repeated public text'),pageToken:h.record.pageToken};
+    const first=await h.invoke(payload),retry=await h.invoke({...payload,retry:true}),next=await h.invoke(payload);
     assert.equal(first.text,'Public result 1');assert.equal(retry.text,'Public result 2');assert.equal(next.text,'Public result 2');assert.equal(count,2);
-    fail=true;await assert.rejects(h.invoke({...incoming('Repeated public text'),retry:true}));assert.equal((await h.invoke(incoming('Repeated public text'))).text,'Public result 2');assert.equal(count,2);
+    fail=true;await assert.rejects(h.invoke({...payload,retry:true}));assert.equal((await h.invoke(payload)).text,'Public result 2');assert.equal(count,2);
   }
 });
 
 test('TG重译显式provider覆盖不串到自动服务，也不跨对象或提示词配置',async t=>{
-  let count=0;const h=harness(t,async()=>({text:'Configured '+(++count)}),{translateOverride:async(_input,_record,provider)=>({text:'Override '+provider})});h.account.platform='telegram-k';
-  const payload=incoming('Public scoped text');assert.equal((await h.invoke(payload)).text,'Configured 1');assert.equal((await h.invoke({...payload,retry:true,actionSwitchType:'gpt'})).text,'Override openai');assert.equal((await h.invoke(payload)).text,'Configured 1');
+  let count=0;const h=harness(t,async()=>({text:'Configured '+(++count)}),{translateOverride:async(_input,_record,provider)=>({text:'Override '+provider})});h.account.platform='telegram-k';h.emit('ready',{pageToken:'public-retry-page'});
+  const payload={...incoming('Public scoped text'),pageToken:h.record.pageToken};assert.equal((await h.invoke(payload)).text,'Configured 1');assert.equal((await h.invoke({...payload,retry:true,actionSwitchType:'gpt'})).text,'Override openai');assert.equal((await h.invoke(payload)).text,'Configured 1');
   h.emit('context',{conversationId:'peer-b',conversationKey:'conversation-b',conversationType:'private'});assert.equal((await h.invoke({...payload,conversationId:'peer-b',conversationKey:'conversation-b'})).text,'Configured 2');
   h.service.prompt='New prompt identity';h.bridge.update();assert.equal((await h.invoke({...payload,conversationId:'peer-b',conversationKey:'conversation-b'})).text,'Configured 3');
 });
 
 test('TG成功重译后迟到旧自动请求不覆盖更新缓存',async t=>{
-  const old=deferred(),fresh=deferred();let count=0;const h=harness(t,()=>++count===1?old.promise:fresh.promise);h.account.platform='telegram-z';
-  const payload=incoming('Concurrent public text'),first=h.invoke(payload),oldOutcome=first.then(value=>({ok:true,value}),error=>({ok:false,error}));await new Promise(setImmediate);
+  const old=deferred(),fresh=deferred();let count=0;const h=harness(t,()=>++count===1?old.promise:fresh.promise);h.account.platform='telegram-z';h.emit('ready',{pageToken:'public-retry-page'});
+  const payload={...incoming('Concurrent public text'),pageToken:h.record.pageToken},first=h.invoke(payload),oldOutcome=first.then(value=>({ok:true,value}),error=>({ok:false,error}));await new Promise(setImmediate);
   const retry=h.invoke({...payload,retry:true});await new Promise(setImmediate);fresh.resolve({text:'Latest explicit result'});assert.equal((await retry).text,'Latest explicit result');
   old.resolve({text:'Late obsolete result'});assert.equal((await oldOutcome).ok,false);assert.equal((await h.invoke(payload)).text,'Latest explicit result');assert.equal(count,2);
 });
@@ -1170,13 +1259,13 @@ test('只有当前页绑定的caption-cancel能释放发送队列，迟到HTTP�
   for(const invalid of [{pageToken:'other-page',requestId:payload.requestId},{pageToken:payload.pageToken,requestId:'other-request'},{pageToken:payload.pageToken,requestId:payload.requestId,path:'not-allowed'}])h.emit('caption-cancel',invalid);
   h.emit('caption-cancel',{pageToken:payload.pageToken,requestId:payload.requestId},{sender:h.webContents,senderFrame:{}});assert.equal(signal.aborted,false);
   h.emit('caption-cancel',{pageToken:payload.pageToken,requestId:payload.requestId});await rejection;assert.equal(signal.aborted,true);assert.equal(h.bridge.translationQueue.active(h.record,'outgoing'),0);assert.equal(h.bridge.captionRequests.size,0);
-  wait.resolve({text:'Late cancelled caption'});await new Promise(setImmediate);assert.equal(h.bridge.translationCache.get('en','zh','Late cancelled caption'),undefined);assert.equal(h.commands('send').length,0);
+  wait.resolve({text:'Late cancelled caption'});await new Promise(setImmediate);assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Late cancelled caption'),undefined);assert.equal(h.commands('send').length,0);
 });
 
 function diskCacheHarness(t,translator,options={}){
   const fs=require('node:fs'),path=require('node:path'),directory=fs.mkdtempSync(path.join(path.resolve(__dirname,'../output'),'free-cache-async-'));
   const h=whatsappHarness(t,'whatsapp',translator,{...options,cacheFile:path.join(directory,'translation-cache.json')});
-  t.after(async()=>{h.bridge.close();await h.bridge.closeCaches();fs.rmSync(directory,{recursive:true,force:true});});return{...h,directory,cacheFile:path.join(directory,'translation-cache.json')};
+  t.after(async()=>{h.bridge.close();await h.bridge.closeCaches();fs.rmSync(directory,{recursive:true,force:true});});return{...h,directory,cacheFile:h.bridge.cacheFor(h.record).file};
 }
 function holdCacheWrite(h){
   const entered=deferred(),release=deferred(),original=h.bridge.cacheWriter.replace.bind(h.bridge.cacheWriter);let count=0;
@@ -1186,12 +1275,12 @@ function holdCacheWrite(h){
 test('Bridge全部提示词命名空间共享一个写入器，prepare预热且flush不提前完成',async t=>{
  const h=diskCacheHarness(t),identity='a'.repeat(64);await h.bridge.prepareCaches();const worker=h.bridge.cacheWriter.worker;
  await h.invoke(h.message('Default namespace'));h.bridge.getCacheIdentity=()=>identity;await h.invoke(h.message('Prompt namespace'));h.bridge.getCacheIdentity=()=>'b'.repeat(64);await h.invoke(h.message('Second prompt namespace'));await h.bridge.flushCaches();
- assert.equal(h.bridge.translationCaches.size,3);assert.equal(h.bridge.cacheWriter.worker,worker);assert.ok([...h.bridge.translationCaches.values()].every(cache=>cache.writer===h.bridge.cacheWriter));assert.equal(h.bridge.cacheWriter.sequence,3);
+ assert.equal(h.bridge.translationCaches.size,4);assert.equal(h.bridge.cacheWriter.worker,worker);assert.ok([...h.bridge.translationCaches.values()].every(cache=>cache.writer===h.bridge.cacheWriter));assert.equal(h.bridge.cacheWriter.sequence,3);
 });
 test('incoming成功立即返回且不等待缓存写盘，随后切换或配置变化不触发第二次显示',async t=>{
  for(const mutation of ['page','config','readonly'])await t.test(mutation,async t=>{
   const h=diskCacheHarness(t),hold=holdCacheWrite(h),result=await h.invoke(h.message('Late cached result'));assert.equal(result.text,'译文：Late cached result');
-  assert.equal(h.bridge.translationCache.get('en','zh','Late cached result'),result.text);const saving=h.bridge.flushCaches();await hold.entered;
+  assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Late cached result'),result.text);const saving=h.bridge.flushCaches();await hold.entered;
   if(mutation==='page')h.record.chatRevision++;else if(mutation==='config')h.bridge.update();else h.settings.readOnlyInspection=true;
   hold.release();await saving;assert.equal(h.calls.length,1);assert.equal(h.commands('send').length,0);assert.equal(h.host.length,0);
  });
@@ -1207,7 +1296,7 @@ test('显式重译立即显示，随后磁盘保存期间旧HTTP不能覆盖新�
  const operations=[],h=diskCacheHarness(t,()=>{const p=deferred();operations.push(p);return p.promise;}),hold=holdCacheWrite(h),text='Retry disk race';
  const old=h.invoke(h.message(text)),oldRejected=assert.rejects(old,/重译|丢弃/);await new Promise(setImmediate);
  const retry=h.invoke(h.message(text,{retry:true}));await new Promise(setImmediate);operations[1].resolve({text:'Fresh explicit result'});assert.equal((await retry).text,'Fresh explicit result');const saving=h.bridge.flushCaches();await hold.entered;
- operations[0].resolve({text:'Stale automatic result'});await oldRejected;hold.release();await saving;assert.equal(h.bridge.translationCache.get('en','zh',text),'Fresh explicit result');assert.equal((await h.invoke(h.message(text))).text,'Fresh explicit result');
+ operations[0].resolve({text:'Stale automatic result'});await oldRejected;hold.release();await saving;assert.equal(h.bridge.cacheFor(h.record).get('en','zh',text),'Fresh explicit result');assert.equal((await h.invoke(h.message(text))).text,'Fresh explicit result');
 });
 test('发送译文反向缓存的await后再次检查草稿、配置、账号和缓存代际，不晚填或发送',async t=>{
  for(const mutation of ['draft','config','selection','clear','service','readonly'])await t.test(mutation,async t=>{
@@ -1224,7 +1313,7 @@ test('附件附言反向缓存等待期间取消不返回译文、不发消息',
 test('来信缓存IO失败保留已显示译文并单独警告，发送反向缓存仍按ACK保护',async t=>{
  const fs=require('node:fs'),h=diskCacheHarness(t);fs.mkdirSync(h.cacheFile+'.tmp');
  assert.equal((await h.invoke(h.message('Failed cache write'))).text,'译文：Failed cache write');await assert.rejects(h.bridge.flushCaches(),/缓存保存失败/);assert.match(h.cacheStates.at(-1).message,/缓存保存失败/);
- assert.equal(h.bridge.translationCache.get('en','zh','Failed cache write'),'译文：Failed cache write');assert.equal((await h.invoke(h.message('Failed cache write'))).text,'译文：Failed cache write');assert.equal(h.calls.length,1,'保存失败后同消息不再次请求API');
+ assert.equal(h.bridge.cacheFor(h.record).get('en','zh','Failed cache write'),'译文：Failed cache write');assert.equal((await h.invoke(h.message('Failed cache write'))).text,'译文：Failed cache write');assert.equal(h.calls.length,1,'保存失败后同消息不再次请求API');
  await h.prepare();assert.equal(h.host.at(-1).stage,'error');assert.match(h.host.at(-1).error,/缓存保存失败/);assert.equal(h.commands('stage').length,0);assert.equal(h.commands('send').length,0);
  fs.rmdirSync(h.cacheFile+'.tmp');await h.bridge.flushCaches();assert.equal(h.cacheStates.at(-1),null);await h.bridge.clearCache();assert.equal((await h.invoke(h.message('Recovered cache write'))).text,'译文：Recovered cache write');
 });
@@ -1235,7 +1324,7 @@ test('退出停接收后closeCaches等待在途真实写盘并关闭唯一线程
 });
 
 test('多个提示词缓存分别保存失败时，恢复一个文件不能清掉另一个文件的全局警告',async t=>{
- const fs=require('node:fs'),path=require('node:path'),h=diskCacheHarness(t),first=h.bridge.translationCache;h.bridge.getCacheIdentity=()=>'a'.repeat(64);const second=h.bridge.cacheFor(h.record);
+ const fs=require('node:fs'),path=require('node:path'),h=diskCacheHarness(t),first=h.bridge.cacheFor(h.record);h.bridge.getCacheIdentity=()=>'a'.repeat(64);const second=h.bridge.cacheFor(h.record);
  fs.mkdirSync(first.file+'.tmp');fs.mkdirSync(second.file+'.tmp');first.remember('en','zh','One','一');second.remember('en','zh','Two','二');
  await assert.rejects(first.flush(),/缓存保存失败/);await assert.rejects(second.flush(),/缓存保存失败/);assert.equal(h.bridge.cacheErrors.size,2);
  fs.rmdirSync(first.file+'.tmp');await first.flush();assert.equal(h.bridge.cacheErrors.size,1);assert.ok(h.cacheStates.at(-1) instanceof Error);

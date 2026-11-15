@@ -27,7 +27,6 @@ let toastTimer;
 let viewFrame;
 let settingsDirty = false;
 let settingsEditRevision = 0;
-let voiceToolRevision = 0;
 let autoLaunchTouched = false;
 let addedPlatformsOnly = false;
 let translationOutput = '';
@@ -42,6 +41,8 @@ let aiLoaded = false;
 let aiLoading = false;
 let lastSelectedId = null;
 let currentView = {};
+const microphonePermissions=window.FreeMicrophonePermissions.create({invoke,getState:()=>state,getView:()=>currentView});
+const serviceSettings=window.FreeServiceSettings.create({document,invoke,config:window.FreeServiceConfig,errorMessage,onEdit:()=>{settingsDirty=true;settingsEditRevision++;}});
 let activePlatformFamily = 'all';
 let quickbarExpanded = true;
 let tabsExpanded = false;
@@ -53,9 +54,11 @@ function toggleClass(element,name,value){if(element.classList.contains(name)!==v
 function setText(element,value){if(element.textContent!==String(value))element.textContent=value;}
 function setAttribute(element,name,value){if(element.getAttribute(name)!==String(value))element.setAttribute(name,value);}
 function accountPresentation(account){return window.FreeAccountStatus.presentAccountStatus(state.runtime?.accountStates?.[account.id]||window.FreeAccountStatus.resolveAccountStatus({isOff:account.isOff,viewExists:state.runtime?.openAccountIds?.includes(account.id)}),account.id===state.selectedId);}
-function refreshAccountIndicators(){
+function refreshAccountIndicators(accountIds){
   const accounts=new Map(state.accounts.map(account=>[account.id,account]));
-  for(const item of $('#account-list').querySelectorAll('[data-select-account]')){
+  const list=$('#account-list');
+  const items=accountIds ? [...accountIds].map(id=>list.querySelector(`[data-select-account="${CSS.escape(id)}"]`)).filter(Boolean) : list.querySelectorAll('[data-select-account]');
+  for(const item of items){
     const account=accounts.get(item.dataset.selectAccount);if(!account)continue;
     const selected=account.id===state.selectedId,presentation=accountPresentation(account);
     toggleClass(item,'active',selected);toggleClass(item,'selected-drag',selectedDragAccounts.has(account.id));
@@ -69,6 +72,23 @@ function refreshAccountIndicators(){
     if(!badge){badge=document.createElement('span');badge.className='unread-badge';item.insertBefore(badge,item.querySelector('[data-close-account],.closed-tab-actions'));}
     setText(badge,count>99?'99+':count);const label=unreadDescription(account.id,count);setAttribute(badge,'title',label);setAttribute(badge,'aria-label',label);
   }
+}
+const pendingAccountIndicators=new Set();
+let accountIndicatorFrame=null;
+let sidebarUnreadChanged=false;
+function scheduleAccountIndicators(id,unreadChanged){
+  pendingAccountIndicators.add(id);
+  sidebarUnreadChanged ||= unreadChanged;
+  if(accountIndicatorFrame!==null)return;
+  // Only presentation waits for the next frame. Message counts and account
+  // state are already committed synchronously by onView.
+  accountIndicatorFrame=requestAnimationFrame(()=>{
+    accountIndicatorFrame=null;
+    const ids=[...pendingAccountIndicators],refreshSidebar=sidebarUnreadChanged;
+    pendingAccountIndicators.clear();sidebarUnreadChanged=false;
+    refreshAccountIndicators(ids);
+    if(refreshSidebar)renderSidebarApps();
+  });
 }
 const collapsedGroups = new Set();
 const selectedDragAccounts = new Set();
@@ -145,10 +165,10 @@ function conversation() {
 }
 function effectiveTranslation() {
   const account = selectedAccount(); if (!account) return {};
-  const context = conversation(), translation = {...account.translation,...account.chatSettings?.[context.id]?.translation,...state.sharedStyles?.[account.platform]};
-  return {...translation,incoming:!!account.translation.incoming && !!translation.incoming,outgoing:!!account.translation.outgoing && !!translation.outgoing,group:!!account.translation.group && !!translation.group,prohibitChinese:!!account.translation.prohibitChinese || !!translation.prohibitChinese};
+  const context = conversation();
+  return FlymeTranslationPolicy.resolveTranslation(account.translation,account.chatSettings?.[context.id]?.translation,state.sharedStyles?.[account.platform]);
 }
-function providerOptions(value) { const entries = [['default','跟随全局服务'],['google','Google'],['openai','OpenAI API']]; if (value === 'libretranslate') entries.push(['libretranslate','LibreTranslate（已有配置）']); return options(entries,value || 'default'); }
+function providerOptions(value) { const entries = [['default','跟随全局服务'],['google','Google'],['openai','OpenAI API'],['gemini','Gemini API']]; if (value === 'libretranslate') entries.push(['libretranslate','LibreTranslate（已有配置）']); return options(entries,value || 'default'); }
 
 function quickEditTarget() {
   const account = selectedAccount(), context = conversation(), scope = $('#translation-scope').value;
@@ -243,9 +263,11 @@ function unreadDescription(id,count) {
   return native?.state==='ready' ? native.source==='telegram-native' ? 'Telegram 未读计数 '+count : 'WhatsApp 未读消息 '+count+' 条' : '本地观察到的 '+count+' 条新消息，非平台官方未读';
 }
 function updateNewMessageCount(id, count) {
+  const previous=accountUnread.get(id)||0;
   const account = state.accounts.find(account => account.id === id);
   if (!account || account.isOff || !Number.isSafeInteger(count) || count <= 0) accountUnread.delete(id);
   else accountUnread.set(id,count);
+  return previous!==(accountUnread.get(id)||0);
 }
 
 async function playMessageSound(event) {
@@ -278,6 +300,7 @@ function updateState(nextState) {
   }
   if (contextMenu && (nextState.selectedId !== state.selectedId || contextMenu.kind==='account'&&!nextState.accounts.some(account=>account.id===contextMenu.id))) closeContextMenu(false);
   state = nextState;
+  if(settingsDirty)serviceSettings.fill(state.settings,{preserveDraft:true});
   accountUnread.clear();
   for (const id of new Set([...Object.keys(state.runtime?.newMessages||{}),...Object.keys(state.runtime?.nativeUnread||{})])) updateNewMessageCount(id,displayUnreadCount(id));
   if (activePlatformFamily !== 'all' && !state.accounts.some(account => account.platform === activePlatformFamily)) activePlatformFamily = state.currentPlatform || 'all';
@@ -313,18 +336,31 @@ function updateState(nextState) {
     $('#browser-page-title').textContent = account?.name || '账号工作区';
   }
   if(renderChanged('selected-state',[state.selectedId,selectedAccount(),state.groups,state.sharedStyles,state.settings,currentView,state.runtime?.readOnlyInspection,state.runtime?.translationCacheWarning]))renderSelectedAccount();
+  microphonePermissions.refresh();
   refreshContextMenu();
   scheduleView();
 }
 
 function renderSidebarApps() {
   const platforms = [...new Set([...(state.platformOrder || []),...state.accounts.map(account => account.platform)])].filter(id => state.accounts.some(account => account.platform === id));
+  const rail=$('#sidebar-apps'),unreadByPlatform=new Map();
   const markup = platforms.map(id => {
     const accounts = state.accounts.filter(account => account.platform === id), platform = getPlatform(id);
     const unread = accounts.reduce((sum,account) => sum + (account.isOff ? 0 : accountUnread.get(account.id) || 0),0);
-    return ui`<button draggable="true" class="sidebar-app${currentPage === 'workspace' && activePlatformFamily === id ? ' active' : ''}" data-platform-family="${escapeHTML(id)}" title="${escapeHTML(t(platform.name))} · ${accounts.length} 个账号 · 拖动排序" aria-label="${escapeHTML(t(platform.name))}账号">${platformIcon(platform)}<span class="sidebar-app-label">${escapeHTML(t(platform.name))}</span>${unread ? ui`<small class="unread-badge" title="未读 / 本地新消息 ${unread} 条，按各账号来源汇总" aria-label="未读 / 本地新消息 ${unread} 条">${Math.min(99,unread)}</small>` : ''}</button>`;
+    unreadByPlatform.set(id,unread);
+    return ui`<button draggable="true" class="sidebar-app" data-platform-family="${escapeHTML(id)}" title="${escapeHTML(t(platform.name))} · ${accounts.length} 个账号 · 拖动排序" aria-label="${escapeHTML(t(platform.name))}账号">${platformIcon(platform)}<span class="sidebar-app-label">${escapeHTML(t(platform.name))}</span></button>`;
   }).join('');
-  if(renderChanged('sidebar-markup',markup))$('#sidebar-apps').innerHTML=markup;
+  if(renderChanged('sidebar-markup',markup))rail.innerHTML=markup;
+  // Selection and unread updates must not replace the focused button.
+  for(const button of rail.querySelectorAll('[data-platform-family]')){
+    toggleClass(button,'active',currentPage==='workspace'&&activePlatformFamily===button.dataset.platformFamily);
+    const unread=unreadByPlatform.get(button.dataset.platformFamily);let badge=button.querySelector('.unread-badge');
+    if(!unread){badge?.remove();continue;}
+    if(!badge){badge=document.createElement('small');badge.className='unread-badge';button.append(badge);}
+    setText(badge,Math.min(99,unread));
+    setAttribute(badge,'title',`未读 / 本地新消息 ${unread} 条，按各账号来源汇总`);
+    setAttribute(badge,'aria-label',`未读 / 本地新消息 ${unread} 条`);
+  }
 }
 
 
@@ -460,7 +496,7 @@ function renderSelectedAccount() {
   renderQuickField('outgoing-to',translation.outgoingTo || 'en',languageOptions(translation.outgoingTo || 'en',false));
   renderQuickField('quick-to',translation.to || 'zh',languageOptions(translation.to || 'zh',false));
   renderQuickField('quick-provider',translation.provider || 'default',providerOptions(translation.provider));
-  renderQuickField('quick-model',translation.model || ''); $('#quick-model').disabled = !account || (translation.provider !== 'openai' && !(translation.provider === 'default' && state.settings.translation?.provider === 'openai'));
+  renderQuickField('quick-model',translation.model || ''); $('#quick-model').disabled = !account || !['openai','gemini'].includes(translation.provider==='default'?state.settings.translation?.provider:translation.provider);
   $('#quick-group').checked = !!translation.group; $('#quick-prohibit-chinese').checked = !!translation.prohibitChinese;
   renderQuickField('quick-font-size',String(translation.fontSize || 16),fontSizeOptions(translation.fontSize || 16));
   renderQuickField('quick-font-color',safeColor(translation.fontColor));
@@ -496,11 +532,13 @@ function renderReplies() {
   $('#reply-list').innerHTML = replies.length ? replies.map(reply => ui`<article class="reply-card"><div class="reply-card-title"><h3>${escapeHTML(reply.title)}</h3>${reply.group ? ui`<span class="reply-group">${escapeHTML(reply.group)}</span>` : ''}</div><div class="reply-text">${escapeHTML(reply.text)}</div><div class="reply-card-actions"><button class="text-button" data-edit-reply="${escapeHTML(reply.id)}">编辑</button><button class="text-button" data-delete-reply="${escapeHTML(reply.id)}">删除</button><button class="button secondary" data-copy-reply="${escapeHTML(reply.id)}">复制</button><button class="button secondary" data-fill-reply="${escapeHTML(reply.id)}">插入当前草稿</button></div></article>`).join('') : ui`<div class="empty-state"><div class="empty-symbol">▤</div><h3>${query ? '没有找到匹配的回复' : '把常用的话，提前准备好'}</h3><p>${query ? '试试其他搜索词。' : '创建第一条快捷回复，点击即可复制到剪贴板。'}</p></div>`;
 }
 
+function serviceProfileLabel(service={}) { return service.provider==='gemini'?'Gemini 原生 API':window.FreeServiceConfig.profiles[window.FreeServiceConfig.inferProfile(service.endpoint)==='openai'?'openai':'custom'].label; }
+
 function renderServiceStatus() {
   const translation = state.settings.translation || {};
-  const names = {google:'Google 网页翻译 · 无密钥',openai:'OpenAI 兼容接口',libretranslate:'LibreTranslate'};
-  $('#translation-provider').textContent = names[translation.provider] ? `${names[translation.provider]}${translation.provider === 'openai' && translation.model ? ` · ${translation.model}` : ''}` : '尚未配置翻译服务 · 点击设置';
-  $('#ai-model-status').textContent = state.settings.ai?.endpoint ? `${state.settings.ai.model || '未设置模型'} · 对话保存在本机` : '请先在全局设置中配置 AI 服务';
+  const names = {google:'Google 网页翻译 · 无密钥',openai:serviceProfileLabel(translation),gemini:'Gemini 原生 API',libretranslate:'LibreTranslate'};
+  $('#translation-provider').textContent = names[translation.provider] ? `${names[translation.provider]}${['openai','gemini'].includes(translation.provider) && translation.model ? ` · ${translation.model}` : ''}` : '尚未配置翻译服务 · 点击设置';
+  $('#ai-model-status').textContent = state.settings.ai?.endpoint ? `${serviceProfileLabel(state.settings.ai)} · ${state.settings.ai.model || '未设置模型'} · 对话保存在本机` : '请先在全局设置中配置 AI 服务';
 }
 
 function renderChatStatus() {
@@ -536,65 +574,6 @@ function renderChatStatus() {
   summary.title = $('#chat-status').textContent;
 }
 
-function renderTranslationProviderFields() {
-  const provider = $('#setting-translation-provider').value;
-  const external = ['openai','libretranslate'].includes(provider);
-  $('#setting-translation-endpoint').disabled = !external;
-  $('#setting-translation-model').disabled = provider !== 'openai';
-  $('#setting-translation-prompt').disabled = provider !== 'openai';
-  $('#translation-prompt-reset').disabled = provider !== 'openai';
-  $('#setting-translation-key').disabled = !external;
-  $('#translation-prompt-note').textContent = t(provider === 'google' ? 'Google 网页翻译不支持提示词；已保存内容会保留，切回 OpenAI 后生效。' : provider !== 'openai' ? '提示词仅对 OpenAI 翻译生效；切换服务不会删除已保存内容。' : '留空使用默认翻译指令。只填写语气或术语偏好；源语言、目标语言和仅返回译文由软件固定设置。保存后生效，最多 4000 字符。');
-  $('#translation-provider-note').textContent = provider === 'google' ? 'Google 网页翻译使用非官方公开接口，无需密钥；可能受网络、限流或接口变化影响。使用前请测试。' : provider === 'none' ? '尚未选择翻译服务。账号翻译开关不会在此状态下上传消息。' : '请求将发送到你配置的服务地址。API Key 留空会保留已保存的密钥。';
-}
-
-function renderVoiceServiceFields() {
-  const reuse = $('#setting-voice-reuse-translation').checked;
-  $('#voice-custom-fields').hidden = reuse;
-  $('#setting-voice-endpoint').disabled = reuse;
-  $('#setting-voice-key').disabled = reuse;
-  const translation = state.settings.translation || {}, voice = state.settings.voice || {};
-  $('#voice-key-status').textContent = reuse
-    ? (translation.endpoint ? '复用已保存的 OpenAI 兼容 API 地址和 Key；不使用文字模型。' : '尚无可复用的 OpenAI API 地址；可取消复用，在此单独填写。Google 网页翻译不能直接接收语音。')
-    : (voice.hasApiKey ? '已保存独立语音 Key；留空仅保留同一地址的密钥，改地址后请重新填写。' : '尚未保存独立语音 Key；无需密钥的本机服务可留空。');
-}
-
-function invalidateVoiceTools() {
-  voiceToolRevision++;
-  $('#voice-test').disabled = false;
-  $('#voice-models-read').disabled = false;
-  $('#voice-test-status').classList.remove('test-failed');
-  $('#voice-test-status').dataset.pendingSave = 'true';
-  $('#voice-test-status').textContent = '语音设置有未保存的改动，请先保存再测试。';
-}
-
-async function voiceServiceAction(action) {
-  const output = $('#voice-test-status');
-  if (settingsDirty) { output.textContent = '请先保存当前设置，再测试或读取语音模型。'; return; }
-  delete output.dataset.pendingSave;
-  const revision = ++voiceToolRevision;
-  $('#voice-test').disabled = true; $('#voice-models-read').disabled = true;
-  output.classList.remove('test-failed');
-  output.textContent = action === 'testVoice' ? '正在上传固定公开英语样本测试语音识别…' : '正在读取语音服务的模型列表…';
-  try {
-    const result = await invoke(action);
-    if (revision !== voiceToolRevision) return;
-    if (action === 'testVoice') {
-      if (typeof result?.transcript !== 'string' || !result.transcript.trim()) throw new Error('语音服务未返回有效转写文本。');
-      output.textContent = `测试识别：${result.transcript}${Number.isFinite(result.elapsedMs) ? `（${result.elapsedMs} ms）` : ''}。未使用聊天语音。`;
-    } else {
-      if (!Array.isArray(result?.models)) throw new Error('语音服务未返回模型列表。');
-      $('#voice-model-list').innerHTML = result.models.map(id => ui`<option value="${escapeHTML(id)}"></option>`).join('');
-      output.textContent = `已读取 ${result.models.length} 个模型；请选择支持音频转写的模型，保存后测试。`;
-    }
-  } catch (error) {
-    if (revision !== voiceToolRevision) return;
-    output.classList.add('test-failed'); output.textContent = '语音服务未完成：' + errorMessage(error);
-  } finally {
-    if (revision === voiceToolRevision) { $('#voice-test').disabled = false; $('#voice-models-read').disabled = false; }
-  }
-}
-
 function renderTelegramLocalization() {
   const element=$('#telegram-localization-status'),account=selectedAccount();
   let status='waiting',message='请选择 TG K版账号查看网页语言状态。';
@@ -617,7 +596,7 @@ function renderTelegramLocalization() {
   setText(element,message);
 }
 
-function fillSettings() {
+function fillSettings(saved=false) {
   const settings = state.settings;
   $('#setting-locale').value=settings.locale||'zh-CN';
   $('#setting-auto-launch').checked=!!settings.autoLaunch;autoLaunchTouched=false;
@@ -637,26 +616,8 @@ function fillSettings() {
   $('#setting-spellcheck').checked = !!settings.spellcheck;
   $('#setting-tg-chinese-on').checked = settings.tgChinese === true;
   $('#setting-tg-chinese-off').checked = settings.tgChinese !== true;
-  const providerSelect = $('#setting-translation-provider');
-  if (settings.translation?.provider === 'libretranslate' && !providerSelect.querySelector('option[value=libretranslate]')) providerSelect.insertAdjacentHTML('beforeend',html('<option value="libretranslate">LibreTranslate（已有配置）</option>'));
-  providerSelect.value = settings.translation?.provider || 'none';
-  $('#setting-translation-endpoint').value = settings.translation?.endpoint || '';
-  $('#setting-translation-model').value = settings.translation?.model || '';
-  $('#setting-translation-prompt').value = settings.translation?.prompt || '';
-  $('#setting-translation-key').value = '';
-  $('#setting-ai-endpoint').value = settings.ai?.endpoint || 'https://api.openai.com/v1';
-  $('#setting-ai-model').value = settings.ai?.model || '';
-  $('#setting-voice-enabled').checked = settings.voice?.enabled === true;
-  $('#setting-voice-reuse-translation').checked = settings.voice?.reuseTranslation !== false;
-  $('#setting-voice-model').value = settings.voice?.audioModel ?? 'gpt-transcribe';
-  $('#setting-voice-endpoint').value = settings.voice?.endpoint || '';
-  $('#setting-voice-key').value = '';
-  $('#setting-ai-key').value = '';
-  $('#translation-key-status').textContent = settings.translation?.hasApiKey ? '已保存翻译 API Key；留空将保留已有密钥。' : '尚未保存翻译 API Key；无需密钥的服务可留空。';
-  $('#ai-key-status').textContent = settings.ai?.hasApiKey ? '已保存 AI API Key；留空将保留已有密钥。' : '尚未保存 AI API Key。';
+  serviceSettings.fill(settings,{saved});
   $('#data-directory').textContent = state.runtime?.dataDir || '—';
-  renderTranslationProviderFields();
-  renderVoiceServiceFields();
 }
 
 function renderAbout() {
@@ -833,6 +794,11 @@ async function handleChatEvent(event) {
     else if(event.stage==='cancel-failed')toast(event.error||'无法确认取消结果，请核对网页聊天记录',true);
     return;
   }
+  if(event?.stage==='caption-adapter-ready'){
+    if(event.accountId!==state.selectedId||event.conversationKey!==currentView.conversationKey||event.conversationId!==currentView.conversationId||!workspaceVisible())return;
+    if(blockedChatAction?.accountId===event.accountId&&blockedChatAction.conversationKey===event.conversationKey&&blockedChatAction.code===event.code){blockedChatAction=null;renderChatActionNotice();}
+    return;
+  }
   if(event?.stage==='caption-attempt'){
     if(event.accountId!==state.selectedId||event.conversationKey!==currentView.conversationKey||event.conversationId!==currentView.conversationId||!workspaceVisible())return;
     if(blockedChatAction?.accountId===event.accountId&&blockedChatAction.conversationKey===event.conversationKey&&blockedChatAction.code?.startsWith('caption-')){blockedChatAction=null;renderChatActionNotice();}
@@ -909,10 +875,16 @@ function modalError(error) {
 }
 
 async function submitModal(form, callback) {
-  if (!form.reportValidity()) return;
+  const owner = modalSerial;
+  const isCurrent = () => owner === modalSerial && $('#modal').open && $('#'+form.id) === form;
+  if (!isCurrent() || !form.reportValidity()) return;
+  const closeIfCurrent = () => { if (!isCurrent()) return false; closeModal(); return true; };
   const buttons = $$('button',form);
+  const disabled = buttons.map(button => button.disabled);
   buttons.forEach(button => { button.disabled = true; });
-  try { await callback(); } catch (error) { modalError(error); } finally { buttons.forEach(button => { button.disabled = false; }); }
+  try { await callback({isCurrent,closeIfCurrent}); }
+  catch (error) { if (isCurrent()) modalError(error); }
+  finally { if (isCurrent()) buttons.forEach((button,index) => { button.disabled = disabled[index]; }); }
 }
 
 async function confirmAction(title, message, onConfirm, {label = '确认',danger = false,variant = '',description = ''} = {}) {
@@ -950,7 +922,7 @@ async function accountModal(platformId, accountId, groupId) {
   const field = (label,control,wide = false) => ui`<label class="account-setting${wide ? ' account-setting-wide' : ''}"><span>${label}</span>${control}</label>`;
   const toggle = (label,name,checked,hint = '',wide = false) => field(label,ui`<span class="account-switch-control"><input type="checkbox" role="switch" class="account-switch" name="${name}"${checked ? ' checked' : ''}>${hint}</span>`,wide);
   const translationFields = custom ? '' : `
-    ${field('翻译服务',ui`<input data-testid="account-service" readonly value="${escapeHTML({google:'Google 网页翻译',openai:'OpenAI API',libretranslate:'LibreTranslate'}[state.settings.translation?.provider] || '尚未配置')}" title="API 地址与凭据在全局设置中管理">`)}
+    ${field('翻译服务',ui`<input data-testid="account-service" readonly value="${escapeHTML({google:'Google 网页翻译',openai:serviceProfileLabel(state.settings.translation),gemini:'Gemini 原生 API',libretranslate:'LibreTranslate'}[state.settings.translation?.provider] || '尚未配置')}" title="API 地址与凭据在全局设置中管理">`)}
     ${toggle(t('自动翻译'),'autoTranslation',translation.incoming || translation.outgoing)}
     ${field(t('对方语言'),ui`<select name="outgoingTo" data-testid="account-outgoing-to">${languageOptions(translation.outgoingTo,false)}</select>`)}
     ${field(t('我方语言'),ui`<select name="to" aria-label="我方语言">${languageOptions(translation.to,false)}</select>`)}
@@ -1272,7 +1244,7 @@ async function replyModal(id) {
   const reply = state.quickReplies.find(item => item.id === id);
   if (!await showModal(reply ? '编辑快捷回复' : '新建快捷回复',ui`<form id="reply-form"><div class="modal-body"><div class="form-grid"><label>回复标题<input name="title" data-testid="reply-title" required maxlength="100" value="${escapeHTML(reply?.title || '')}" placeholder="例如：首次问候"></label><label>话术分组<input name="group" maxlength="60" value="${escapeHTML(reply?.group || '常用')}" placeholder="例如：客户服务"></label><label class="span-two">回复内容<textarea name="text" data-testid="reply-text" required maxlength="20000" placeholder="输入经常使用的回复内容">${escapeHTML(reply?.text || '')}</textarea></label></div><div id="modal-error" class="inline-error" hidden></div></div><div class="modal-footer"><button id="reply-cancel" class="button secondary" type="button">取消</button><button class="button primary" type="submit" data-testid="reply-save">保存回复</button></div></form>`)) return;
   $('#reply-cancel').onclick = closeModal;
-  $('#reply-form').onsubmit = event => { event.preventDefault(); const form = event.currentTarget; submitModal(form,async () => { await mutate('saveQuickReply',{...(reply ? {id} : {}),title:form.elements.title.value.trim(),text:form.elements.text.value.trim(),group:form.elements.group.value.trim() || '常用'}); closeModal(); toast('快捷回复已保存'); }); };
+  $('#reply-form').onsubmit = event => { event.preventDefault(); const form = event.currentTarget; submitModal(form,async ({closeIfCurrent}) => { await mutate('saveQuickReply',{...(reply ? {id} : {}),title:form.elements.title.value.trim(),text:form.elements.text.value.trim(),group:form.elements.group.value.trim() || '常用'}); if(closeIfCurrent())toast('快捷回复已保存'); }); };
 }
 
 async function copy(text, message = '已复制到剪贴板') { await invoke('copyText',{text}); toast(message); }
@@ -1490,42 +1462,7 @@ async function sendAIMessage() {
   }
 }
 
-async function loadModels(kind) {
-  const output = $(kind === 'ai' ? '#ai-test-result' : '#translation-test-result');
-  if (settingsDirty) { output.textContent = '请先保存设置，再读取模型。'; return; }
-  output.textContent = '正在读取服务返回的模型列表…';
-  try {
-    const result = await invoke('listModels',{kind});
-    if (!Array.isArray(result?.models)) throw new Error('服务未返回模型列表');
-    $(kind === 'ai' ? '#ai-models' : '#translation-models').innerHTML = result.models.map(id => ui`<option value="${escapeHTML(id)}"></option>`).join('');
-    output.textContent = `已读取 ${result.models.length} 个模型，请在模型名称中选择；列表不保证每个模型都适用当前接口。`;
-  } catch (error) { output.textContent = '读取失败：' + errorMessage(error); }
-}
-
-async function testAIService() {
-  const output = $('#ai-test-result'); if (settingsDirty) { output.textContent = '请先保存设置，再测试 AI 服务。'; return; }
-  $('#ai-test').disabled = true; output.textContent = '正在使用固定公开问题测试…';
-  try { const result = await invoke('testAI'); if (!result?.text) throw new Error('服务没有返回文本'); output.textContent = '测试返回：' + result.text; }
-  catch (error) { output.textContent = '测试失败：' + errorMessage(error); }
-  finally { $('#ai-test').disabled = false; }
-}
-
-
 async function openSettings() { await setPage('settings'); }
-
-async function testTranslationService() {
-  const output = $('#translation-test-result');
-  if (settingsDirty) { output.textContent = '请先保存当前设置，再测试翻译服务。'; return; }
-  $('#translation-test').disabled = true;
-  output.classList.remove('test-failed');
-  output.textContent = '正在使用固定公开短语 Hello world 测试…';
-  try {
-    const result = await invoke('testTranslation');
-    if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('服务没有返回有效译文。');
-    output.textContent = `测试返回：${result.text}${Number.isFinite(result.elapsedMs) ? `（${result.elapsedMs} ms）` : ''}。未使用聊天内容。`;
-  } catch (error) { output.textContent = `测试失败：${errorMessage(error)}`; output.classList.add('test-failed'); }
-  finally { $('#translation-test').disabled = false; }
-}
 
 function setupEvents() {
   $('#restart-update').onclick=run(async()=>{const result=await invoke('restartUpdate');if(result.phase==='current')toast(t('当前版本无需更新'));});
@@ -1609,7 +1546,7 @@ function setupEvents() {
   $('#conversation-label').onclick = run(async () => {
     const account = selectedAccount(), context = conversation(); if (!account || !context.id) return;
     if (!await showModal('当前聊天对象类型',ui`<form id="conversation-kind-form"><div class="modal-body"><p class="form-note">请按实际会话选择。仅保存到当前稳定对象标识；群翻译关闭时，群聊与频道不自动翻译；消息按各自已确认来源处理。</p><label class="form-grid">会话类型<select name="kind">${options([['unknown','未知（待识别）'],['private','私聊'],['group','群聊 / 频道']],account.chatSettings?.[context.id]?.kind || (context.kind === 'channel' ? 'group' : context.kind))}</select></label><div id="modal-error" class="inline-error" hidden></div></div><div class="modal-footer"><button class="button primary" type="submit">保存</button></div></form>`)) return;
-    $('#conversation-kind-form').onsubmit = event => { event.preventDefault(); const form = event.currentTarget; submitModal(form,async () => { await mutate('saveConversationTranslation',{accountId:account.id,conversationId:context.id,kind:form.elements.kind.value,translation:{}}); closeModal(); }); };
+    $('#conversation-kind-form').onsubmit = event => { event.preventDefault(); const form = event.currentTarget; submitModal(form,async ({closeIfCurrent}) => { await mutate('saveConversationTranslation',{accountId:account.id,conversationId:context.id,kind:form.elements.kind.value,translation:{}}); closeIfCurrent(); }); };
   });
   $('#toggle-translation-quickbar').onclick = () => { quickbarExpanded = !quickbarExpanded; renderSelectedAccount(); scheduleView(); };
   $('#toggle-translation-panel').onclick = run(async () => { setTranslationPanel(true); await setPage('workspace'); }); $('#translation-panel-close').onclick = () => setTranslationPanel(false);
@@ -1642,7 +1579,7 @@ function setupEvents() {
   });
   $('#settings-form').oninput = event => {
     if(!['setting-locale','setting-message-notice'].includes(event.target.id)){settingsDirty=true;settingsEditRevision++;}
-    if(event.target.closest('.voice-service') || $('#setting-voice-reuse-translation').checked && ['setting-translation-endpoint','setting-translation-key'].includes(event.target.id)) invalidateVoiceTools();
+    serviceSettings.handleInput(event);
   };
   $('#setting-message-notice').onchange=run(async()=>{
     const control=$('#setting-message-notice'),mode=control.value;control.disabled=true;
@@ -1664,29 +1601,18 @@ function setupEvents() {
     }catch(error){control.value=state.settings.locale||'zh-CN';throw error;}
     finally{control.disabled=false;}
   });
-  $('#setting-translation-provider').onchange = () => { if ($('#setting-translation-provider').value === 'openai' && !$('#setting-translation-endpoint').value) $('#setting-translation-endpoint').value = 'https://api.openai.com/v1'; renderTranslationProviderFields(); };
-  $('#translation-prompt-reset').onclick = () => { const input=$('#setting-translation-prompt');if(input.disabled)return;input.value='';settingsDirty=true;settingsEditRevision++;input.focus(); };
-  $('#translation-test').onclick = run(testTranslationService); $('#ai-test').onclick = run(testAIService);
-  $('#translation-models-load').onclick = run(() => loadModels('translation')); $('#ai-models-load').onclick = run(() => loadModels('ai'));
-  $('#setting-voice-reuse-translation').onchange = renderVoiceServiceFields;
-  $('#voice-models-read').onclick = run(() => voiceServiceAction('voiceModels'));
-  $('#voice-test').onclick = run(() => voiceServiceAction('testVoice'));
+  serviceSettings.bind();
   $('#settings-form').onsubmit = run(async event => {
-    event.preventDefault(); if (!event.currentTarget.reportValidity()) return; $('#settings-save').disabled = true;
+    event.preventDefault(); if (!event.currentTarget.reportValidity()) return; serviceSettings.assertCanSave(); $('#settings-save').disabled = true;
     const submittedRevision=settingsEditRevision;
     try {
       const closeMode=$('#setting-client-close-type').value;
-      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,messageNotice:$('#setting-message-notice').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,voice:{enabled:$('#setting-voice-enabled').checked,reuseTranslation:$('#setting-voice-reuse-translation').checked,audioModel:$('#setting-voice-model').value.trim(),endpoint:$('#setting-voice-endpoint').value.trim(),apiKey:$('#setting-voice-key').value},translation:{provider:$('#setting-translation-provider').value,endpoint:$('#setting-translation-endpoint').value.trim(),model:$('#setting-translation-model').value.trim(),prompt:$('#setting-translation-prompt').value,apiKey:$('#setting-translation-key').value},ai:{endpoint:$('#setting-ai-endpoint').value.trim(),model:$('#setting-ai-model').value.trim(),apiKey:$('#setting-ai-key').value}};
+      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,messageNotice:$('#setting-message-notice').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,voice:serviceSettings.read('voice'),translation:serviceSettings.read('translation'),ai:serviceSettings.read('ai')};
       for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration'],['setting-message-sound','messageSound']]) settings[key] = $('#'+id).checked;
       settings.tgChinese = $('#setting-tg-chinese-on').checked;
       await mutate('saveSettings',settings);
       if(settingsEditRevision===submittedRevision){
-        settingsDirty=false;fillSettings();
-        const voiceStatus=$('#voice-test-status');
-        if(voiceStatus.dataset.pendingSave==='true'){
-          delete voiceStatus.dataset.pendingSave;
-          voiceStatus.textContent='语音设置已保存；测试仅上传固定的 4 秒公开样本，不读取聊天语音。';
-        }
+        settingsDirty=false;fillSettings(true);
         toast('设置已保存；启动和硬件加速项在下次启动生效');
       }
       else{settingsDirty=true;toast('设置已保存；保存期间的新改动仍未保存。');}
@@ -1740,8 +1666,8 @@ async function start() {
       if (view.accountId && Object.hasOwn(view,'observedNewMessages')) {
         state.runtime.newMessages??={};
         if(view.observedNewMessages>0)state.runtime.newMessages[view.accountId]=view.observedNewMessages;else delete state.runtime.newMessages[view.accountId];
-        updateNewMessageCount(view.accountId,displayUnreadCount(view.accountId));renderSidebarApps();refreshAccountIndicators();
       }
+      if(view.accountId&&(view.accountState||Object.hasOwn(view,'nativeUnread')||Object.hasOwn(view,'observedNewMessages')))scheduleAccountIndicators(view.accountId,updateNewMessageCount(view.accountId,displayUnreadCount(view.accountId)));
       if (view.accountId && view.accountId !== state.selectedId) return;
       if(Object.hasOwn(view,'conversationKey')&&view.conversationKey!==currentView.conversationKey&&blockedChatAction?.scope!=='status')blockedChatAction=null;
       if(contextMenu?.backgroundId===state.selectedId && contextMenu.covered && (Object.hasOwn(view,'viewId')&&view.viewId!==contextMenu.backgroundViewId || view.url&&view.url!==contextMenu.backgroundURL || Object.hasOwn(view,'navigationRevision')&&view.navigationRevision!==contextMenu.backgroundRevision)) closeContextMenu();
@@ -1749,6 +1675,7 @@ async function start() {
       const documentChanged=['viewId','navigationRevision'].some(key=>Object.hasOwn(view,key)&&view[key]!==currentView[key]);
       if(documentChanged&&blockedChatAction?.scope==='status')blockedChatAction=null;
       currentView = {...currentView,...view,...(documentChanged&&!Object.hasOwn(view,'telegramLocalization')?{telegramLocalization:null}:{})};
+      microphonePermissions.refresh();
       if (view.url) $('#browser-address').textContent = view.url;
       if (view.title) $('#browser-page-title').textContent = view.title;
       if (Object.hasOwn(view,'error')) { $('#view-error').textContent = view.error || ''; $('#view-error').hidden = !view.error; scheduleView(); }

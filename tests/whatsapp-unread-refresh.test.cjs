@@ -5,7 +5,7 @@ const plain=value=>JSON.parse(JSON.stringify(value));
 
 // Run the production preload and its fixed native metadata reader. Only clocks,
 // Electron transport and the public native collection are isolated substitutes.
-function guest({platform='whatsapp'}={}) {
+function guest({platform='whatsapp',nativeEvents=false}={}) {
   let now=10000,nextId=0;
   const timers=new Map(),listeners=new Map(),ipcListeners=new Map(),sent=[],reads=[];
   const setTimer=(callback,delay=0,interval=0)=>{const id=++nextId;timers.set(id,{callback,at:now+Math.max(0,Number(delay)||0),interval});return id;};
@@ -13,15 +13,19 @@ function guest({platform='whatsapp'}={}) {
   const ipcRenderer={on(channel,callback){ipcListeners.set(channel,callback);},send(channel,payload){sent.push({at:now,channel,payload:plain(payload)});},invoke(){assert.fail('Unread refresh must not invoke a service or editor');}};
   const context=vm.createContext({window,location:{origin:'https://web.whatsapp.com',href:'https://web.whatsapp.com/'},crypto:{randomUUID:()=> 'public-unread-page-token'},document:{readyState:'loading',addEventListener(){},documentElement:{}},
     MutationObserver:class{observe(){}disconnect(){}},
-    require(name){assert.equal(name,'electron');return{ipcRenderer,contextBridge:{executeInMainWorld({func}){assert.equal(func.name,'readWhatsAppUnreadInMainWorld');reads.push(now);return func();}}};},
+    require(name){assert.equal(name,'electron');return{ipcRenderer,contextBridge:{executeInMainWorld({func,args=[]}){assert.equal(func.name,'readWhatsAppUnreadInMainWorld');reads.push(now);return func(...args);}}};},
     setTimeout:(callback,delay)=>setTimer(callback,delay),clearTimeout:id=>timers.delete(id),setInterval:(callback,delay)=>setTimer(callback,delay,delay),clearInterval:id=>timers.delete(id),console});
   vm.runInContext(source,context,{filename:'chat-preload.cjs'});
   context.fixtureNow=()=>now;
   context.fixturePlatform=platform;
+  context.fixtureNativeEvents=nativeEvents;
   vm.runInContext(`Date.now=fixtureNow;adapterName=fixturePlatform;config={settings:{readOnlyInspection:false},translation:{incoming:false,outgoing:false}};
     fixtureChat={__x_unreadCount:0,__x_archive:false,__x_mute:{expiration:0}};
     for(const key of ['body','contact','name','msgs'])Object.defineProperty(fixtureChat,key,{get(){throw Error('Unread refresh touched private content');}});
-    window.require=name=>{if(name==='WAWebChatCollection')return{ChatCollection:{_models:[fixtureChat]}};if(name==='WAWebFrontendChatGetters')return{getShouldAppearInList:()=>true};throw Error('Unexpected native module');};`,context);
+    fixtureVisits=0;fixtureListeners=new Map();
+    fixtureCollection={_models:[fixtureChat],...(fixtureNativeEvents?{on(name,callback){const list=fixtureListeners.get(name)||new Set();list.add(callback);fixtureListeners.set(name,list);},off(name,callback){fixtureListeners.get(name)?.delete(callback);}}:{})};
+    fixtureGetters={getShouldAppearInList:()=>{fixtureVisits++;return true;}};
+    window.require=name=>{if(name==='WAWebChatCollection')return{ChatCollection:fixtureCollection};if(name==='WAWebFrontendChatGetters')return fixtureGetters;throw Error('Unexpected native module');};`,context);
   sent.length=0;
   const run=code=>vm.runInContext(code,context);
   return {reads,sent,timers,run,
@@ -103,4 +107,26 @@ test('无arrival或DOM变化时普通后备仍同步read清零，快路径不取
   const g=guest();g.start();g.setCount(5);g.publish();g.advance(1);g.setCount(0);g.advance(999);
   assert.deepEqual(g.snapshots().map(value=>value.count),[5,0]);assert.deepEqual(g.reads,[10000,11000]);
   assert.ok(g.sent.every(event=>event.channel==='free:chat:unread'));
+});
+
+test('无事件接口的fast读取本身已完整审计，一秒fallback不额外提前全集walk',()=>{
+  const g=guest();g.start();g.publish();g.advance(900);g.setCount(4);g.refresh();
+  assert.deepEqual(g.reads,[10000,10900]);assert.equal(g.run('fixtureVisits'),2);
+  g.advance(100);assert.deepEqual(g.reads,[10000,10900],'The ordinary tick must not repeat the full audit just 100ms later');
+  g.advance(899);assert.equal(g.reads.length,2);g.advance(1);
+  assert.deepEqual(g.reads,[10000,10900,11900]);assert.equal(g.run('fixtureVisits'),3);
+  assert.deepEqual(Object.keys(g.snapshots().at(-1)).sort(),['count','pageToken','source','state'],'Internal scheduling metadata never crosses the original unread IPC');
+});
+
+test('有原生事件的fast增量读取不推迟完整audit，漏事件一秒内补正',()=>{
+  const g=guest({nativeEvents:true});g.start();g.publish();
+  for(let index=1;index<=9;index++){
+    g.advance(100);g.setCount(index);g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");g.refresh();
+  }
+  assert.equal(g.run('fixtureVisits'),10);assert.equal(g.snapshots().at(-1).count,9);
+  g.setCount(20);g.advance(100);
+  assert.equal(g.reads.at(-1),11000);assert.equal(g.run('fixtureVisits'),11);assert.equal(g.snapshots().at(-1).count,20);
+  g.advance(100);g.setCount('unknown');g.run("for(const callback of fixtureListeners.get('change:unreadCount'))callback(fixtureChat)");g.refresh();
+  assert.equal(g.snapshots().at(-1).state,'unavailable');assert.equal(Object.hasOwn(g.snapshots().at(-1),'count'),false);
+  assert.equal(Object.hasOwn(g.snapshots().at(-1),'nextAuditAt'),false);
 });

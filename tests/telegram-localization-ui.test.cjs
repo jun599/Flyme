@@ -9,20 +9,22 @@ const copy=value=>JSON.parse(JSON.stringify(value));
 // Telegram scripts, network, real profiles or language-pack side effects.
 function harness(settings={}) {
   const nodes=new Map(),node=selector=>{
-    if(!nodes.has(selector))nodes.set(selector,{id:selector.slice(1),value:'',checked:false,disabled:false,hidden:true,textContent:'',innerHTML:'',dataset:{},closest:()=>null,querySelector:()=>null,querySelectorAll:()=>[],setAttribute(){},getAttribute(){return null;},classList:{contains:()=>false,toggle(){}}});
+    if(!nodes.has(selector))nodes.set(selector,{id:selector.slice(1),value:'',checked:false,disabled:false,hidden:true,textContent:'',innerHTML:'',dataset:{},closest:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},setAttribute(){},getAttribute(){return null;},classList:{contains:()=>false,toggle(){}}});
     return nodes.get(selector);
   };
   node('#setting-client-close-type').value='2';
+  const serviceSettings=require('./fixtures/service-settings-double.cjs')(id=>node('#'+id));
   const calls=[],toasts=[];
   let saved={accounts:[{id:'A',name:'Public TG K',platform:'telegram-k',translation:{}},{id:'B',name:'Public other',platform:'whatsapp',translation:{}}],selectedId:'A',platforms:[],groups:[],quickReplies:[],runtime:{},settings:{clientShowType:1,clientCloseType:2,translation:{provider:'none'},translationTool:{from:'auto',to:'zh'},ai:{},...settings}};
   let gate=Promise.resolve();
   const tag=(strings,...values)=>strings.reduce((result,text,index)=>result+text+(values[index]??''),'');
-  const context=vm.createContext({document:{querySelector:node,querySelectorAll:()=>[]},matchMedia:()=>({matches:false}),recordToast:(message,error)=>toasts.push({message,error:!!error}),window:{FreeLocaleData:{messages:{}},FreeI18n:{createI18n:()=>({t:key=>key,ui:tag,html:value=>value})},FreeSettingsIntent:{autoLaunchPatch},free:{invoke:async(action,input)=>{
+  const context=vm.createContext({document:{querySelector:node,querySelectorAll:()=>[]},matchMedia:()=>({matches:false}),recordToast:(message,error)=>toasts.push({message,error:!!error}),window:{FreeServiceConfig:require('../src/service-config.js'),FreeServiceSettings:{create:()=>serviceSettings},FreeLocaleData:{messages:{}},FreeI18n:{createI18n:()=>({t:key=>key,ui:tag,html:value=>value})},FreeSettingsIntent:{autoLaunchPatch},free:{invoke:async(action,input)=>{
     assert.equal(action,'saveSettings');
     const payload=copy(input);calls.push({action,input:payload});await gate;
     saved={...saved,settings:{...saved.settings,...payload}};return copy(saved);
   }}}});
   assert.match(source,/\nstart\(\);\s*$/);
+  vm.runInContext(fs.readFileSync(require.resolve('../src/renderer/microphone-permissions.js'),'utf8'),context);
   vm.runInContext(source.replace(/\nstart\(\);\s*$/,''),context);
   vm.runInContext(`localeInitialized=true;
     renderSidebarApps=renderPlatforms=renderAccounts=renderReplies=renderServiceStatus=renderToolLanguages=invalidateToolTranslation=renderAbout=refreshContextMenu=scheduleView=applyTheme=()=>{};

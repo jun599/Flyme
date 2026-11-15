@@ -68,22 +68,34 @@ test('does not execute top-level statements or export candidates',()=>{
   assert.equal(globalThis.telegramContractExecuted,undefined);
 });
 
-test('missing clock is a core contract failure',()=>{
-  assert.throws(()=>discoverTelegramContract(all.replace('serverTime as publicClock','getState as publicClock')),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/server clock: not found/});
+test('missing clock disables arrivals without disabling context or voice',()=>{
+  const result=discoverTelegramContract(all.replace('serverTime as publicClock','getState as publicClock'));
+  assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+  assert.match(result.unavailable.arrivals,/server clock: not found/);
+  assert.equal(result.exports.clock,undefined);assert.equal(result.exports.addActionHandler,undefined);
+  assert.equal(result.exports.getCurrentList,'publicList');assert.equal(result.exports.getVoice,'publicVoice');
 });
 
 test('ambiguous core function is refused rather than choosing the first',()=>{
   const duplicate=`function anotherClock(){return Math.floor(Date.now()/1000)+offset} export {anotherClock as alternateClock}`;
-  assert.throws(()=>discoverTelegramContract(all+duplicate),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/server clock: ambiguous/});
+  const result=discoverTelegramContract(all+duplicate);
+  assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+  assert.match(result.unavailable.arrivals,/server clock: ambiguous/);assert.equal(result.exports.clock,undefined);
 });
 
 test('current-list getter must use the native byTabId selector',()=>{
-  assert.throws(()=>discoverTelegramContract(all.replace('global.byTabId[tab]','global.arbitraryTabs[tab]')),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/current message list: not found/});
+  const result=discoverTelegramContract(all.replace('global.byTabId[tab]','global.arbitraryTabs[tab]'));
+  assert.deepEqual(result.capabilities,{context:false,arrivals:true,voice:false});
+  assert.match(result.unavailable.context,/current message list: not found/);
+  assert.match(result.unavailable.voice,/voice current message list: not found/);
+  assert.equal(result.exports.getCurrentList,undefined);assert.equal(result.exports.getMessage,undefined);
 });
 
 test('global getter and action observer cannot bind different facades',()=>{
   const source=all.replace('actionListener=facade.addActionHandler','actionListener=unrelatedFacade.addActionHandler');
-  assert.throws(()=>discoverTelegramContract(source),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/global facade: not found/});
+  const result=discoverTelegramContract(source);
+  assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+  assert.match(result.unavailable.arrivals,/action observer export: not found/);
 });
 
 test('two valid global facades are an explicit ambiguity',()=>{
@@ -97,12 +109,41 @@ test('duplicate facade properties cannot disguise the actual store getter',()=>{
 
 test('asynchronous or generator functions cannot stand in for synchronous contracts',()=>{
   for(const keyword of ['async function serverTime','function* serverTime']){
-    assert.throws(()=>discoverTelegramContract(all.replace('function serverTime',keyword)),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/server clock: not found/});
+    const result=discoverTelegramContract(all.replace('function serverTime',keyword));
+    assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+    assert.match(result.unavailable.arrivals,/server clock: not found/);
   }
 });
 
 test('action observer must initialize the same native callback list',()=>{
-  assert.throws(()=>discoverTelegramContract(all.replace('handlers[name]=[]','differentHandlers[name]=[]')),{code:'TELEGRAM_CONTRACT_UNSUPPORTED',message:/global facade: not found/});
+  const result=discoverTelegramContract(all.replace('handlers[name]=[]','differentHandlers[name]=[]'));
+  assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+  assert.match(result.unavailable.arrivals,/action observer: not found/);
+});
+
+test('missing observer property or export only disables arrivals',()=>{
+  for(const source of [all.replace('addActionHandler:observe,',''),all.replace('actionListener as publicAction,','')]){
+    const result=discoverTelegramContract(source);
+    assert.deepEqual(result.capabilities,{context:true,arrivals:false,voice:true});
+    assert.match(result.unavailable.arrivals,/action observer(?: export)?: not found/);
+    assert.equal(result.exports.addActionHandler,undefined);
+  }
+});
+
+test('ambiguous observer and current-list exports are not used by their consumers',()=>{
+  const observer=discoverTelegramContract(all+'const extraAction=facade.addActionHandler;export {extraAction};');
+  assert.equal(observer.capabilities.context,true);assert.equal(observer.capabilities.arrivals,false);
+  assert.match(observer.unavailable.arrivals,/action observer export: ambiguous/);
+  const list=discoverTelegramContract(all+`function otherList(global,...[tab=tabId()]){let {messageLists:lists}=selectTab(global,tab);if(lists.length)return lists[lists.length-1]}export {otherList};`);
+  assert.deepEqual(list.capabilities,{context:false,arrivals:true,voice:false});
+  assert.match(list.unavailable.context,/current message list: ambiguous/);
+});
+
+test('independent missing capabilities retain only the validated shared store',()=>{
+  const result=discoverTelegramContract(core.replace('listGetter as publicList,','').replace('serverTime as publicClock','getState as publicClock'));
+  assert.deepEqual(result.exports,{getGlobal:'publicGlobal'});
+  assert.deepEqual(result.capabilities,{context:false,arrivals:false,voice:false});
+  assert.deepEqual(Object.keys(result.unavailable),['context','arrivals','voice']);
 });
 
 test('missing optional voice functions do not disable text context and arrivals',()=>{

@@ -77,13 +77,16 @@ test('实际main媒体cache retain只随任务/owner/资产元数据签名变化
 });
 
 test('真实did-start-navigation先递增revision再排clear-cache，旧排队retain失效而新clear确实执行',async()=>{
-  const h=cacheHarness(),contents=new EventEmitter(),grants=new Map([['public-grant',{}]]),navigations=[];
-  Object.assign(h.scope,{contents,record:h.a,id:'a',navigationEpoch:1,grants,clipboardWriteGesture:{public:true},viewCreationErrors:new Map([['a','public-old-error']]),chatBridge:{beginNavigation:record=>navigations.push(record.navigationRevision)},reportView(){}});
+  const h=cacheHarness(),contents=new EventEmitter(),navigations=[];
+  const wc=h.a.view.webContents;wc.getURL=()=> 'https://web.whatsapp.com/';
+  h.a.permissions=new (require('../src/permissions.cjs').ViewPermissions)(wc,()=>true);
+  h.a.permissions.grant(h.a.permissions.scope(wc,'media',{mediaTypes:['audio']}));
+  Object.assign(h.scope,{contents,record:h.a,id:'a',navigationEpoch:1,clipboardWriteGesture:{public:true},viewCreationErrors:new Map([['a','public-old-error']]),chatBridge:{beginNavigation:record=>navigations.push(record.navigationRevision)},reportView(){}});
   vm.runInContext(section("  contents.on('did-start-navigation'","  contents.on('render-process-gone'"),h.context);
   h.scope.retainTaskMediaCaches({state:{jobs:[mediaJob()]}});
   contents.emit('did-start-navigation',{isMainFrame:false,isSameDocument:false});assert.equal(h.a.navigationRevision,1);assert.notEqual(h.a.taskMediaCacheReferences,null);
-  contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});await h.settle();
-  assert.equal(h.a.navigationRevision,2);assert.equal(h.a.taskMediaCacheReferences,null);assert.deepEqual(h.requests,[{id:'a',revision:2,payload:{action:'clear-cache',platform:'whatsapp'}}],'the stale revision-1 retain is skipped; revision-2 clear must reach the current page');assert.deepEqual(navigations,[2]);assert.equal(grants.size,0);assert.equal(h.scope.clipboardWriteGesture,null);
+  contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false,url:wc.getURL()});await h.settle();
+  assert.equal(h.a.navigationRevision,2);assert.equal(h.a.taskMediaCacheReferences,null);assert.deepEqual(h.requests,[{id:'a',revision:2,payload:{action:'clear-cache',platform:'whatsapp'}}],'the stale revision-1 retain is skipped; revision-2 clear must reach the current page');assert.deepEqual(navigations,[2]);assert.equal(h.a.permissions.microphone().allowed,true,'same-origin consent survives without retaining stale media cache or clipboard gestures');assert.equal(h.scope.clipboardWriteGesture,null);
   contents.emit('did-start-navigation',{},'https://web.whatsapp.com/',false,true);await h.settle();assert.equal(h.a.navigationRevision,3);assert.equal(h.requests.at(-1).revision,3);assert.equal(h.requests.at(-1).payload.action,'clear-cache');
   h.scope.clearTaskMediaCache(h.a);h.a.navigationRevision++;await h.settle();assert.equal(h.requests.length,2,'a later navigation invalidates queued work from the prior page');assert.deepEqual(h.diagnostics,[]);
 });

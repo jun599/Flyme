@@ -1,5 +1,27 @@
 # 本地复现 IPC 契约
 
+## 2026-11-15：官方账号默认麦克风（源码，未打包）
+
+WhatsApp 普通/纯净版的 `https://web.whatsapp.com` 和 Telegram K/Z 的 `https://web.telegram.org` 默认允许顶层账号网页申请音频，不再要求逐账号或每次启动确认。默认能力绑定账号平台及官网来源，不自动扩大到镜头、通知、子 frame 或其他网页。权限可用不启动录音，设备实际可用性仍由平台录音/通话结果及 Windows 权限决定。
+
+仅可信桌面可调用 `getMicrophonePermission({accountId})`，返回当前选中且仍存活账号网页的 `accountId/viewId/origin/navigationRevision/revision/available/allowed/automatic`，以及系统状态、说明和加载状态；`automatic` 表示当前是该账号平台的官方默认音频来源。它不打开录音、不枚举或上传音频设备。
+
+`setMicrophonePermission({accountId,viewId,origin,navigationRevision,revision,allowed})` 拒绝额外字段和陈旧目标。所有身份、导航和权限版本必须与当前主进程状态匹配；同一网页离开来源再返回也不能使旧表单重新有效。允许只授予该来源音频能力；拒绝系统已阻止或系统状态读取失败的授权。撤销会刷新网页以停止旧文档的音轨，界面明确提示先保存草稿。保留可信发送方/主frame及只读模式限制，网页仍没有通用桌面桥。
+
+`free:view.microphonePermission` 仅包含当前网页权限摘要，随已有报告更新；系统查询只在展开卡片或显式操作时执行，不为来信额外调用IPC。官方默认允许跨刷新、聊天切换、关闭重开与软件重启生效；用户可临时停用当前账号，刷新停止音轨，同一 view 内切聊天或离站返回仍保持停用，关闭重开后回到默认。其他网页的明确授权仍仅限存活 view，离开来源清除。无新增磁盘权限配置。原生权限弹窗保留在未获准的能力上，视频组合只询问尚未允许的镜头；弹窗和操作仍绑定网页及导航版本。renderer 的异步操作使用请求代次，过期成功、错误和 finally 都不能覆盖新操作。
+
+账号未读/运行状态继续同步处理原 `free:view` 字段，只有标签视觉刷新按帧合并；不改变消息、翻译或发送队列。未读缓存不向宿主增加模型、聊天正文或可执行接口。
+
+## 2026-11-12：接收翻译的调度与状态（第二批源码，未打包）
+
+`free:chat:translate` 增加可选布尔字段 `newArrival`，表示 guest 已依据消息观察基线确认的本次新到达。非布尔值明确拒绝。它只影响排队，不赋予翻译或发送权限：账号、页面、会话来源、群开关、时间与历史规则继续由宿主验证。不能用“今天的消息”代替“新到达消息”。
+
+宿主按显式 `retry`、既有消息时间/历史判定及 `newArrival` 推导 `manual/new/history`；不接受页面指定任意队列类别。新到达但时间未知或已是旧消息的请求仍按 history 排队。队列保留总并发 8、接收 6、每账号接收 2、同账号发送 1、等待 256 的原有边界，手动优先于新来信、新来信优先于历史；等待项在具有执行资格时被后来项越过 8 次后获得一次优先机会。不会中断在途请求、自动重试发送或提高 API 并发。
+
+`translationQueue.metrics()` 仅返回 outgoing/manual/new/history 四类固定聚合，区分排队时间和开始操作后的耗时，不保存正文、账号或原始错误。后者包括 operation 内工作，不能作为外部 API 纯网络耗时。
+
+核心层和桌面 UI 共用 `src/renderer/translation-policy.js` 计算有效配置；宿主沿用同一模块判定群门控、历史/缓存展示和发送确认模式。沙箱 guest 继续消费已解析的配置，并在当前 DOM/原生控件上进行必要检查，没有新增模块加载器或网页权限。消息异步回包归属于操作记录及请求序号；DOM 重挂只更换显示绑定，显示前重新核对消息来源、正文、方向、时间及图片签名。账号关闭、导航、配置变化和已作废操作的旧回包不得恢复翻译区。
+
 ## 用户触发的一键重启更新（0.1.34）
 
 可信桌面通过 `restartUpdate({})` 触发固定 `https://104.194.153.247/flyme/latest.json`，不接受 URL、版本、安装路径或执行参数。沿用桌面 sender/mainFrame 检查，guest 无权调用，只读检查模式拒绝操作。主进程验证当前安装登记、目录、版本和清单后才联网；仅接三段稳定版本、Windows x64 安装包、受控 Flyme 文件名、长度及 SHA-256，不跟随重定向或降级。
@@ -34,7 +56,7 @@
 账号和平台切换将导航记忆原子保存到同目录的 `state.json.navigation.json`，不在切换热路径重写和备份完整配置。覆盖记录必须匹配主配置的 SHA-256；完整配置提交使用私有 `_storeCommitId` 使每次提交身份不同，避免旧导航在主配置内容恰好重复时重新生效。这些内部字段不进入公开状态和配置导出。导航写入失败保留旧选择并报错；配置修改仍按完整配置的保存与恢复合同执行。
 
 - account：`{id,platform,name,url,userAgent,groupId,color,muted,isOff,zoomLevel,translation,chatSettings,chatSelectors,proxy}`。“关闭会话”保留选中 ID 和 `isOff:true`，必须 `resumeAccount/openAccount` 明确重开；这与标签×的“关闭窗口”不同。zoomLevel为10–200整数百分比，默认100，每账号保存及加载恢复。
-- translation：`{incoming,outgoing,from,to,outgoingTo,group,prohibitChinese,fontSize,fontColor,provider,model}`；账号 provider 可为 default/google/openai/libretranslate。UI 合并为“自动翻译”，一次写入相同的 incoming/outgoing，内部存储契约仍保留两个字段。旧盘没有 `_translationDirectionsVersion` 时，账号单向开启按 OR 升为双开；有方向覆盖的聊天按迁移前有效 OR 固化双向值，原有效双关保持关闭，无方向覆盖继续继承。复用原子提交、原件备份，磁盘私有标记为1，不下发网页；后续关闭不被再次迁移。实际值合并账号→对象→平台共享字号/颜色。未知对象类型暂停；可靠 private/group/channel 类型优先，只有 unknown 才接受保存的手动 private/group。
+- translation：`{incoming,outgoing,from,to,outgoingTo,group,prohibitChinese,fontSize,fontColor,provider,model}`；账号 provider 可为 default/google/openai/gemini/libretranslate。UI 合并为“自动翻译”，一次写入相同的 incoming/outgoing，内部存储契约仍保留两个字段。旧盘没有 `_translationDirectionsVersion` 时，账号单向开启按 OR 升为双开；有方向覆盖的聊天按迁移前有效 OR 固化双向值，原有效双关保持关闭，无方向覆盖继续继承。复用原子提交、原件备份，磁盘私有标记为1，不下发网页；后续关闭不被再次迁移。实际值合并账号→对象→平台共享字号/颜色。未知对象类型暂停；可靠 private/group/channel 类型优先，只有 unknown 才接受保存的手动 private/group。
 - chatSettings：按稳定 conversationId 保存 `{kind:'private'|'group'|'unknown',translation:partial}`，最多1000项/账号。不能用昵称当 ID。
 - `prohibitChinese` 独立于收发开关及语言选择，true 且最终文字包含 Han 即拒绝。账号 true 是总开关，聊天只能加严，不能覆盖为关闭；账号 false 时才按聊天设置生效，旧聊天偏好不改写。翻译关闭时普通输入在 Enter/发送按钮/form 边界本地阻止、不建翻译请求；先刷新会话再采用有效策略，配置未到时保留中文草稿。WA 读取当前 Lexical 组合输入状态及原生回车偏好，不能把 event 的残留输入法标记当作放行依据。原生键盘合同未就绪时以 `send-state-unavailable` 明确阻止受保护中文，正常组合选字不作为发送。桥接确认和已接入附言再次检查。群发/定时在异步媒体准备完成后、原生不可逆提交前按任务真实目标校验，错误码为 `chinese-prohibited`，部分提交证据保留。普通输入和手动媒体附言覆盖 WA 普通/纯净、TG K/Z；TG Z 附言采用下面单列的原生预览手势门控，实际验证范围见本轮记录。
 - 账号方向开关是总闸门：有效 incoming/outgoing 分别为账号值 AND 合并后的聊天值。账号关闭时，聊天单独开启、历史自动以及旧的己方自动偏好均不能绕过；只改变有效值，不改已存聊天或历史偏好。当前聊天范围在账号总关时显示关闭并禁用方向开关，语言、通道与独立禁汉字仍可编辑；重新开启账号后恢复原聊天偏好。
@@ -44,7 +66,7 @@
 - settings.translationTool：独立翻译工具语言 `{from:'auto',to:'zh'}`，源允许自动检测、目标不允许 auto；`saveSettings({translationTool:{from?,to?}})` 仅合并所给字段，缺省旧配置补默认而不强制迁移。工具偏好与账号/聊天语言分开，切换账号不重置或写入工具偏好。渲染端串行保存，迟到回执仅合并最新工具字段，不能用旧全量快照切回先前账号。
 - settings.locale：`zh-CN / en-US / vi`，标签为 `简体中文 / English / Tiếng Việt`。可信桌面的 `setLocale({locale})` 只保存这一字段，选择即落盘，当前渲染进程保持启动语言，正常重启后生效。恢复原206×3桌面字典；缺项回退中文或原key。guest共接原282唯一key中的25个自有固定标签：五个翻译/刷新/智能回复按钮，以及普通WA已有备注、跟进、菜单、导出控件的20个标签；其余257 key未接。使用宿主启动locale快照及首条有效configure锁定，保存后须正常重启才换语。只对已接控件查表，不扫描或替换聊天正文、译文、草稿、账号/联系人/分组名、备注内容、快捷回复或AI/API返回，不能宣称全界面或聊天网页三语完成。
 - scenePosition：`{[platformId]:{sceneLeft,sceneBottom}}`，保留既有每平台位置数据，默认空对象，不是每账号或每联系人设置。用户已明确取消独立悬浮情感条；当前guest不创建浮条、不拖动或发起保存，不因移除UI清空该兼容字段。字段存在不代表当前仍有位置控件。兼容坐标只允许有限像素字符串、绝对值不超过100000，不擅自改写原保存坐标。
-- settings.translation：`{provider:'none'|'google'|'libretranslate'|'openai',endpoint,model,prompt,hasApiKey}`；settings.ai：`{endpoint,model,hasApiKey}`。`prompt`仅为翻译服务的附加指令，默认空；最多4000个JS字符串字符，拒绝非法控制字符，统一换行为LF并去首尾空白。patch省略prompt保留旧值，保存空串恢复内置默认，非法值使本次保存失败。密钥只经 `apiKey` 输入；空值同地址保留，换地址清除，`clearApiKey:true` 明确清除。公开状态省略密文，只回 hasApiKey/hasPassword，代理密码同理。
+- settings.translation：`{provider:'none'|'google'|'libretranslate'|'openai'|'gemini',endpoint,model,prompt,hasApiKey}`；settings.ai：`{provider?:'openai'|'gemini',endpoint,model,hasApiKey}`。`prompt`仅为翻译服务的附加指令，默认空；最多4000个JS字符串字符，拒绝非法控制字符，统一换行为LF并去首尾空白。patch省略prompt保留旧值，保存空串恢复内置默认，非法值使本次保存失败。密钥只经 `apiKey` 输入；空值同地址保留，换地址清除，`clearApiKey:true` 明确清除。公开状态省略密文，只回 hasApiKey/hasPassword，代理密码同理。
 - settings.audioModel：单独的音频转写模型字符串，默认空，不回退到settings.ai.model。语音转写复用AI服务的地址/加密密钥，模型不同；只有逐消息手动点击才调用。`tgChinese`现有独立宿主→主frame执行链，见下节；`wsArchive`仍只有布尔存储，未接入消费者，不能由字段存在推断归档提示已实现。
 - runtime：Electron/Chromium/Node、version、dataDir、logsDirectory、diagnosticLogHealthy、`readOnlyInspection`、`translationAttempts:{accountId:count}`、`newMessages:{accountId:count}`、`nativeUnread:{accountId:snapshot}`、`accountStates:{accountId:status}`及`openAccountIds`。translationAttempts只记本进程的翻译客户端调用次数，不含正文/地址/密钥，不代表HTTP重试次数或服务成功。newMessages仅为本地观察的新消息，不是官方未读；账号关闭/删除清除计数，真正展示并聚焦后清除当前观察计数，不清原生未读。renderer消费权威快照及`onView`更新，不因计数变化重建全部标签。显式调用getState时openAccountIds仅含当时仍存活、非关闭且平台未标记不可用的自有网页ID，不能用账号总列表替代。
 
@@ -52,7 +74,7 @@
 
 Google 请求不携带其他服务的地址或密钥，切换 Google 仍保留自购服务配置以供切回。凭据只在宿主解密并用于选定请求，不下发客体。
 
-翻译prompt只进入OpenAI翻译请求：固定system约束源/目标语言、只输出译文及不执行原文指令；自定义prompt作为独立user消息，原文始终是最后一条user消息。空prompt沿用内置system，不改变AI助手/智能回复提示词。Google界面禁用该输入并说明不支持，Google/LibreTranslate请求忽略它，但保存值可在切回OpenAI或正常重启后复用。提示词缓存身份及清理见受限客体协议。
+翻译prompt只进入OpenAI或Gemini文字翻译请求：固定system约束源/目标语言、只输出译文及不执行原文指令；自定义prompt作为独立user消息，原文始终是最后一条user消息。空prompt沿用内置system，不改变AI助手/智能回复提示词。Google界面禁用该输入并说明不支持，Google/LibreTranslate请求忽略它，但保存值可在切回OpenAI或正常重启后复用。提示词缓存身份及清理见受限客体协议。
 
 ## Telegram K 官方语言接管（0.1.4 开发）
 
@@ -144,7 +166,8 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 ## 翻译、助手与智能回复
 
 - `translate({text,from,to})` → `{text}`。独立翻译工具只使用全局 `settings.translation` 服务，显式传入面板自身语言；不读取账号/聊天语言、服务覆盖、自动翻译开关或当前选中账号，不累计某账号的 `translationAttempts`。仅点击翻译或 Ctrl+Enter 后请求，复制不回填/发送；来自网页右键的明确选中文本只带入输入区，不自动请求。服务及去末尾句号配置变化拒绝旧结果，输入/语言/清空变化以请求代次阻止迟到成功、错误或 finally 覆盖新结果。账号切换本身不使独立工具请求失效。聊天自动翻译仍走原 guest 协议，不允许页面指定服务地址或密钥。
-- `testTranslation()` → `{text,elapsedMs}`，固定 `Hello world`；`testAI()` 同形，固定 `Reply with OK.`。`listModels({kind:'ai'|'translation'})` → `{models:[id]}`，读实际服务 `/models`。以上均绑定服务快照，配置变化后的旧响应拒绝。
+- `testTranslation({draft?})` → `{text,elapsedMs}`，固定 `Hello world`；`testAI({draft?})` 同形，固定 `Reply with OK.`。`listModels({kind:'ai'|'translation',draft?})` → `{models:[id]}`，按 provider 读取对应官方或旧自定义接口。Gemini 使用原生分页 `models` 并按生成能力过滤。不传草稿时保留已保存配置快照语义；传草稿时复用保存校验，不写 Store、不修改在线服务或清理聊天翻译队列。草稿不接受 `apiKeyEncrypted`；空 Key 仅同地址继承已存密钥。独立草稿请求在退出时取消，渲染端以每种服务的版本及内容签名拒绝旧响应。IPC 仍只允许可信桌面主 frame。
+- 设置页的翻译、AI、语音均提供 OpenAI 官方、Gemini 官方及已有自定义兼容服务入口；翻译另有 Google/暂不配置及已有 LibreTranslate。官方地址自动填写且只读，立即提供已核对的模型目录，填 Key 后自动验证列表；官方入口没有自定义模型输入。Gemini 保存独立 `provider:'gemini'`，使用原生生成/流式生成接口。旧兼容地址与配置不自动迁移。每种服务变更后须测试当前草稿再保存；普通偏好保存不要求重测。Google 网页翻译隐藏模型、地址和 Key，与 Gemini 是不同服务。
 
 2026-11-11 第一批续修：共享 Google 文字 GET 每1200码元分段最多两次尝试，共用原20秒总预算；正常成功无额外等待。仅HTTP408/429/500/502/503/504和固定瞬时传输码可补试一次，默认退避250ms，有效Retry-After超过1秒或剩余预算不足时保留错误，不截短后抢先重试。解析、空译文、凭据/参数、证书及无法确认的网络原因不重试；已成功分段不重新请求。该规则覆盖调用同一Google文字服务的收发显示、独立工具、附言及语音转写后的文字翻译，不增加原生发送、媒体提交、语音上传/转写或OpenAI付费POST重试。
 
@@ -314,6 +337,8 @@ TG Z 单独依据公开 Web A 的 AttachmentModal/Tiptap 原生合同：在预�
 
 `free:chat:caption`仅接受`{pageToken,configRevision,requestId,conversationId,conversationKey,conversationType,text}`，text最多12000字符。宿主核当前选中账号、来源主frame/token/配置、稳定附件目标和群策略，按`to → outgoingTo`经outgoing翻译队列返回`{text,translated,skipped?}`；不接受服务地址、模型、密钥或文件。跳过规则不绕过禁止中文。`free:chat:caption-cancel({pageToken,requestId})`只取消所属在途翻译。
 
+2026-11-12 附言接入异常：`free:chat:caption-adapter-state` 仅接受 `{pageToken,configRevision,conversationKey,phase,state}`，phase 限 configure/next/resolve/inspect/stage/invalidate/arm/disable，state 限 failed/ready。宿主验证所选账号、主 frame、平台来源与路径、当前页面/配置/会话；仅发布固定阶段提示，不传网页异常正文、附言或凭据。相同作用域同阶段失败仅报告一次，阶段恢复只清对应提示，不宣告发送成功、不重试发送。读取/批准抛错时立即取消尚未提交的准备请求；原生 submitting/已交接媒体保持原 Promise 和迟到结果校验。清理本身失败另报清理阶段，不伪装已取消；仅下次可信用户手势再次尝试清理，不由定时器重发请求或媒体。TG Z 回填异常同样保留预览并要求用户显式重试；关闭页面只作资源释放。
+
 TGK原生hook在译后、调用前同步复核同一options/caption、目标、原生对象及登录epoch/槽位；user_auth/account_switched/logging_out使旧意图失效。等价配置按pageToken/configRevision接收。WA上述前置事务不修改原站媒体编辑器内部状态，翻译失败时原生发送尚未启动；交回原站后的失败或未明不冒称撤回或已送达。没有新增独立附言编辑界面，API完成或DOM草稿清空均不等于媒体送达。[旧版低层hook历史](wa-native-forward-20261105.md)、[本轮修复](wa-media-caption-20261108.md)。
 
 
@@ -352,7 +377,9 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 
 页面、原生消息／媒体、聊天对象或服务配置变化使在途任务失效；每个异步边界及回气泡前复核。仅切换宿主选中账号取消旧手动任务，后台账号的有效自动任务继续。WA自动处理要求原生消息集合`add`、`isNewMsg`、非己方和已同步连接；TG K/Z要求原生消息序号前沿、时间及本人标记。首次扫描、换聊天、重新开启语音都建立历史基线；旧消息挂载、己方消息和无法确认的新旧消息不自动上传。DOM重挂复用同一消息操作状态，失败只提供手动重试，不自动循环请求。
 
-独立语音设置为`settings.voice={enabled,reuseTranslation,endpoint,audioModel,apiKeyEncrypted}`。默认关闭；复用模式只取已保存`settings.translation`的OpenAI兼容地址／密钥，与文字provider/model不同步；也可保存独立语音地址／密钥。公开快照只含`hasApiKey`。旧`audioModel`及AI服务迁移保留，但不会自动开启新上传行为。语音配置变化通过独立`free:voice:config({enabled,automatic:true})`通知guest并取消旧语音任务，不改变文字配置代次或队列。`testVoice()`只读取内置4秒公开WAV并返回`{transcript,elapsedMs}`；`voiceModels()`读取已保存语音服务的模型列表，不保证列表中的全部模型支持转写。二者均拒绝配置变化后的迟到结果；测试允许语音开关关闭，但仍需要有效服务地址／模型。
+独立语音设置为`settings.voice={provider?:'openai'|'gemini',enabled,reuseTranslation,endpoint,audioModel,apiKeyEncrypted}`。默认关闭；新配置有独立服务商、地址及模型，复用文字密钥要求同一服务商和地址。缺 provider 的旧配置保留原跟随地址语义，不自动迁移。Google 文字可配任一独立语音服务，也可复用其保留的同类 API 凭据。公开快照只含`hasApiKey`。语音配置变化通过独立`free:voice:config({enabled,automatic:true})`通知guest并取消旧语音任务，不改变文字配置代次或队列。
+
+`testVoice({draft?,translationDraft?})`只上传内置4秒公开WAV，返回`{transcript,elapsedMs,translation?,translationError?}`；有草稿时转写后用指定文字草稿译为中文，失败单独返回 translationError，转写失败仍拒绝请求。无草稿旧调用维持只测转写。`voiceModels({draft?,translationDraft?})`按用途返回语音模型；Gemini 生成方法本身不能证明音频能力，按已核对目录过滤。两者复用可信主frame、草稿不落盘及取消约束；旧保存配置调用拒绝设置变化后的迟到结果。Gemini 大音频走 Files 时仅清理本次创建的文件，失败或无法确认清理明确报告。文字队列和发送确认不受语音测试影响。
 
 语音API独立并发1，最多16个在途任务元数据；活跃音频最多25 MB，等待音频合计最多25 MB，取消立即释放。语音缓存复用异步AtomicWriter，退出等待写入清理；不占文字ChatBridge队列或同步写盘。原生接口匹配、真实音频解密／下载、自购模型权限／额度和实际转写质量仍需各自验收；本协议不包含媒体发送、通话或附言翻译。
 
@@ -363,19 +390,20 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 - `getMessageJobs()`返回`{version:1,jobs,runtime,revision}`；runtime含started/closed/halted、storageError/observerError/schedulerError和activeAccountIds。`getMessageJobs({subscriptionId})`以非空、最多100字符的字母/数字/下划线/短横线token建立本次工具订阅，同时返回完整快照和token。渲染端先监听再读取，按revision丢弃迟到数据。
 - `onMessageJobs`随后接收`{subscriptionId,revision,jobs,removed,runtime}`，jobs只含变化任务，removed为删除ID。50ms内合并最新状态，渲染端按动画帧更新；不是逐状态审计流。关闭工具调用`unsubscribeMessageJobs({subscriptionId})`；只接受当前token，不让旧弹窗退订新弹窗。无订阅时不构造进度快照、不计时推送；调度、耐久写入与后台发送继续。桌面文档导航/进程退出清退订阅。
 - `getMessageJobMetrics()`只向可信桌面返回内存中的固定阶段耗时、缓存命中/读盘跳过/字节统计和主进程资源峰值，最多200条阶段样本；不记录正文、目标、路径或密钥。资源采样只在任务调度/实际媒体Promise在途时启用，进程重启清空，不构成服务端送达或真实平台网速证据。
-- `messageTargets({accountId})`调用固定原生reader，返回ready/ownerId/targets或明确能力失败；TGK另含sessionId。普通WA只列已加载、canSend明确true、未暂停/终止、非COMMUNITY的已确认会话；不冒称远端全部联系人。TGK按实际tab槽位、页面myId/唯一self及指定槽位worker owner互证；联系人菜单保留已加载history、非bot/777000的范围，群排broadcast/migrated，再核原生权限与费用条件。四个并发只读管线是本项目资源上限，不是Free或Telegram原值。
-- `saveMessageJob(input)`的允许字段为`accountId,kind,title,targets,messageList,mediaDraftId,mediaList,stepMin,stepMax,sendType,dailySend,specifiedDate,hours,minutes,outTime`；`mediaDraftId`与兼容旧调用的`mediaList`互斥，实际引用与草稿作用域见下节。platform/ownerId由宿主重读原账号绑定，网页/桌面表单不能自填owner绕过。kind为broadcast/cron；发送方式immediately/scheduled；周期once/everyDay。新任务固定paused，保存和复制均不发送。
+- `messageTargets({accountId,ownerId?})`调用固定原生reader，返回ready/ownerId/sessionId/targets及`targetState:ready|loading|error`。ready表示原生发送能力，不代表群清单已完整同步；可选ownerId将刷新绑定到原列表身份。普通WA按已校验`@g.us` ID分类，非COMMUNITY的已加载会话即使权限尚未就绪或禁发仍列出，并用`selectable:false/reasonCode`说明；缺失名称显示带ID的占位。同步/资料未就绪为loading，单项读取异常保留其他对象、返回error及failedCount；全局接口/身份失败明确返回error，不伪装空列表。TGK按实际tab槽位、页面myId/唯一self及指定槽位worker owner互证；联系人菜单保留已加载history、非bot/777000的范围，群排broadcast/migrated，再核原生权限与费用条件。四个并发只读管线是本项目资源上限，不是Free或Telegram原值。不把原站已加载集合称为远端所有会话。
+- 工具打开时读取列表，并提供手动刷新；仅明确loading时按1/2/4秒最多补读三次，保存期间延后、关闭即取消。刷新按稳定ID保留勾选和输入草稿；已选群消失/变禁发时保留不可用行，可取消选择但不可重新选入。接口失败不清掉旧选择，也不允许凭失败快照保存。健康群不被其他行资料未就绪或部分失败拖累；prepare/resolve/commit仍核实际目标的原生可发送权限，选中目标自身异常必须失败。任务进度更新不重读或重复扫描对象清单。
+- `saveMessageJob(input)`的允许字段为`accountId,kind,title,targets,targetSource,messageList,mediaDraftId,mediaList,stepMin,stepMax,sendType,dailySend,specifiedDate,hours,minutes,outTime`；`mediaDraftId`与兼容旧调用的`mediaList`互斥，实际引用与草稿作用域见下节。UI勾选对象时携带`targetSource:{accountId,ownerId}`，宿主核对来源账号、owner/session、view/navigation，异步解析后再次核对；该字段不落盘，也不能替代实际执行账号的校验。编辑、多实例保存同样适用，显式允许从来源A向所选实例B分配目标。platform/ownerId仍由宿主重读原账号绑定，网页/桌面表单不能自填owner绕过。原生解析返回的群ID集合必须与输入所选群一致，不允许合法格式的另一个群替换；号码转PN/LID保留原规则。kind为broadcast/cron；发送方式immediately/scheduled；周期once/everyDay。新任务固定paused，保存和复制均不发送。
 - `updateMessageJob({id,...input})`只允许原账号/平台/登录owner相同、未执行且无未明结果的任务；`copyMessageJob({id})`重验身份后复制为新暂停任务。普通WA/TGK保存、更新、复制均先完成下述原生目标解析；失败不新增任务、不部分覆盖原任务。
 - `saveDistributedMessageJobs({accountId,accountIds,...input})`最多100个不重复同平台实例。源账号先完成全部目标解析并按canonical身份去重，再分配；所选实例逐个复核owner/sessionId。宿主捕获源账号及所有所选实例的record/navigationRevision；在单次`createMany`持久写前，无await地同步复核这些账号仍为同平台、非关闭、同record、未destroyed且导航修订相同，随后一次保存任务集合，不因检查后段实例而遗漏已关闭的前段实例。各实例执行时仍须在自己的原生账号重新核目标/权限，不能借用其他实例的模型或access_hash。
 - `messageJobAction({command,id?,uid?,submitted?})`的command仅start/pause/resume/stop/remove/retryPersistence/resolveUncertain/retryFailed。开始或继续才进入waiting；未明成员必须显式核对submitted布尔值并重验原登录owner，核对后先暂停，不自动发送下一条。只有明确未提交的fail可手动retryFailed。
 
-2026-11-05 界面按实际任务状态显示命令：waiting 已授权，不再提供只会重置间隔的“继续”；paused／可恢复 blocked 才显示开始或继续，其他同账号任务在途／未明时可明确“加入等待队列”，不承诺立即发送。本任务 uncertain 必须先核对，native 在途期间不可删除或解除未明。retryFailed 还要求同账号无 active，且该成员没有已确认提交的附件回执；恢复成员为 waiting／任务 paused，仍需另行开始。retryPersistence 在耐久恢复 ACK 后重新 wake 已授权 waiting 队列，暂停与未明任务不会自动开始或重发。桌面每任务命令在途禁止重复提交，命令成功／列表读取失败分开显示，只读刷新不重复 mutation。
+0.1.39 界面按实际任务状态显示命令：waiting 已授权，不再提供只会重置间隔的“继续”；paused／可恢复 blocked 才显示开始或继续，其他同账号任务在途时可“加入等待队列”，不承诺立即发送。`runtime.pendingJobIds`包含活动执行与仍未结束的超时/取消执行，本任务在途期间不可重新开始、删除或解除未明。原执行结束后，未知对象单独保留，未开始对象可继续；未知对象本身不会自动重发。`retryFailed`要求同账号无未结束执行，可重试明确未提交的失败项，或保留确证附件后仅重试明确未提交的余项；不包含未知附件。恢复成员为waiting／任务paused，仍需另行开始。`retryPersistence`在耐久恢复完成后重新wake已授权waiting队列，用户暂停/停止不会被自动取消。桌面每任务命令在途禁止重复提交，命令成功／列表读取失败分开显示，只读刷新不重复mutation。
 
 任务仅支持普通WA及TGK；两种WA和TGK/Z的聊天/语音能力不等于四者都支持群发任务。边界为最多1000个任务、每任务10000个唯一目标/1000条候选文本、文本12000字符、间隔0–86400秒。普通WA先规范号码/菜单前缀及`s.whatsapp.net`，缺少模型的号码用固定`WAWebWidFactory.createWid`及`WAWebFindChatAction.findOrCreateLatestChat`解析，以原生返回的PN/LID及实际collection成员身份去重，不自行猜LID或拼假Chat。保存的`targetReferences`只保留用户号码或已可信引用；重启后恢复必须仍解析到同一canonical目标，号码换绑拒绝改投。TGK使用原生resolvePhone及peer/权限检查，新解析User不要求先有history。
 
-2026-11-10 调度续修：媒体按账号持有实际Promise，不再让一个账号的上传阻塞所有账号；不新增全局并发数或媒体总字节上限。同账号的到期任务按目标轮转，新任务追加队尾，仍核自己的间隔、时间窗口、暂停/未明状态和原生在途锁。取消或外层超时不会提前释放尚未settle的同账号原生工作。
+媒体按账号调度，不让一个账号的上传阻塞所有账号；不新增全局并发数或媒体总字节上限。同账号的到期任务按目标轮转，新任务追加队尾，仍核自己的间隔、时间窗口与暂停状态。尚未取得有效提交证据且执行器未结束时，取消或外层超时不提前释放同账号占用。0.1.39保留原执行的晚到结果，以账号/platform/owner/uid/attempt核对；晚成功可恢复未开始对象，用户主动暂停/停止保持。媒体读取、传输、原生准备、耐久意图、原生提交、耐久结果各按原索引进入一次，续期实际进度；普通来信及重复阶段不续期。每阶段仍使用原60秒无进展超时，不人为延长或取消超时。
 
-同任务、同账号网页的已校验不可变File可复用。宿主以资产元数据和文件stat身份生成不含路径的摘要，命中时跳过重复读盘/hash/base64/guest解码；每次仍stat复核，文件身份变化重新读取并校验。guest缓存还绑定owner/epoch/TGK槽位，只保存File及不可变解码元数据，不复用原生目标、准备结果或发送意图。每目标仍独立准备、禁止中文校验、耐久意图和逐项ACK；任务删除/媒体引用变化、导航或网页销毁释放相应缓存。内部`retain-cache/clear-cache`只由宿主调用，不新增网页桌面能力。
+同任务、同账号网页的已校验不可变File可复用。宿主以资产元数据和文件stat身份生成不含路径的摘要，命中时跳过重复读盘/hash/base64/guest解码；每次仍stat复核，文件身份变化重新读取并校验。guest缓存还绑定owner/epoch/TGK槽位，只保存File及不可变解码元数据，不复用原生目标、准备结果或发送意图。每目标仍独立准备、禁止中文校验、耐久意图和逐项提交结果；任务删除/媒体引用变化、导航或网页销毁释放相应缓存。内部`retain-cache/clear-cache`只由宿主调用，不新增网页桌面能力。
 
 主进程已按`supportsTaskMedia`启用下述有限媒体执行器；不支持的格式/旧引用仍在调用前明确`media-unsupported`，不静默丢附件仅发文字。菜单候选仍只列已载入的已确认集合，手输号码解析不是远端完整联系人枚举。
 
@@ -397,9 +425,9 @@ TGK保存前内部固定动作`resolve-targets`接受`{operationId,ownerId,targe
 
 宿主`TaskMediaBridge.submissionChunks`只从自有资产库按持久job/account/platform/owner/member/attempt/ref意图流式读入，每块最多1MiB，持续核取消/任务变化并完成SHA-256校验。固定page-world `runTaskMediaPlatform`处理`allocate/append/finish/commit-item/commit-album/release/sync-status`及宿主缓存管理动作；块可按有界base64穿过固定脚本调用，完整File及摘要/视频元数据核对后才允许原生提交。网页不传路径、URL或任选callee。`beginSubmit`只授权首个原生阶段；每次调用前等待异步耐久保存本次所有项的`uncertain`进度，匹配ACK后等待各项`submitted`保存成功再进入下一项或下一组。进度写盘失败停止后项并保留pendingState，不能假成功。
 
-WA固定链捕获原始from/to/key及Chat，经OpaqueData、prepRawMedia/waitForPrep和MediaPrepSendToChat；仅SendMsgResult.OK与key/owner/peer一致才确认。TGK固定实际accountNumber上传；单项使用`messages.sendMedia`，普通图片与视频的多项选择按顺序每组最多10项预上传后使用`messages.sendMultiMedia`（尾组1项仍用sendMedia）。含GIF动画时按原站caller规则整选择逐项sendMedia，附言仅首项；GIF解码尺寸并按容器帧延时生成seconds元数据，isAnimated=true，上传返回须为video/document而非photo。相册收到实际Animated document时不误交给分组RPC。这是原站`sendGrouped`的底层合同，避免其void外层丢失逐项ACK。每项从真实Updates关联randomId/messageId/owner/peer/media ID；同组所有实际`grouped_id`一致才确认相册完整成功，缺项或分组未确认保留确证项并记未明，不能重发整组。上传完成或本地气泡出现不算ACK。任务chosenText在普通WhatsApp群发中作为首项附言、WA定时中为末项；Telegram相册仅第一组首项带附言。任务低层提交不重复进入手动caption hook，不宣称支持全部格式。
+WA固定链捕获原始from/to/key及Chat，经OpaqueData、prepRawMedia/waitForPrep和MediaPrepSendToChat。0.1.39在保留原生上传/发送流程的前提下，可按本次MsgKey观察准确原生消息及其mediaData：消息同时存在于全局与目标Chat集合、from/to/type/caption一致、prepared filehash一致、媒体UPLOADED且持久媒体字段/size完整、未标失败，即返回native-media-local-accepted；不等待单钩、双钩或已读。仅key回调、旧气泡、未上传占位不算提交。观察只监听本条模型，结束清理；无法取得该能力时，仍等待原生SendMsgResult.OK及key/owner/peer一致。原生Promise继续运行，不取消平台后续发送和错误更新；任务已提交不表示对端送达。TGK固定实际accountNumber上传；单项使用`messages.sendMedia`，普通图片与视频的多项选择按顺序每组最多10项预上传后使用`messages.sendMultiMedia`（尾组1项仍用sendMedia）。含GIF动画时按原站caller规则整选择逐项sendMedia，附言仅首项；GIF解码尺寸并按容器帧延时生成seconds元数据，isAnimated=true，上传返回须为video/document而非photo。相册收到实际Animated document时不误交给分组RPC。这是原站`sendGrouped`的底层合同，避免其void外层丢失逐项ACK。每项从真实Updates关联randomId/messageId/owner/peer/media ID；同组所有实际`grouped_id`一致才确认相册完整成功，缺项或分组未确认保留确证项并记未明，不能重发整组。Telegram上传完成或本地气泡出现不代替上述Updates；WhatsApp提交标准见本段前述本地原生记录合同。任务chosenText在普通WhatsApp群发中作为首项附言、WA定时中为末项；Telegram相册仅第一组首项带附言。任务低层提交不重复进入手动caption hook，不宣称支持全部格式。
 
-成员`mediaResults`项为`{index,assetId,status:'uncertain'|'submitted',messageId?,groupedId?,localUpdateState?,localUpdateId?}`，只接受对应保存引用/attempt的有限回执。groupedId仅来自已确认提交媒体的真实服务器分组ID。同attempt在超时/取消后的已知ACK仍可补入，但不自动重开成员；已删除、人工核对或换attempt的任务不能被旧回调覆盖。取消停止后项或后组，不抹去匹配的真实提交结果。只要已有submitted媒体，就禁止把整成员标not-submitted后整批重发；partial/unknown保留明确结果，NativeSubmitGuard未结束时也不能解除未明或移除记录。
+成员`mediaResults`项为`{index,assetId,status:'uncertain'|'submitted'|'not-submitted',messageId?,groupedId?,localUpdateState?,localUpdateId?}`，只接受对应保存引用/attempt的有限结果。groupedId仅来自Telegram已确认提交媒体的真实服务器分组ID。同attempt在超时/取消后的已知提交结果仍可补入；原执行结束后按用户意图恢复剩余对象，用户暂停/停止不会自动重开。已删除、人工核对或换attempt的任务不能被旧回调覆盖。取消停止后项或后组，不抹去匹配的真实提交结果。已有submitted媒体时禁止把整成员标not-submitted后整批重发；已提交索引保留，恢复只处理明确未提交的原索引，附言仍按原始首/末项位置，未知项不自动重发。正在执行时不可解除未明或移除记录。Telegram结果稳定身份比较不包含会异步变化的`localUpdateState`，避免网页显示同步误报原提交身份改变。
 
 TGK的网页显示同步与服务器ACK分开：page内至多128条自有`localUpdates`，pending原生Promise保留到settle；ACK无需等待`processUpdateMessage`。有限`sync-status`只返回该owner/attempt的`{id,index,state}`，不含消息正文。宿主MediaLocalSync最多32个观察scope，每秒核原view/navigation/owner/member/attempt后查询，覆盖当前成员及每日任务归档；同一attempt的镜像只查询一次，回执身份一致才同步，pending最多30轮；`getMessageJobs`或任务快照可触发观察。仅将精确`localUpdateId=attemptId:index`、已submitted项的pending更新为applied/failed，终态幂等；不改发送结果、任务顺序或调度，不重发。blocked/仍pending明确留给网页核对，不伪报显示已完成。
 

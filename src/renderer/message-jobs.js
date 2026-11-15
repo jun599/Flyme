@@ -12,7 +12,9 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   const stopProgress=()=>{if(progressStopped)return;progressStopped=true;stopListener?.();if(subscriptionId)void invoke('unsubscribeMessageJobs',{subscriptionId}).catch(failure=>console.error('任务进度退订失败：',failure.message||failure));};
   let cleanup=stopProgress;
   try{
-    targets=await invoke('messageTargets',{accountId:captured.id});if(!ownsLoading())return;
+    try{targets=await invoke('messageTargets',{accountId:captured.id});}
+    catch(error){targets={ready:false,targetState:'error',targets:[],loadError:String(error.message||error)};}
+    if(!ownsLoading())return;
     subscriptionId=crypto.randomUUID();
     stopListener=window.free.onMessageJobs(value=>{if(progressStopped||value.subscriptionId!==subscriptionId)return;if(!ownsLoading()){cleanup();return;}if(receiveProgress)receiveProgress(value);else pendingProgress.push(value);});
     window.FreeMessageJobs.unsubscribe=()=>cleanup();modal.addEventListener('close',()=>cleanup(),{once:true});
@@ -21,12 +23,19 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   const statusNames={paused:'已暂停',waiting:'等待执行',waitSending:'正在提交',complete:'已完成',stopped:'已停止',outTime:'已过期',blocked:'等待处理',sending:'提交中',fail:'失败，未提交',uncertain:'提交结果未明'};
   const reasonNames={'binding-changed':'账号或登录身份已变化','binding-unavailable':'请打开原账号并检查登录和发送接口','media-not-supported':'附件格式暂不支持发送或缺少本地资产，请编辑任务移除或更换附件','uncertain-submission':'请先在原站核对提交结果','native-submit-result-uncertain':'原站提交结果未明','native-text-send-unavailable':'当前网站发送接口尚未确认','target-not-in-confirmed-collection':'目标不在已确认的可发送会话中','telegram-owner-contract-unconfirmed':'Telegram K 登录身份接口尚未确认','login-owner-unconfirmed':'尚未确认登录账号，请检查原窗口','login-owner-changed':'原窗口已切换登录账号，请重新核对任务','login-session-changed':'原窗口的登录会话已变化，请重新核对目标','native-contract-unavailable':'当前网站接口未匹配，尚未执行发送','target-send-forbidden':'原站不允许向此目标发送消息','native-text-kind-unconfirmed':'该文字会触发原站特殊消息类型，本任务暂不提交','native-preparation-failed':'发送前核对失败，尚未提交','native-preparation-unconfirmed':'发送前核对未获确认，尚未提交','native-submit-pending':'原网页仍在处理上一次提交，请等待并核对结果','prepared-operation-unavailable':'本次发送准备已失效，请重新核对','cancelled-before-submit':'已取消，尚未提交','target-normalization-required':'旧任务的目标格式需要重新保存核对，尚未提交','media-unsupported':'附件格式暂不支持发送或缺少本地资产，请编辑任务移除或更换附件','target-reference-changed':'原号码对应的账号已变化，未提交','invalid-target-reference':'目标号码来源无效，未提交','native-target-binding-unavailable':'原站未能确认目标身份，未提交','target-requires-payment':'该目标需要额外付费，本任务未提交','target-contact-restricted':'原站限制联系此目标，本任务未提交','native-contact-requirement-unconfirmed':'原站联系条件未能确认，未提交','submission-phase-unconfirmed':'提交阶段未获确认，请核对原站结果'};
   reasonNames['chinese-prohibited']='含汉字，已按禁止发中文设置阻止；修改内容或关闭该开关';
+  reasonNames['execution-timeout']='本阶段等待超时；结果未明的消息不会自动重发';
   reasonNames['account-view-unavailable']='原账号页面已关闭或失效，任务已暂停；已提交部分请核对回执';
   Object.assign(reasonNames,{'native-media-contract-unavailable':'当前网站媒体接口未匹配，后续附件已停止','media-format-unavailable':'该附件格式暂不支持原生发送','media-progress-storage-unavailable':'附件回执存储不可用，后续附件已停止，请核对已记录的提交结果','media-progress-storage-failed':'附件回执保存失败，后续附件已停止','media-transfer-failed':'附件传输未完成，请先核对已记录的提交结果','native-media-result-uncertain':'原站附件提交结果未明，请先核对','native-media-result-unconfirmed':'原站附件回执未匹配，请先核对','media-digest-unconfirmed':'附件内容校验失败，后续附件已停止','media-decode-unavailable':'附件无法解码，后续附件已停止，请更换可正常打开的图片或视频','media-metadata-unconfirmed':'附件尺寸或时长未确认，后续附件已停止，请更换附件','native-media-upload-unconfirmed':'原站未确认附件上传类型或数据，后续附件已停止','native-media-preparation-unconfirmed':'原站未确认附件准备结果，后续附件已停止','native-media-preparation-failed':'原站附件准备失败，后续附件已停止','native-target-resolver-unavailable':'当前网站号码解析接口未匹配，未提交'});
   const memberReason=member=>{
     const known=member.mediaResults?.some(value=>value.status==='submitted');
     const reason=known&&member.reasonCode==='cancelled-before-submit'?'后续附件已取消':reasonNames[member.reasonCode]||member.reasonCode||'';
-    return known&&['fail','uncertain'].includes(member.status)?reason+'；已有部分附件提交，请核对逐项回执，勿整批重发':reason;
+    const phase={ 'read-verify':'读取附件', 'media-transfer':'传入网页', 'native-prepare':'原站准备与上传', 'durable-intent':'保存提交记录', 'native-submit':'等待原站回执', 'durable-ack':'保存原站回执' }[member.executionPhase];
+    const detail=phase&&member.reasonCode==='execution-timeout'?phase+'：'+reason:reason;
+    return known&&['fail','uncertain'].includes(member.status)?detail+(member.status==='uncertain'?'；已有部分附件提交，请核对逐项回执，勿整批重发':'；已提交附件会保留，不会整批重发'):detail;
+  };
+  const canRetryMember=(job,member)=>{
+    const results=member?.mediaResults||[];
+    return member?.status==='fail'&&!results.some(value=>value.status==='uncertain')&&(member.submitted===false||results.some(value=>value.status==='submitted'))&&(!job.mediaList?.length||results.filter(value=>value.status==='submitted').length<job.mediaList.length);
   };
   const importFailureReason=value=>{
     const message=String(value?.message||value),known=['请从文件管理器拖入本地图片或视频','请拖入本地图片或视频文件','该附件格式暂不支持发送；请选择 PNG/JPEG/GIF/WebP 图片或 MP4/MOV/WebM 视频','媒体内容与文件类型不符或格式不受支持','单个媒体文件须为1字节至100MiB','媒体文件超过100MiB','媒体列表不能超过50项（当前本地实现限制）','媒体源文件在读取前发生变化','媒体源文件在导入时发生变化，请重新选择','媒体文件缺失','媒体文件名无效','媒体文件不是安全的自有普通文件','媒体资产不能超过100000项，请先清理无引用资产'];
@@ -35,19 +44,35 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   function memberRecord(job,member,runtime){
     const results=Array.isArray(member.mediaResults)?member.mediaResults:[],known=results.some(value=>value.status==='submitted');
     const receipts=results.map(value=>{
-      const name=job.mediaList?.[value.index]?.name||'附件 '+(value.index+1),status=value.status==='submitted'?'原站已确认提交':'提交结果未明';
+      const name=job.mediaList?.[value.index]?.name||'附件 '+(value.index+1),status=value.status==='submitted'?'原站已确认提交':value.status==='not-submitted'?'明确未提交':'提交结果未明';
       const sync={pending:'；回执时网页显示同步待确认',failed:'；网页显示同步失败，请到原站核对，勿重复发送',blocked:'；网页显示同步未开始，请到原站核对',applied:''}[value.localUpdateState]||'';
       return name+' · '+status+sync;
     }).join('\n');
-    return `<div>${html(member.uid)} · ${html(statusNames[member.status]||member.status)} ${html(memberReason(member))}${member.status==='fail'&&member.submitted===false&&!known&&!runtime?.activeAccountIds?.includes(job.accountId)?`<button data-job-retry-failed="${html(job.id)}" data-uid="${html(member.uid)}">重试（未提交）</button>`:''}${member.status==='uncertain'?`<select data-resolve-job="${html(job.id)}" data-uid="${html(member.uid)}"><option value="">请先核对原站结果</option><option value="submitted">已确认提交</option><option value="not-submitted"${known?' disabled':''}>已确认未提交</option></select>${known?'<span class="subtle">已有附件确认提交，不能将整批标为未提交重发。</span>':''}`:''}${receipts?`<pre class="message-job-media-results subtle">${html(receipts)}</pre>`:''}</div>`;
+    const status=member.status==='fail'&&known?'部分附件未提交':statusNames[member.status]||member.status;
+    return `<div>${html(member.uid)} · ${html(status)} ${html(memberReason(member))}${canRetryMember(job,member)&&!runtime?.activeAccountIds?.includes(job.accountId)?`<button data-job-retry-failed="${html(job.id)}" data-uid="${html(member.uid)}">${known?'重试剩余附件':'重试（未提交）'}</button>`:''}${member.status==='uncertain'?`<select data-resolve-job="${html(job.id)}" data-uid="${html(member.uid)}"><option value="">请先核对原站结果</option><option value="submitted">已确认提交</option><option value="not-submitted"${known?' disabled':''}>已确认未提交</option></select>${known?'<span class="subtle">已有附件确认提交，不能将整批标为未提交重发。</span>':''}`:''}${receipts?`<pre class="message-job-media-results subtle">${html(receipts)}</pre>`:''}</div>`;
   }
-  const targetList=type=>(targets.targets||[]).filter(value=>value.kind===type).map(value=>`<label><input type="checkbox" data-job-target value="${html(value.uid)}"> ${html(value.name)}</label>`).join('')||'<p class="subtle">暂无已加载对象</p>';
+  const targetReasons={'session-not-synchronized':'账号正在同步','target-details-pending':'群资料或发送权限尚未就绪','target-permission-unconfirmed':'发送权限尚未就绪','target-send-forbidden':'当前不可发送','target-read-failed':'部分对象读取失败','target-no-longer-loaded':'原站当前未加载此对象，请刷新核对','native-loader-unavailable':'网页接口尚未加载','chat-collection-unavailable':'无法读取原站会话列表','native-login-generation-unavailable':'登录会话尚未就绪','page-changed':'账号页面已变化，请重新打开工具'};
+  const targetState=value=>value.targetState||(value.ready?'ready':'error');
+  const targetListUsable=value=>!!value.ownerId&&!value.loadError&&(targetState(value)!=='error'||value.failedCount>0);
+  const targetReason=value=>targetReasons[value.reasonCode||value.code]||reasonNames[value.reasonCode||value.code]||value.reasonCode||value.code||'请检查原账号页面';
+  const targetStatusCache=new WeakMap();
+  const targetStatus=value=>{
+    if(targetStatusCache.has(value))return targetStatusCache.get(value);
+    let text;
+    if(targetState(value)==='loading')text='正在加载群组和联系人：'+targetReason(value);
+    else if(targetState(value)==='error')text='对象读取失败：'+(value.loadError||targetReason(value));
+    else{let groups=0,contacts=0;for(const item of value.targets||[]){if(item.kind==='group')groups++;else if(item.kind==='contact')contacts++;}text='已读取当前账号的 '+groups+' 个群组、'+contacts+' 个联系人。';}
+    targetStatusCache.set(value,text);return text;
+  };
+  const capability=value=>value.ready?'文本发送接口已匹配；提交只表示网页已受理，不代表送达。':'发送能力尚未就绪；'+targetReason(value);
+  const targetList=type=>(targets.targets||[]).filter(value=>value.kind===type).map(value=>`<label title="${html(value.uid)}"><input type="checkbox" data-job-target value="${html(value.uid)}"${value.selectable===false?' disabled':''}> ${html(value.name||value.uid)}${value.selectable===false?` <span class="subtle">（${html(targetReason(value))}）</span>`:''}</label>`).join('')||`<p class="subtle">${targetState(targets)==='loading'?'正在加载，请稍候…':targetState(targets)==='error'?'读取失败，请重新读取对象列表':'当前已加载会话中未发现'+(type==='group'?'群组':'联系人')}</p>`;
   if(!ownsLoading())return;
-  loadingRoot.innerHTML=`<section class="message-jobs" data-kind="${kind}"><p>${html(account.name)} · ${kind==='cron'?'定时任务':'群发'}</p><p id="message-jobs-capability" class="subtle">${targets.ready?'对象与文本发送接口已匹配。提交只表示网页已受理，不代表送达。':'发送能力尚未就绪，任务可保存为暂停；'+html(reasonNames[targets.code]||'请检查原账号和网站接口。')}</p><form id="message-job-form">
+  loadingRoot.innerHTML=`<section class="message-jobs" data-kind="${kind}"><p>${html(account.name)} · ${kind==='cron'?'定时任务':'群发'}</p><p id="message-jobs-capability" class="subtle">${html(capability(targets))}</p><form id="message-job-form">
     <p id="job-editing-state" class="subtle" hidden></p><button type="button" id="job-cancel-edit" class="button secondary" hidden>取消编辑</button>
     <label>任务名称<input name="title" maxlength="200"></label>
     ${kind==='broadcast'?`<fieldset id="job-account-options"><legend>允许本任务使用的实例（多选时分配对象）</legend>${accounts.filter(value=>value.platform===captured.platform&&!value.isOff).map(value=>`<label><input type="checkbox" data-job-account value="${html(value.id)}" ${value.id===captured.id?'checked':''}>${html(value.name)}</label>`).join('')}</fieldset>`:''}
-    <div class="message-job-targets"><fieldset><legend>全部联系人 <label><input type="checkbox" data-all-targets="contact"> 全选</label></legend><div data-target-kind="contact">${targetList('contact')}</div></fieldset><fieldset><legend>全部群组 <label><input type="checkbox" data-all-targets="group"> 全选</label></legend><div data-target-kind="group">${targetList('group')}</div></fieldset></div>
+    <p id="job-target-state" class="subtle" role="status">${html(targetStatus(targets))}</p><button type="button" id="job-target-refresh" class="button secondary">刷新群组和联系人</button>
+    <div class="message-job-targets"><fieldset><legend>联系人（已加载） <label><input type="checkbox" data-all-targets="contact"> 全选</label></legend><div data-target-kind="contact">${targetList('contact')}</div></fieldset><fieldset><legend>群组（已加载） <label><input type="checkbox" data-all-targets="group"> 全选</label></legend><div data-target-kind="group">${targetList('group')}</div></fieldset></div>
     <label>手动输入对象（一行一个）<textarea name="manualInput" rows="3" placeholder="国家代码不可省略；未加载对象的发送会明确失败"></textarea></label>
     <div id="job-message-list"><label>消息内容 1<textarea data-job-text rows="3" maxlength="12000"></textarea></label></div><button type="button" id="job-add-text" class="button secondary">添加消息内容</button>
     <fieldset id="job-media-dropzone" class="message-job-media"><legend>消息－媒体（图片或者视频）</legend><p class="message-job-media-drop-hint">把图片或视频拖到这里，也可点击添加；支持一次拖入多项。</p><div id="job-media-list" class="message-job-media-list"></div><button type="button" id="job-add-media" class="button secondary">＋ 添加媒体</button><p id="job-media-state" class="subtle" role="status"></p><p class="subtle">任务附件本地上限：最多 50 项，单项不超过 100MiB；文本和媒体至少填写一项。支持导入 PNG/JPEG/GIF/WebP、MP4（含 M4V）/MOV/WebM；实际发送仍需原站接口与文件解码支持。</p></fieldset>
@@ -68,6 +93,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   const form=document.querySelector('#message-job-form'),field=name=>form.elements.namedItem(name);
   const fieldNames=['title','manualInput','stepMin','stepMax','sendType','dailySend','specifiedDate','time','outTime'];
   let latestSnapshot=snapshot,progressFrame=null,editing=null,creationDraft=null,creationTargets=null,editRevision=0,saving=false,loadingEdit=false,savedAwaitingRefresh=false,refreshing=false,refreshError='',refreshResult='任务已保存',saveResult='';
+  let targetsRefreshing=false,targetRetryTimer=null,targetRetryCount=0,targetRetryDeferred=false,targetControlSnapshot=null,targetControlsBusy=null;
   const mergeProgress=value=>{
     if(value.revision<=latestSnapshot.revision)return false;
     const changed=new Map(value.jobs.map(job=>[job.id,job])),removed=new Set(value.removed),known=new Set(latestSnapshot.jobs.map(job=>job.id));
@@ -82,9 +108,10 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   };
   const jobActions=new Map();
   let renderedMedia=null,storageRetryPending=false,storageMessage='';
+  const jobExecutionPending=id=>latestSnapshot.runtime?.pendingJobIds?.includes(id)===true;
   const taskButtonDisabled=(command,id)=>{
     const job=latestSnapshot.jobs.find(job=>job.id===id),activeAccount=latestSnapshot.runtime?.activeAccountIds?.includes(job?.accountId);
-    return latestSnapshot.runtime?.halted===true||jobActions.get(id)?.pending===true||command==='remove'&&activeAccount||['start','resume'].includes(command)&&activeAccount&&job&&jobStats(job).sending>0||['edit','copy'].includes(command)&&(saving||savedAwaitingRefresh||refreshing||loadingEdit||media.busy);
+    return latestSnapshot.runtime?.halted===true||jobActions.get(id)?.pending===true||command==='remove'&&activeAccount||['start','resume'].includes(command)&&(jobExecutionPending(id)||activeAccount&&job&&jobStats(job).sending>0)||['edit','copy'].includes(command)&&(saving||savedAwaitingRefresh||refreshing||loadingEdit||media.busy);
   };
   const mediaContexts=new Set();
   const newMedia=(accountId,jobId,mediaList=[])=>{const value={accountId,jobId,mediaList:mediaList.map(item=>({...item})),draftId:null,busy:false,closed:false,opening:null};mediaContexts.add(value);return value;};
@@ -109,7 +136,10 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     const disabled=saving||loadingEdit||media.busy,list=document.querySelector('#job-media-list');
     document.querySelector('#job-add-media').disabled=disabled;
     document.querySelector('#job-media-state').textContent=media.busy?'正在处理媒体，请完成选择后继续。':media.mediaList.length?'已添加 '+media.mediaList.length+' 项媒体。':'';
-    if(renderedMedia?.context===media&&renderedMedia.items===media.mediaList&&renderedMedia.disabled===disabled)return;
+    if(renderedMedia?.context===media&&renderedMedia.items===media.mediaList){
+      if(renderedMedia.disabled!==disabled)for(const button of list.querySelectorAll('.message-job-media-remove'))button.disabled=disabled;
+      renderedMedia.disabled=disabled;return;
+    }
     renderedMedia={context:media,items:media.mediaList,disabled};list.replaceChildren();
     for(const [index,item]of media.mediaList.entries()){
       const card=document.createElement('article'),name=document.createElement('span'),state=document.createElement('span'),remove=document.createElement('button');
@@ -141,19 +171,63 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   };
   const editable=(job,value=latestSnapshot)=>!!job&&!value.runtime?.activeAccountIds?.includes(job.accountId)&&!(jobStats(job).sending||jobStats(job).uncertain||jobStats(job).submitted);
   const clearError=()=>{const node=loadingRoot.querySelector('#modal-error');if(node){node.hidden=true;node.textContent='';}};
-  const wireTargets=()=>{for(const select of document.querySelectorAll('[data-all-targets]'))select.onchange=()=>{for(const input of document.querySelectorAll(`[data-target-kind="${select.dataset.allTargets}"] input`))input.checked=select.checked;};};
+  const wireTargets=()=>{for(const select of document.querySelectorAll('[data-all-targets]'))select.onchange=()=>{for(const input of document.querySelectorAll(`[data-target-kind="${select.dataset.allTargets}"] input`))if(!input.disabled){input.checked=select.checked;input.onchange?.();}};};
   const setMessages=values=>{
     const list=document.querySelector('#job-message-list');list.replaceChildren();
     (values.length?values:['']).forEach((value,index)=>{const label=document.createElement('label'),input=document.createElement('textarea');label.textContent='消息内容 '+(index+1);input.dataset.jobText='';input.rows=3;input.maxLength=12000;input.value=value;label.append(input);list.append(label);});
   };
   const formDraft=()=>({fields:Object.fromEntries(fieldNames.map(name=>[name,field(name).value])),messageList:[...form.querySelectorAll('[data-job-text]')].map(node=>node.value),selected:[...form.querySelectorAll('[data-job-target]:checked')].map(node=>node.value),accountIds:[...form.querySelectorAll('[data-job-account]:checked')].map(node=>node.value),media});
-  const setTargets=(value,selected)=>{
+  const setTargets=(value,selected,retainMissing=false)=>{
+    if(retainMissing){const known=new Set((value.targets||[]).map(item=>item.uid)),chosen=new Set(selected);value={...value,targets:[...(value.targets||[]),...(targets.targets||[]).filter(item=>chosen.has(item.uid)&&!known.has(item.uid)).map(item=>({...item,selectable:false,reasonCode:'target-no-longer-loaded'}))]};}
     targets=value;
-    document.querySelector('#message-jobs-capability').textContent=value.ready?'对象与文本发送接口已匹配。提交只表示网页已受理，不代表送达。':'发送能力尚未就绪，任务可保存为暂停；'+(reasonNames[value.code]||'请检查原账号和网站接口。');
+    document.querySelector('#message-jobs-capability').textContent=capability(value);
     for(const type of ['contact','group'])loadingRoot.querySelector(`[data-target-kind="${type}"]`).innerHTML=targetList(type);
     const chosen=new Set(selected);for(const input of form.querySelectorAll('[data-job-target]'))input.checked=chosen.has(input.value);
     for(const input of document.querySelectorAll('[data-all-targets]'))input.checked=false;
     wireTargets();
+  };
+  const clearTargetRetry=()=>{targetRetryDeferred=false;if(targetRetryTimer!==null){clearTimeout(targetRetryTimer);targetRetryTimer=null;}};
+  const updateTargetUI=()=>{
+    const busy=targetsRefreshing||saving||loadingEdit;
+    const button=document.querySelector('#job-target-refresh'),label=targetsRefreshing?'正在读取…':'刷新群组和联系人';button.disabled=busy;if(button.textContent!==label)button.textContent=label;
+    const status=document.querySelector('#job-target-state'),text=targetsRefreshing?'正在重新读取群组和联系人…':targetStatus(targets)+(targetState(targets)==='loading'&&targetRetryCount>=3?'；仍未就绪，可稍后点击刷新。':'');if(status.textContent!==text)status.textContent=text;
+    if(targetControlSnapshot!==targets||targetControlsBusy!==busy){
+      const byId=new Map((targets.targets||[]).map(item=>[item.uid,item]));
+      for(const input of form.querySelectorAll('[data-job-target]')){
+        const unavailable=!targetListUsable(targets)||byId.get(input.value)?.selectable===false;
+        // A previously selected group may disappear or lose permission. Keep
+        // it visible and let the user uncheck it; it cannot then be reselected.
+        input.disabled=busy||unavailable&&!input.checked;
+        input.onchange=()=>{if(unavailable&&!input.checked)input.disabled=true;};
+      }
+      for(const input of document.querySelectorAll('[data-all-targets]'))input.disabled=busy||!targetListUsable(targets);
+      targetControlSnapshot=targets;targetControlsBusy=busy;
+    }
+  };
+  const scheduleTargetRetry=()=>{
+    clearTargetRetry();
+    if(!active()||targetState(targets)!=='loading'||targetRetryCount>=3)return;
+    const delay=[1000,2000,4000][targetRetryCount++];
+    targetRetryTimer=setTimeout(()=>{
+      targetRetryTimer=null;
+      if(saving||loadingEdit||targetsRefreshing){targetRetryDeferred=true;targetRetryCount--;return;}
+      return refreshTargets(true);
+    },delay);
+  };
+  const refreshTargets=async(automatic=false)=>{
+    if(!active()||targetsRefreshing||saving||loadingEdit)return;
+    clearTargetRetry();if(!automatic)targetRetryCount=0;
+    const revision=editRevision,accountId=editing?.accountId||captured.id,ownerId=targets.ownerId;
+    const selected=[...form.querySelectorAll('[data-job-target]:checked')].map(input=>input.value);
+    targetsRefreshing=true;updateEditingUI();
+    try{
+      const next=await invoke('messageTargets',{accountId,...(ownerId?{ownerId}:{})});
+      if(!active()||revision!==editRevision)return;
+      if(ownerId&&next.ownerId&&next.ownerId!==ownerId)throw new Error('对象列表的登录账号已变化，请重新打开群发工具');
+      if(targetState(next)==='error')setTargets({...next,ownerId:ownerId||next.ownerId,targets:next.failedCount?next.targets:targets.targets||[]},selected,true);
+      else setTargets(next,selected,true);
+    }catch(value){if(active()&&revision===editRevision)setTargets({...targets,ready:false,targetState:'error',loadError:String(value.message||value)},selected);}
+    finally{targetsRefreshing=false;if(active()){updateEditingUI();if(revision===editRevision)scheduleTargetRetry();}}
   };
   const updateRefreshUI=()=>{
     const result=document.querySelector('#job-save-result'),failure=document.querySelector('#job-refresh-error'),retry=document.querySelector('#job-refresh');
@@ -161,7 +235,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   };
   const updateEditingUI=()=>{
     const save=document.querySelector('#job-save'),hint=document.querySelector('#job-editing-state'),cancel=document.querySelector('#job-cancel-edit');
-    save.textContent=loadingEdit?'正在读取原账号…':editing?'保存修改（暂停）':'保存任务（暂停）';save.disabled=saving||savedAwaitingRefresh||refreshing||loadingEdit||media.busy||!!editing&&!editable(latestSnapshot.jobs.find(job=>job.id===editing.id));
+    save.textContent=loadingEdit?'正在读取原账号…':editing?'保存修改（暂停）':'保存任务（暂停）';save.disabled=saving||savedAwaitingRefresh||refreshing||loadingEdit||targetsRefreshing||media.busy||!!editing&&!editable(latestSnapshot.jobs.find(job=>job.id===editing.id));
     hint.hidden=cancel.hidden=!editing;
     cancel.disabled=saving||loadingEdit||media.busy;
     if(editing)hint.textContent=`正在编辑${editing.kind==='cron'?'定时任务':'群发'}：${editing.title||'未命名任务'} · 固定原账号 ${accounts.find(value=>value.id===editing.accountId)?.name||'原账号已移除'}；保存后暂停，不重新分配对象。`;
@@ -170,22 +244,23 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     const options=document.querySelector('#job-account-options');if(options)options.hidden=!!editing;
     document.querySelector('#job-add-text').disabled=saving||loadingEdit||media.busy;
     for(const button of document.querySelectorAll('[data-job-command]'))button.disabled=taskButtonDisabled(button.dataset.jobCommand,button.dataset.jobId);
-    updateRefreshUI();renderMedia();
+    updateRefreshUI();updateTargetUI();renderMedia();
+    if(targetRetryDeferred&&!saving&&!loadingEdit&&!targetsRefreshing)scheduleTargetRetry();
   };
   const cancelEditing=(saved=false)=>{
     if(!active()||!editing||media.busy||loadingEdit||saving&&saved!==true)return;
-    closeMedia(media);media=creationDraft.media;editRevision++;editing=null;loadingEdit=false;setTargets(creationTargets,creationDraft.selected);
+    clearTargetRetry();targetRetryCount=0;closeMedia(media);media=creationDraft.media;editRevision++;editing=null;loadingEdit=false;setTargets(creationTargets,creationDraft.selected);
     for(const [name,value]of Object.entries(creationDraft.fields))field(name).value=value;
     setMessages(creationDraft.messageList);const ids=new Set(creationDraft.accountIds);for(const input of form.querySelectorAll('[data-job-account]'))input.checked=ids.has(input.value);
-    creationDraft=creationTargets=null;clearError();updateEditingUI();
+    creationDraft=creationTargets=null;clearError();updateEditingUI();scheduleTargetRetry();
   };
   const editJob=async job=>{
-    if(saving||savedAwaitingRefresh||refreshing||loadingEdit||media.busy)return;
+    if(saving||savedAwaitingRefresh||refreshing||loadingEdit||targetsRefreshing||media.busy)return;
     if(!editable(job))throw new Error('已执行、正在提交或结果未明的任务不可编辑，请复制为新任务');
     if(!accounts.some(value=>value.id===job.accountId&&value.platform===job.platform))throw new Error('原账号已移除，不能切换账号编辑任务');
-    const revision=++editRevision;loadingEdit=true;updateEditingUI();
+    clearTargetRetry();targetRetryCount=0;const revision=++editRevision;loadingEdit=true;updateEditingUI();
     try{
-      const nextTargets=await invoke('messageTargets',{accountId:job.accountId});
+      const nextTargets=await invoke('messageTargets',{accountId:job.accountId,ownerId:job.ownerId});
       if(!active()||revision!==editRevision)return;
       const current=latestSnapshot.jobs.find(value=>value.id===job.id);
       if(!editable(current)||current.accountId!==job.accountId||current.ownerId!==job.ownerId)throw new Error('任务状态或原账号身份已变化，未替换当前表单');
@@ -200,18 +275,18 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       for(const [name,value]of Object.entries(values))field(name).value=value;
       setMessages(current.messageList);clearError();updateEditingUI();
       if(media.mediaList.some(item=>item.assetId))await ensureMedia(media);
-    }finally{if(active()&&revision===editRevision){loadingEdit=false;updateEditingUI();}}
+    }finally{if(active()&&revision===editRevision){loadingEdit=false;updateEditingUI();scheduleTargetRetry();}}
   };
   const jobRows=new Map();
   const actionLabels={edit:'读取编辑内容',copy:'复制任务',start:'开始',resume:'继续',pause:'暂停',stop:'停止',remove:'删除',retryFailed:'重试未提交项',resolveUncertain:'保存核对结果'};
   const actionResult={edit:'编辑内容已载入上方表单',copy:'已复制为新的暂停任务，点击开始后才执行',start:'已开始，等待调度执行',resume:'已继续，等待调度执行',pause:'已暂停后续发送',stop:'已停止后续发送',remove:'任务已删除',retryFailed:'已恢复等待，任务保持暂停；点击开始后才执行',resolveUncertain:'核对结果已保存，任务保持暂停'};
-  const taskCommands=(job,uncertain)=>{
+  const taskCommands=job=>{
     const commands=[];
     if(editable(job))commands.push(['edit','编辑']);
     commands.push(['copy','复制']);
-    const ownUncertain=jobStats(job).uncertain>0,queued=uncertain||latestSnapshot.runtime?.activeAccountIds?.includes(job.accountId)&&!jobStats(job).sending;
-    if(job.status==='paused'&&!ownUncertain)commands.push(['start',queued?'加入等待队列':'开始']);
-    if(job.status==='blocked'&&!ownUncertain&&jobStats(job).waiting)commands.push(['resume',queued?'加入等待队列':'继续']);
+    const {uncertain,waiting,sending}=jobStats(job),pending=jobExecutionPending(job.id),queued=latestSnapshot.runtime?.activeAccountIds?.includes(job.accountId)&&!sending;
+    if(job.status==='paused'&&waiting)commands.push(['start',pending?'原提交尚未结束':queued?'加入等待队列':uncertain?'开始其余对象':'开始']);
+    if(job.status==='blocked'&&waiting)commands.push(['resume',pending?'原提交尚未结束':queued?'加入等待队列':uncertain?'继续其余对象':'继续']);
     if(['waiting','waitSending','blocked'].includes(job.status))commands.push(['pause','暂停']);
     if(!['stopped','outTime'].includes(job.status)&&(job.status!=='complete'||job.dailySend==='everyDay'))commands.push(['stop',job.status==='complete'?'停止后续周期':'停止']);
     commands.push(['remove','删除']);return commands;
@@ -232,7 +307,6 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       };storage.append(button);}else if(storageMessage)storage.textContent=storageMessage;
     }
     const jobs=value.jobs.filter(job=>job.platform===captured.platform),list=document.querySelector('#message-jobs-list'),ids=new Set(jobs.map(job=>job.id));
-    const blockers=new Map();for(const other of value.jobs)if(!blockers.has(other.accountId)&&jobStats(other).uncertain)blockers.set(other.accountId,other);
     for(const [id,row]of jobRows)if(!ids.has(id)){row.node.remove();jobRows.delete(id);if(!jobActions.get(id)?.pending)jobActions.delete(id);}
     if(!jobs.length){list.textContent='暂无任务';}
     else if(!jobRows.size)list.replaceChildren();
@@ -243,14 +317,14 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
         node.className='message-job-record';node.dataset.jobRecord=job.id;summary.dataset.jobSummary='';actions.className='message-job-actions';feedback.dataset.jobActionStatus=job.id;feedback.setAttribute('aria-live','polite');details.append(heading,members);node.append(summary,actions,feedback,details);row={node,summary,actions,feedback,details,heading,members,buttons:new Map(),markup:null,membersMarkup:null};jobRows.set(job.id,row);
         details.ontoggle=()=>{if(active()&&jobRows.get(job.id)?.details===details)render(latestSnapshot);};
       }
-      const blocker=blockers.get(job.accountId),accountActive=!!value.runtime.activeAccountIds?.includes(job.accountId),action=jobActions.get(job.id),actionKey=JSON.stringify([action?.pending,action?.error,action?.text]);
-      if(row.job===job&&row.blocker===blocker&&row.accountActive===accountActive&&row.halted===value.runtime.halted&&row.open===row.details.open&&row.actionKey===actionKey){if(list.children[index]!==row.node)list.insertBefore(row.node,list.children[index]||null);return;}
-      Object.assign(row,{job,blocker,accountActive,halted:value.runtime.halted,open:row.details.open,actionKey});
+      const accountActive=!!value.runtime.activeAccountIds?.includes(job.accountId),executionPending=jobExecutionPending(job.id),action=jobActions.get(job.id),actionKey=JSON.stringify([action?.pending,action?.error,action?.text]);
+      if(row.job===job&&row.accountActive===accountActive&&row.executionPending===executionPending&&row.halted===value.runtime.halted&&row.open===row.details.open&&row.actionKey===actionKey){if(list.children[index]!==row.node)list.insertBefore(row.node,list.children[index]||null);return;}
+      Object.assign(row,{job,accountActive,executionPending,halted:value.runtime.halted,open:row.details.open,actionKey});
       const {submitted,failed,uncertain,firstIssue}=jobStats(job),issue=firstIssue?(memberReason(firstIssue)||'未记录具体原因，请核对执行记录'):'';
       const interval=Number.isFinite(job.stepMin)&&Number.isFinite(job.stepMax)?` · 间隔 ${job.stepMin===job.stepMax?job.stepMin:job.stepMin+'–'+job.stepMax} 秒`:'';
       const markup=`<strong>${html(job.title||'未命名任务')}</strong> <span>${html(accounts.find(value=>value.id===job.accountId)?.name||'原账号已移除')}</span><span> ${html(job.status==='complete'?'执行结束':statusNames[job.status]||job.status)} · 已提交 ${submitted}/${job.members.length}${failed?' · 失败 '+failed:''}${uncertain?' · 结果未明 '+uncertain:''}</span><p class="subtle">${html(new Date(job.execTime).toLocaleString())} · ${job.dailySend==='everyDay'?'每日':'一次'}${html(interval)} · ${html(reasonNames[job.reasonCode]||job.reasonCode||'')}</p>${issue?`<p class="inline-error" role="status">${html(issue)}</p>`:''}`;
       if(row.markup!==markup){row.summary.innerHTML=markup;row.markup=markup;}
-      const commands=taskCommands(job,blockers.has(job.accountId)),allowed=new Set(commands.map(([command])=>command));
+      const commands=taskCommands(job),allowed=new Set(commands.map(([command])=>command));
       for(const [command,button]of row.buttons)if(!allowed.has(command)){button.remove();row.buttons.delete(command);}
       commands.forEach(([command,label],position)=>{
         let button=row.buttons.get(command);
@@ -263,9 +337,9 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       if(row.membersMarkup!==membersMarkup){row.members.innerHTML=membersMarkup;row.membersMarkup=membersMarkup;}
       let waitingReason='';
       if(value.runtime.halted)waitingReason='存储尚未恢复，请先点击“重试保存”。';
-      else if(uncertain&&['waiting','paused','blocked'].includes(job.status))waitingReason='有提交结果未明的对象，请展开执行记录核对；不能直接继续或整批重发。';
-      else if(blocker&&['waiting','paused','blocked'].includes(job.status))waitingReason='同账号任务“'+(blocker.title||'未命名任务')+'”有提交结果未明，请先核对它的执行记录；'+(job.status==='waiting'?'本任务正在等待。':'可加入等待队列，不会越过未明结果发送。');
-      else if(['paused','stopped','blocked'].includes(job.status)&&accountActive)waitingReason=jobStats(job).sending?'后续发送已暂停或停止；当前提交尚未结束，不能撤回已交给平台的消息，请等待结果。':'同账号有其他任务正在提交；新任务可加入等待队列，删除记录需等当前提交结束。';
+      else if(executionPending&&['paused','stopped','blocked'].includes(job.status))waitingReason=(['paused','stopped'].includes(job.status)?'后续发送已暂停或停止。':'')+'本任务原提交尚未结束，请等待结果更新；暂不能开始或继续，已提交的消息不会重发。';
+      else if(['paused','stopped','blocked'].includes(job.status)&&accountActive)waitingReason=(['paused','stopped'].includes(job.status)?'后续发送已暂停或停止。':'')+'同账号当前原生提交尚未结束，请等待最终结果；已提交的消息不能撤回，核对和删除需等提交结束。'+(jobStats(job).waiting&&job.status!=='stopped'?'其余对象可加入等待队列。':'');
+      else if(uncertain&&['waiting','paused','blocked'].includes(job.status))waitingReason=jobStats(job).waiting?'结果未明的对象会跳过，仅处理其余未提交对象；请展开执行记录核对未明项，不会整批重发。':'有提交结果未明的对象，请展开执行记录核对；没有其余待发送对象，不会自动重发。';
       else if(job.status==='waiting')waitingReason=job.sendType==='scheduled'&&Date.now()<=job.execTime?'尚未到设定发送时间。':value.runtime.activeAccountIds?.includes(job.accountId)?'同账号有任务正在提交，本任务排队等待。':'已进入发送队列，按任务间隔依次执行。';
       const feedback=action?.pending||action?.error?action.text:[action?.text,waitingReason].filter(Boolean).join(' ');
       row.feedback.textContent=feedback||'';row.feedback.hidden=!feedback;row.feedback.className=action?.error?'inline-error':'subtle';row.feedback.setAttribute('role',action?.error?'alert':'status');
@@ -275,8 +349,9 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
         const command=button.dataset.jobCommand,id=button.dataset.jobId;
         if(command==='remove'&&!button.dataset.confirmed){button.dataset.confirmed='1';button.textContent='再次点击确认删除';jobActions.set(id,{pending:false,text:'再次点击“确认删除”才会删除任务；不会撤回已提交的消息。'});render(latestSnapshot);return;}
         await performTask(id,command,async()=>{
-          const current=latestSnapshot.jobs.find(job=>job.id===id),uncertain=latestSnapshot.jobs.some(job=>job.accountId===current?.accountId&&jobStats(job).uncertain);
-          if(!current||!taskCommands(current,uncertain).some(([allowed])=>allowed===command))throw new Error('任务状态已变化，请使用当前可用按钮。');
+          const current=latestSnapshot.jobs.find(job=>job.id===id);
+          if(!current||!taskCommands(current).some(([allowed])=>allowed===command))throw new Error('任务状态已变化，请使用当前可用按钮。');
+          if(['start','resume'].includes(command)&&jobExecutionPending(id))throw new Error('本任务原提交尚未结束，请等待结果更新。');
           if(command==='edit'){await editJob(latestSnapshot.jobs.find(job=>job.id===id));document.querySelector('#job-editing-state')?.scrollIntoView?.({block:'start'});return;}
           if(command==='copy')return copyJob(id);
           return invoke('messageJobAction',{command,id});
@@ -286,7 +361,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
       for(const button of row.node.querySelectorAll('[data-job-retry-failed]')){button.disabled=value.runtime.halted||action?.pending===true;button.onclick=async()=>{
         if(!active()||button.disabled)return;
         const id=button.dataset.jobRetryFailed,uid=button.dataset.uid,job=latestSnapshot.jobs.find(value=>value.id===id),member=job?.members.find(value=>value.uid===uid);
-        await performTask(id,'retryFailed',()=>{if(member?.status!=='fail'||member.submitted!==false||latestSnapshot.runtime?.activeAccountIds?.includes(job.accountId)||member.mediaResults?.some(item=>item.status==='submitted'))throw new Error('仅明确未提交且未在执行的失败成员可重试');return invoke('messageJobAction',{command:'retryFailed',id,uid});},true);
+        await performTask(id,'retryFailed',()=>{if(!canRetryMember(job,member)||latestSnapshot.runtime?.activeAccountIds?.includes(job.accountId))throw new Error('仅明确未提交且未在执行的部分可重试；已提交附件不会重发');return invoke('messageJobAction',{command:'retryFailed',id,uid});},true);
       };}
     });
   };
@@ -330,6 +405,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     }finally{saving=false;if(active())updateEditingUI();}
   };
   document.querySelector('#job-refresh').onclick=refreshJobs;
+  document.querySelector('#job-target-refresh').onclick=()=>refreshTargets();
   wireTargets();document.querySelector('#job-cancel-edit').onclick=()=>cancelEditing();
   document.querySelector('#job-add-text').onclick=()=>{if(!active()||saving||loadingEdit||media.busy)return;const list=document.querySelector('#job-message-list'),label=document.createElement('label'),field=document.createElement('textarea');label.textContent='消息内容 '+(list.children.length+1);field.dataset.jobText='';field.rows=3;field.maxLength=12000;label.append(field);list.append(label);field.focus?.();};
   const addMedia=async files=>{
@@ -372,9 +448,12 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     await addMedia(files);
   });
   document.querySelector('#message-job-form').onsubmit=protect(async event=>{
-    event.preventDefault();const form=event.currentTarget;if(!active()||saving||savedAwaitingRefresh||refreshing||loadingEdit||media.busy||!form.reportValidity())return;
+    event.preventDefault();const form=event.currentTarget;if(!active()||saving||savedAwaitingRefresh||refreshing||loadingEdit||targetsRefreshing||media.busy||!form.reportValidity())return;
     const values=new FormData(form),time=String(values.get('time')).split(':').map(Number),selected=[...form.querySelectorAll('[data-job-target]:checked')].map(input=>input.value),manual=String(values.get('manualInput')).split('\n').map(value=>value.trim()).filter(Boolean);
     const accountIds=[...form.querySelectorAll('[data-job-account]:checked')].map(node=>node.value);
+    if(selected.length&&!targetListUsable(targets))throw new Error('所选对象尚未核对完成，请先刷新群组和联系人');
+    const unavailable=selected.find(uid=>!(targets.targets||[]).some(item=>item.uid===uid&&item.selectable!==false));
+    if(unavailable)throw new Error('所选对象当前不可发送，请核对或取消勾选：'+unavailable);
     const original=editing,formKind=original?.kind||kind,revision=editRevision;
     if(original&&!editable(latestSnapshot.jobs.find(job=>job.id===original.id)))throw new Error('任务已执行、正在提交或结果未明，不能覆盖；请复制为新任务');
     if(!original&&formKind==='broadcast'&&!accountIds.length)throw new Error('请选择允许使用的实例');
@@ -382,6 +461,7 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
     if(!messageList.some(value=>value.trim())&&!media.mediaList.length)throw new Error('请添加消息内容或媒体');
     const submittedMedia=media;
     const input={accountId:original?.accountId||(accountIds.length===1?accountIds[0]:captured.id),...(!original&&accountIds.length>1?{accountIds}:{}),kind:formKind,title:String(values.get('title')),targets:[...new Set([...selected,...manual])],messageList,...(original?{id:original.id}:{}),...(media.draftId?{mediaDraftId:media.draftId}:original?{mediaList:original.mediaList||[]}:{}),stepMin:Number(values.get('stepMin')),stepMax:Number(values.get('stepMax')),sendType:formKind==='broadcast'?'immediately':String(values.get('sendType')),dailySend:formKind==='broadcast'?'once':String(values.get('dailySend')),specifiedDate:String(values.get('specifiedDate')),hours:time[0],minutes:time[1],...(values.get('outTime')?{outTime:new Date(String(values.get('outTime'))).getTime()}:{})};
+    if(selected.length)input.targetSource={accountId:original?.accountId||captured.id,ownerId:targets.ownerId};
     saving=true;saveResult='';clearError();updateEditingUI();
     try{
       const saved=await invoke(original?'updateMessageJob':accountIds.length>1?'saveDistributedMessageJobs':'saveMessageJob',input);
@@ -394,8 +474,8 @@ window.FreeMessageJobs={async open({account,accounts=[],kind='broadcast',invoke,
   });
   for(const value of pendingProgress)mergeProgress(value);pendingProgress.length=0;
   receiveProgress=value=>{if(active()&&mergeProgress(value)&&progressFrame===null)progressFrame=requestAnimationFrame(()=>{progressFrame=null;render(latestSnapshot);});};
-  render(latestSnapshot);
-  cleanup=()=>{if(disposed)return;disposed=true;editRevision++;loadingRoot.ondragover=loadingRoot.ondragleave=loadingRoot.ondrop=null;stopProgress();if(progressFrame!==null){cancelAnimationFrame(progressFrame);progressFrame=null;}observer?.disconnect();for(const context of [...mediaContexts])closeMedia(context);};
+  render(latestSnapshot);scheduleTargetRetry();
+  cleanup=()=>{if(disposed)return;disposed=true;editRevision++;clearTargetRetry();loadingRoot.ondragover=loadingRoot.ondragleave=loadingRoot.ondrop=null;stopProgress();if(progressFrame!==null){cancelAnimationFrame(progressFrame);progressFrame=null;}observer?.disconnect();for(const context of [...mediaContexts])closeMedia(context);};
   const observer=typeof MutationObserver==='function'?new MutationObserver(()=>{if(!active())cleanup();}):null;
   observer?.observe(modal,{childList:true,subtree:true});
   window.FreeMessageJobs.unsubscribe=cleanup;

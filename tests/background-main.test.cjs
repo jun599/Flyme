@@ -3,21 +3,55 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const {PLATFORMS,assertAccountPlatformAvailable}=require('../src/core.cjs');
 const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 function section(first,last){const a=source.indexOf(first),b=source.indexOf(last,a+first.length);assert.ok(a>=0&&b>a);return source.slice(a,b);}
-function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve};}
+function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};}
 function harness(platform='custom'){
   const proxy=deferred(),events=[],loads=[],records=[],account={id:'public-account',platform,name:'Public',url:'https://public-fixture.invalid/',proxy:{enabled:false},zoomLevel:100,isOff:false};
   const effects={fromPartition:0,registerPreloadScript:0,configureProxy:0,constructView:0,loadURL:0,clearStorageData:0,close:0,release:0};
   const ses={setPermissionCheckHandler(){},setPermissionRequestHandler(){},registerPreloadScript(input){effects.registerPreloadScript++;return input.id;},clearStorageData(){effects.clearStorageData++;return Promise.resolve();},on(){}};
   class Contents extends EventEmitter{constructor(){super();this.destroyed=false;}isDestroyed(){return this.destroyed;}close(){effects.close++;this.destroyed=true;events.push('closed');this.emit('destroyed');}setAudioMuted(){}setUserAgent(){}getUserAgent(){return'Public browser';}setWindowOpenHandler(){}setZoomFactor(){}isLoading(){return false;}loadURL(url){effects.loadURL++;loads.push(url);return Promise.resolve();}}
-  const scope={quitting:false,performance,messageJobMetrics:{record(){}},win:{isDestroyed:()=>false},views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),backgroundViews:null,currentView:null,bounds:null,dismissMessageNotice(){},
+  const scope={ViewPermissions:require('../src/permissions.cjs').ViewPermissions,quitting:false,performance,messageJobMetrics:{record(){}},win:{isDestroyed:()=>false},views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),backgroundViews:null,currentView:null,bounds:null,dismissMessageNotice(){},
     store:{state:{accounts:[account],settings:{spellcheck:false}}},accountById:id=>{assert.equal(id,account.id);return account;},session:{fromPartition:()=>{effects.fromPartition++;return ses;}},WebContentsView:class{constructor(options){effects.constructView++;this.options=options;this.webContents=new Contents();records.push(this);}setBounds(){}},
     path:require('node:path'),__dirname:'public-source',PLATFORMS,assertAccountPlatformAvailable,configureProxy:()=>{effects.configureProxy++;return proxy.promise;},reportView(){},showError:error=>events.push({error:error.message}),sendState:()=>events.push({state:true,open:scope.views.has(account.id),error:scope.viewCreationErrors.get(account.id)||''}),
     recordDiagnostic:(level,event,id,code)=>events.push({level,event,id,code}),diagnosticErrorCode:e=>e.code||'UNAVAILABLE',nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,messageJobs:null,mediaLocalSync:null,telegramLocalization:null,
-    proxyRouter:{release:async()=>{effects.release++;}},detachView(){},require,DEMO:'file:///public-demo',allowNavigation:()=>true};
+    proxyRouter:{isCurrent:(_session,configured)=>configured===account.proxy,release:async()=>{effects.release++;}},detachView(){},require,DEMO:'file:///public-demo',IP_URL:'https://public-ip.invalid/',allowNavigation:()=>true};
   vm.runInNewContext(section('async function createView(','async function activate(')+section('function destroyView(','function beginShutdown(')+section('function reportBackgroundError(','function state(')+section('async function messageJobBinding(','function diagnosticErrorCode(')+'\nthis.api={createView,getView,reportBackgroundError,messageJobBinding,destroyView};',scope);
+  vm.runInNewContext('this.api.navigate=({'+section('  navigate:async (','  checkProxyAvailable:')+'}).navigate;',scope);
   const controller=new AbortController(),creationScope={signal:controller.signal,isCurrent:()=>!controller.signal.aborted};
   return{scope,account,proxy,events,loads,records,effects,controller,creationScope};
 }
+
+for(const command of ['home','ip','back','forward'])test('账号导航 '+command+' 等待原视图代理就绪，未就绪不调用原生导航',async()=>{
+  const h=harness('whatsapp');h.account.proxy={enabled:true,server:'socks5://public.invalid:1080',username:'public',passwordEncrypted:'public'};
+  const opening=h.scope.api.getView(h.account.id),record=h.scope.views.get(h.account.id),history=[];
+  record.view.webContents.navigationHistory={canGoBack:()=>true,canGoForward:()=>true,goBack:()=>history.push('back'),goForward:()=>history.push('forward')};
+  const navigation=h.scope.api.navigate({accountId:h.account.id,command});
+  await new Promise(setImmediate);assert.deepEqual(h.loads,[]);assert.deepEqual(history,[]);
+  h.proxy.resolve(h.account.proxy);await opening;await navigation;
+  if(command==='home'||command==='ip')assert.deepEqual(h.loads,[h.account.url,command==='home'?h.account.url:h.scope.IP_URL]);
+  else assert.deepEqual(history,[command]);
+});
+
+for(const change of ['closed','replaced','off','quitting','proxy-not-current'])test('代理等待期间 '+change+' 不导航旧账号窗口',async()=>{
+  const h=harness('whatsapp'),opening=h.scope.api.getView(h.account.id),record=h.scope.views.get(h.account.id);
+  const navigation=h.scope.api.navigate({accountId:h.account.id,command:'home'}),rejected=assert.rejects(navigation,/已变化|未就绪/);
+  if(change==='closed')h.scope.api.destroyView(h.account.id);
+  else if(change==='replaced')h.scope.views.set(h.account.id,{id:h.account.id,view:{webContents:{isDestroyed:()=>false}}});
+  else if(change==='off')h.account.isOff=true;
+  else if(change==='quitting')h.scope.quitting=true;
+  else h.scope.proxyRouter.isCurrent=()=>false;
+  h.proxy.resolve(h.account.proxy);await opening;await rejected;
+  assert.equal(h.loads.length,change==='proxy-not-current'?1:0); // only normal initial navigation after configure
+  assert.equal(record.view.webContents.isDestroyed(),change==='closed'||change==='off'||change==='quitting');
+});
+
+test('代理配置失败不回退导航，已就绪视图不新增等待',async()=>{
+  const h=harness('whatsapp'),opening=h.scope.api.getView(h.account.id),failure=Error('PUBLIC_PROXY_FAILURE');
+  const first=assert.rejects(opening,/PUBLIC_PROXY_FAILURE/),second=assert.rejects(h.scope.api.navigate({accountId:h.account.id,command:'home'}),/PUBLIC_PROXY_FAILURE/);
+  h.proxy.reject(failure);await first;await second;assert.deepEqual(h.loads,[]);
+  const ready=harness('whatsapp'),task=ready.scope.api.getView(ready.account.id);ready.proxy.resolve(ready.account.proxy);await task;
+  const nav=ready.scope.api.navigate({accountId:ready.account.id,command:'home'});
+  assert.equal(ready.loads.length,2);await nav;
+});
 test('销毁账号视图通知任务生命周期，准备中断失败明确记录但不阻止释放网页',async()=>{
   for(const failure of [null,'async','sync']){
     const h=harness(),calls=[];h.scope.messageJobs={accountUnavailable(id){calls.push(id);if(failure==='sync')throw Object.assign(Error('Public disk failure'),{code:'ENOSPC'});return failure==='async'?Promise.reject(Object.assign(Error('Public disk failure'),{code:'ENOSPC'})):Promise.resolve(true);}};

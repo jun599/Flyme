@@ -372,8 +372,10 @@ function send(channel, payload) { if (!stopped) ipcRenderer.send(channel, payloa
 // The original WA badge loop reads the loaded ChatCollection independently of
 // the selected conversation. Only aggregate metadata crosses back to the host.
 // Do not reproduce its writes to unreadCount or its reads of message bodies.
-function readWhatsAppUnreadInMainWorld() {
-  const unavailable = reason => ({ state: 'unavailable', reason });
+function readWhatsAppUnreadInMainWorld(includeSchedule = false) {
+  const result = (snapshot, nextAuditAt = Date.now() + 1000) => includeSchedule === true ? { snapshot, nextAuditAt } : snapshot;
+  const unavailable = reason => { dispose(); return result({ state: 'unavailable', reason }); };
+  const slot = Symbol.for('free.rebuild.whatsapp.unread.v1');
   const own = (value, key) => value && (typeof value === 'object' || typeof value === 'function') ? Object.getOwnPropertyDescriptor(value, key) : undefined;
   const read = (value, key) => {
     let at = value;
@@ -383,6 +385,8 @@ function readWhatsAppUnreadInMainWorld() {
     }
     return undefined;
   };
+  let cached = own(window, slot)?.value;
+  const dispose = () => { if (cached) { if (typeof cached.dispose === 'function') cached.dispose(); delete window[slot]; cached = null; } };
   try {
     if (location.origin !== 'https://web.whatsapp.com') return unavailable('origin-unconfirmed');
     const loader = own(window, 'require')?.value || own(window, 'importFn')?.value;
@@ -392,33 +396,85 @@ function readWhatsAppUnreadInMainWorld() {
     const getters = Reflect.apply(loader, window, ['WAWebFrontendChatGetters']);
     const appears = read(getters, 'getShouldAppearInList');
     if (!Array.isArray(models) || models.length > 10000 || typeof appears !== 'function') return unavailable('models-unconfirmed');
-    let count = 0;
-    const seen = new Set(), now = Date.now();
-    for (const chat of models) {
-      if (!chat || typeof chat !== 'object' || seen.has(chat)) return unavailable('models-unconfirmed');
-      seen.add(chat);
+    const now = Date.now();
+    // Keep the one-second complete audit independent of fast arrival reads.
+    // Native change events let bursts re-read only changed metadata between
+    // audits; an absent event contract retains the original complete reader.
+    if (cached && !cached.matches(loader, chats, models, getters, appears)) dispose();
+    const on = read(chats, 'on'), off = read(chats, 'off');
+    if (!cached && typeof on === 'function' && typeof off === 'function') {
+      const values = new Map(), dirty = new Set(), subscriptions = [];
+      let total = 0, auditedAt = -Infinity, expiresAt = Infinity, rebuild = true;
+      const changed = chat => { if (values.has(chat)) dirty.add(chat); else rebuild = true; };
+      const reset = () => { rebuild = true; };
+      const release = () => {
+        for (const [name, callback] of subscriptions) { try { Reflect.apply(off, chats, [name, callback]); } catch { /* Disposed native collections can reject listener removal. */ } }
+        subscriptions.length = 0;
+        window.removeEventListener?.('pagehide', release);
+      };
+      try {
+        for (const name of ['change', 'change:unreadCount', 'change:archive', 'change:mute', 'change:groupType', 'add', 'remove', 'reset']) {
+          const callback = name.startsWith('change') ? changed : reset;
+          subscriptions.push([name, callback]); Reflect.apply(on, chats, [name, callback]);
+        }
+        cached = Object.freeze({
+          matches: (nextLoader, nextChats, nextModels, nextGetters, nextAppears) => nextLoader === loader && nextChats === chats && nextModels === models && nextGetters === getters && nextAppears === appears && read(chats, 'on') === on && read(chats, 'off') === off,
+          dispose: release,
+          read: (at, contribution) => {
+            const full = rebuild || values.size !== models.length || at < auditedAt || at - auditedAt >= 1000 || at >= expiresAt;
+            if (full) { values.clear(); dirty.clear(); total = 0; expiresAt = Infinity; }
+            for (const chat of full ? models : dirty) {
+              if (!chat || typeof chat !== 'object' || full && values.has(chat)) throw new Error('Invalid native unread model');
+              const value = contribution(chat);
+              total += value.count - (values.get(chat) || 0);
+              values.set(chat, value.count); expiresAt = Math.min(expiresAt, value.expiresAt);
+            }
+            if (!Number.isSafeInteger(total) || total < 0 || total > 1000000000) throw new Error('Invalid native unread aggregate');
+            dirty.clear(); rebuild = false; if (full) auditedAt = at;
+            return { snapshot: { state: 'ready', count: total }, nextAuditAt: auditedAt + 1000 };
+          }
+        });
+        Object.defineProperty(window, slot, { value: cached, configurable: true });
+        window.addEventListener?.('pagehide', release, { once: true });
+      } catch {
+        release(); cached = null;
+        // Subscription failure cannot hide valid metadata. Read it directly.
+      }
+    }
+    const contribution = chat => {
+      const excluded = { count: 0, expiresAt: Infinity };
       const archive = read(chat, '__x_archive') ?? read(chat, 'archive');
       // Free filters with !chat.archive; current WA also leaves this field
       // undefined on placeholder models. Do not reject the whole collection.
-      if (archive != null && typeof archive !== 'boolean') return unavailable('models-unconfirmed');
-      if (archive) continue;
+      if (archive != null && typeof archive !== 'boolean') throw new Error('Invalid native archive flag');
+      if (archive) return excluded;
       const included = Reflect.apply(appears, getters, [chat]);
-      if (typeof included !== 'boolean') return unavailable('models-unconfirmed');
-      if (!included || (read(chat, '__x_groupType') ?? read(chat, 'groupType')) === 'COMMUNITY') continue;
+      if (typeof included !== 'boolean') throw new Error('Invalid native list visibility');
+      if (!included || (read(chat, '__x_groupType') ?? read(chat, 'groupType')) === 'COMMUNITY') return excluded;
       const mute = read(chat, '__x_mute') ?? read(chat, 'mute');
       const expiration = read(mute, '__x_expiration') ?? read(mute, 'expiration');
-      if (!Number.isSafeInteger(expiration) || expiration < -1) return unavailable('models-unconfirmed');
-      if (expiration === -1 || expiration > 0 && now < expiration * 1000) continue;
+      if (!Number.isSafeInteger(expiration) || expiration < -1) throw new Error('Invalid native mute expiration');
+      if (expiration === -1) return excluded;
+      if (expiration > 0 && now < expiration * 1000) return { count: 0, expiresAt: expiration * 1000 };
       const value = read(chat, '__x_unreadCount') ?? read(chat, 'unreadCount');
       // Free uses Math.abs(chat.unreadCount) || 0. Live WA has plain
       // {sentinel: string} placeholders, which contribute nothing under that
       // rule. Recognize that exact shape without invoking object coercion.
-      if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === 1 && typeof own(value, 'sentinel')?.value === 'string') continue;
-      if (!Number.isSafeInteger(value) || Math.abs(value) > 10000000) return unavailable('models-unconfirmed');
-      count += Math.abs(value);
+      if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === 1 && typeof own(value, 'sentinel')?.value === 'string') return excluded;
+      if (!Number.isSafeInteger(value) || Math.abs(value) > 10000000) throw new Error('Invalid native unread count');
+      return { count: Math.abs(value), expiresAt: Infinity };
+    };
+    if (cached) {
+      const value = cached.read(now, contribution);
+      return includeSchedule === true ? value : value.snapshot;
+    }
+    let count = 0; const seen = new Set();
+    for (const chat of models) {
+      if (!chat || typeof chat !== 'object' || seen.has(chat)) return unavailable('models-unconfirmed');
+      seen.add(chat); count += contribution(chat).count;
       if (count > 1000000000) return unavailable('models-unconfirmed');
     }
-    return { state: 'ready', count };
+    return result({ state: 'ready', count }, now + 1000);
   } catch { return unavailable('models-unconfirmed'); }
 }
 function readTelegramUnreadInMainWorld(platform) {
@@ -472,7 +528,16 @@ function publishNativeUnread(fast = false) {
   lastUnreadReadAt = now; nextUnreadReadAt = now + 1000;
   let snapshot = { state: 'unavailable', reason: metadataAllowed() ? 'module-unavailable' : 'inspection-paused' };
   if (metadataAllowed() && typeof contextBridge?.executeInMainWorld === 'function') {
-    try { snapshot = contextBridge.executeInMainWorld({ func: wa ? readWhatsAppUnreadInMainWorld : readTelegramUnreadInMainWorld, args: [adapterName] }); } catch { /* unavailable, never pretend zero */ }
+    try {
+      if (wa) {
+        const result = contextBridge.executeInMainWorld({ func: readWhatsAppUnreadInMainWorld, args: [true] });
+        if (!Number.isSafeInteger(result?.nextAuditAt)) throw new Error('Invalid native unread audit deadline');
+        snapshot = result.snapshot;
+        // Cached incremental reads retain their existing audit deadline. A
+        // complete fallback read already audited every model, like Telegram.
+        nextUnreadReadAt = Math.min(nextUnreadReadAt, result.nextAuditAt);
+      } else snapshot = contextBridge.executeInMainWorld({ func: readTelegramUnreadInMainWorld, args: [adapterName] });
+    } catch { /* unavailable, never pretend zero */ }
   }
   const signature = JSON.stringify([source,snapshot]);
   if (signature === unreadSignature) return;
@@ -715,7 +780,7 @@ function detectContext() {
 }
 function conversationKey() { return detectContext().conversationKey; }
 function closeTranslationMenu() { if(translationMenu){translationMenu.node.remove();document.removeEventListener('click',translationMenu.outside);translationMenu=null;} }
-function clearMessages() { activeTranslations=0;messageReplyRequest=null;closeTranslationMenu();for (const record of messages.values()) record.node?.remove(); messages.clear(); }
+function clearMessages() { activeTranslations=0;messageReplyRequest=null;closeTranslationMenu();for (const [element,record] of messages) discardIncomingMessage(element,record); }
 function whatsappSender(element) {
   const legacy = element.closest('.message-in, .message-out');
   const row = element.closest('[data-id]');
@@ -876,7 +941,7 @@ function refreshContext() {
     invalidate('聊天对象已变化'); generation++;
     if(['whatsapp','whatsapp-pure'].includes(adapterName)){
       messageReplyRequest=null;closeTranslationMenu();
-      for(const [element,record]of messages)if(!record.sourceConversationId){record.node?.remove();messages.delete(element);}
+      for(const [element,record]of messages)if(!record.sourceConversationId)discardIncomingMessage(element,record);
     }else{incomingGeneration++;clearMessages();}
     lastMessage = null; lastConversation = next.conversationKey; whatsappIncomingBaseline = null; telegramIncomingFrontier = null;telegramBaselineSecond=null;telegramMessageMetadata.clear();
     if (auxiliaryInput) auxiliaryInput.value = '';
@@ -1173,6 +1238,50 @@ function styleTranslation(node) {
   node.style.color = /^#[\da-f]{3,8}$/i.test(config.translation?.fontColor || '') ? config.translation.fontColor : '#218b80';
   node.hidden = !translationsVisible; node.style.display = translationsVisible ? 'block' : 'none';
 }
+// `messages` is the current DOM binding index, not request ownership. The same
+// operation survives a virtual-list remount; asynchronous completions belong to
+// its request revision and page/config generation, never to the former element.
+function incomingOperationIdentity(id,policy) {
+  return id?JSON.stringify([policy.sourceConversationKey||context.conversationKey,id]):null;
+}
+function bindIncomingMessage(element,record,bodyRow) {
+  if(record.element&&record.element!==element){record.node?.remove();record.node=null;record.renderState=null;messages.delete(record.element);}
+  record.element=element;
+  if(bodyRow)record.bodyRow=bodyRow;
+  messages.set(element,record);
+}
+function discardIncomingMessage(element,record) {
+  record.disposed=true;record.node?.remove();record.node=null;record.renderState=null;
+  delete record.settledResult;
+  if(messages.get(element)===record)messages.delete(element);
+}
+function transitionIncomingMessage(record,state,values={}) {
+  Object.assign(record,values);record.state=state;
+}
+function queueIncomingRetry(record,actionSwitchType) {
+  record.node?.remove();record.node=null;record.renderState=null;delete record.settledResult;
+  transitionIncomingMessage(record,'queued',{result:'',failureReason:'',retry:true,actionSwitchType});
+}
+function beginIncomingRequest(record) {
+  record.requestRevision=(record.requestRevision||0)+1;
+  transitionIncomingMessage(record,'loading',{failureReason:''});
+  return record.requestRevision;
+}
+function ownsIncomingRequest(record,revision) {
+  return !stopped&&!record.disposed&&record.generation===incomingGeneration&&record.requestRevision===revision;
+}
+function settleIncomingRequest(record,revision,result) {
+  if(!ownsIncomingRequest(record,revision))return;
+  if(!result||!['manual','received','old'].includes(result.manual)&&(typeof result.text!=='string'||!result.text.trim()||result.text.length>100000))throw new Error('翻译服务响应无效');
+  // Store exactly one result on the operation until a verified display binding
+  // returns. A successful manual retry must not become another paid request.
+  transitionIncomingMessage(record,'settled',{settledResult:result});scheduleScan();
+}
+function failIncomingRequest(record,revision,error) {
+  if(!ownsIncomingRequest(record,revision))return;
+  transitionIncomingMessage(record,'failed',{failureReason:incomingFailureReason(error)});
+  recordDiagnostic('incoming-error','translation-failed');scheduleScan();
+}
 const sameMessageSource=(left,right)=>['sourceKind','sourceConversationId','sourceConversationKey','sourceConversationType'].every(key=>(left?.[key]??'')===(right?.[key]??''));
 function sameIncomingBody(record,id,text,policy,imageSignature) {
   return record?.id===id&&record.text===text&&(record.imageSignature||'')===imageSignature&&record.self===policy.self&&record.timestamp===policy.timestamp&&record.star===policy.star&&sameMessageSource(record,policy);
@@ -1249,24 +1358,25 @@ function showTranslation(element, record) {
     if(inspectionOnly()||!incomingDisplayEnabled(record))return;
     event.preventDefault();event.stopImmediatePropagation();
     if(!event.isTrusted||record.historyUnknown&&!telegramAdapter()||record.state==='loading'||record.state==='queued'||!currentIncomingMessage(element,record)||!incomingAllowed(record)||!incomingRetryCapacity(record))return;
-    closeTranslationMenu();record.node?.remove();record.node=null;record.result='';record.failureReason='';record.retry=true;record.actionSwitchType=type;record.state='queued';pump();
+    closeTranslationMenu();queueIncomingRetry(record,type);pump();
   };
   const button=(label,handler)=>{const b=document.createElement('button');b.type='button';b.textContent=guestButtonText(label);b.className='hg-translate-btn';b.style.cssText='font:inherit;margin-left:8px;user-select:none;display:inline-block;color:#333;background:#fff;padding:4px 10px;border:0;border-radius:4px;cursor:pointer;';b.addEventListener('click',handler);return b;};
   if(state.result) {
     const text=document.createElement('span');text.className='hg-translate-res';text.textContent=state.result;text.style.cssText='word-break:break-all;white-space:pre-wrap;user-select:text;cursor:text;';node.append(text);
     if(adapterName==='line-business')appendLineTranslation(text,state.result,element);
-    const refresh=button(record.provider==='openai'?'刷新':'',event=>manual(event));refresh.setAttribute('aria-label','重新翻译');
-    refresh.className=record.provider==='openai'?'lw-translate-refresh-more':'hg-translate-refresh';
-    refresh.style.cssText=record.provider==='openai'?'display:inline-block;margin-left:10px;padding:0 40px 0 10px;line-height:26px;text-align:center;background:#f2f2f2;font-size:12px;border:0;border-radius:4px;color:#666;cursor:pointer;position:relative;':`margin-left:5px;user-select:none;display:inline-block;width:24px;height:24px;vertical-align:middle;background:#0000008c url("${TRANSLATION_REFRESH_ICON}") center/80% no-repeat;border:0;border-radius:100%;cursor:pointer;`;
+    const aiTranslation=['openai','gemini'].includes(record.provider);
+    const refresh=button(aiTranslation?'刷新':'',event=>manual(event));refresh.setAttribute('aria-label','重新翻译');
+    refresh.className=aiTranslation?'lw-translate-refresh-more':'hg-translate-refresh';
+    refresh.style.cssText=aiTranslation?'display:inline-block;margin-left:10px;padding:0 40px 0 10px;line-height:26px;text-align:center;background:#f2f2f2;font-size:12px;border:0;border-radius:4px;color:#666;cursor:pointer;position:relative;':`margin-left:5px;user-select:none;display:inline-block;width:24px;height:24px;vertical-align:middle;background:#0000008c url("${TRANSLATION_REFRESH_ICON}") center/80% no-repeat;border:0;border-radius:100%;cursor:pointer;`;
     node.append(refresh);
-    if(record.provider==='openai') {
+    if(aiTranslation) {
       const toggle=document.createElement('span');toggle.className='lw-more-type';toggle.textContent='\u23f7';toggle.title='更多翻译方式';toggle.setAttribute('role','button');toggle.tabIndex=0;toggle.style.cssText='font-size:14px;width:30px;position:absolute;right:0;top:0;';
       const divider=document.createElement('span');divider.style.cssText='position:absolute;left:0;top:0;bottom:0;width:1px;background:linear-gradient(to bottom,transparent,#ccc,transparent);';toggle.append(divider);
       toggle.addEventListener('click',event=>{
         if(inspectionOnly()||!incomingDisplayEnabled(record))return;
         event.preventDefault();event.stopImmediatePropagation();if(!event.isTrusted)return;closeTranslationMenu();
         const menu=document.createElement('div');menu.className='custom-context-menu';menu.setAttribute('data-free-translation','');menu.setAttribute('role','menu');menu.style.cssText='position:fixed;pointer-events:auto;background:#fff;border:1px solid #ccc;box-shadow:0 2px 5px #0003;z-index:100000;overflow:hidden;border-radius:8px;padding:8px 0;margin:0;font-family:Arial,sans-serif;color:#000;';menu.style.left=`${event.clientX}px`;menu.style.top=`${event.clientY}px`;
-        for(const [label,type]of [['使用ChatGPT重新翻译','gpt'],['使用谷歌重新翻译','google']]){const item=button(label,event=>manual(event,type));item.className='custom-menu-item';item.setAttribute('role','menuitem');item.style.cssText='padding:7px 15px;font:14px Arial,sans-serif;color:#000;background:#fff;border:0;cursor:pointer;display:flex;width:100%;justify-content:space-between;align-items:center;';item.addEventListener('mouseenter',()=>item.style.background='#f0f0f0');item.addEventListener('mouseleave',()=>item.style.background='#fff');menu.append(item);}
+        for(const [label,type]of [[guestButtonLocale==='en-US'?'Retranslate using AI':'使用 AI 重新翻译','gpt'],['使用谷歌重新翻译','google']]){const item=button(label,event=>manual(event,type));item.className='custom-menu-item';item.setAttribute('role','menuitem');item.style.cssText='padding:7px 15px;font:14px Arial,sans-serif;color:#000;background:#fff;border:0;cursor:pointer;display:flex;width:100%;justify-content:space-between;align-items:center;';item.addEventListener('mouseenter',()=>item.style.background='#f0f0f0');item.addEventListener('mouseleave',()=>item.style.background='#fff');menu.append(item);}
         menu.addEventListener('mousedown',event=>event.preventDefault());document.body.append(menu);const bounds=menu.getBoundingClientRect();if(bounds.bottom>innerHeight)menu.style.top=`${Math.max(0,innerHeight-bounds.height-5)}px`;if(bounds.right>innerWidth)menu.style.left=`${Math.max(0,innerWidth-bounds.width-5)}px`;
         const outside=click=>{if(!menu.contains(click.target))closeTranslationMenu();};translationMenu={node:menu,outside};document.addEventListener('click',outside);
       });refresh.append(toggle);
@@ -1292,10 +1402,9 @@ function showTranslation(element, record) {
 function applyIncomingResult(element,record,snapshot) {
   if(!currentIncomingMessage(element,record,true,snapshot)||!incomingAllowed(record)||whatsappIncomingPauseReason()&&!record.sourceConversationId)return;
   const result=record.settledResult;delete record.settledResult;
-  record.failureReason='';
-  if(['manual','received','old'].includes(result.manual)){record.manual=result.manual;record.retry=false;record.actionSwitchType=undefined;record.state='manual';showTranslation(element,record);return;}
+  if(['manual','received','old'].includes(result.manual)){transitionIncomingMessage(record,'manual',{manual:result.manual,failureReason:'',retry:false,actionSwitchType:undefined});showTranslation(element,record);return;}
   const same=!record.retry&&result.text.trim()===record.text;
-  record.result=same?'':result.text;record.provider=result.provider||config.serviceProvider;record.manual=undefined;record.retry=false;record.actionSwitchType=undefined;record.state=same?'same':'done';showTranslation(element,record);
+  transitionIncomingMessage(record,same?'same':'done',{result:same?'':result.text,provider:result.provider||config.serviceProvider,manual:undefined,failureReason:'',retry:false,actionSwitchType:undefined});showTranslation(element,record);
 }
 function pump() {
   if (!adapter || inspectionOnly() || stopped) return;
@@ -1308,22 +1417,13 @@ function pump() {
     if (activeTranslations >= 2) break;
     if (record.state !== 'queued') continue;
     if(!incomingAllowed(record))continue;
-    if(config.translation?.incoming!==true){record.state='manual';record.manual='received';record.retry=false;record.actionSwitchType=undefined;showTranslation(element,record);continue;}
+    if(config.translation?.incoming!==true){transitionIncomingMessage(record,'manual',{manual:'received',retry:false,actionSwitchType:undefined});showTranslation(element,record);continue;}
     if(record.retry&&!currentIncomingMessage(element,record,false))continue;
-    record.failureReason='';record.state = 'loading'; activeTranslations++;
-    ipcRenderer.invoke('free:chat:translate', { pageToken,text:record.text,direction:record.self?'self':'incoming',timestamp:record.timestamp,star:record.star,isOld:record.isOld,retry:record.retry===true,...(record.sourceConversationId?{sourceConversationId:record.sourceConversationId,sourceConversationKey:record.sourceConversationKey,sourceConversationType:record.sourceConversationType,...(record.sourceKind?{sourceKind:record.sourceKind}:{})}:{}),...(record.actionSwitchType?{actionSwitchType:record.actionSwitchType}:{}),conversationId:context.conversationId,conversationKey:context.conversationKey,conversationType:context.conversationType }).then(result => {
-      if(record.generation!==incomingGeneration||messages.get(element)!==record)return;
-      if (!result || !['manual','received','old'].includes(result.manual)&&(typeof result.text !== 'string'||!result.text.trim()||result.text.length>100000))throw new Error('翻译服务响应无效');
-      // A completed manual retry must not become another paid retry just because
-      // its DOM row or native metadata is temporarily unavailable at settlement.
-      record.settledResult=result;record.state='settled';scheduleScan();
+    const requestRevision=beginIncomingRequest(record);activeTranslations++;
+    ipcRenderer.invoke('free:chat:translate', { pageToken,text:record.text,direction:record.self?'self':'incoming',timestamp:record.timestamp,star:record.star,isOld:record.isOld,newArrival:record.newArrival===true,retry:record.retry===true,...(record.sourceConversationId?{sourceConversationId:record.sourceConversationId,sourceConversationKey:record.sourceConversationKey,sourceConversationType:record.sourceConversationType,...(record.sourceKind?{sourceKind:record.sourceKind}:{})}:{}),...(record.actionSwitchType?{actionSwitchType:record.actionSwitchType}:{}),conversationId:context.conversationId,conversationKey:context.conversationKey,conversationType:context.conversationType }).then(result => {
+      settleIncomingRequest(record,requestRevision,result);
     }).catch(error => {
-      if(record.generation!==incomingGeneration||messages.get(element)!==record)return;
-      // A service failure stays manual even if the row is briefly unmounted.
-      record.state = 'failed';
-      record.failureReason = incomingFailureReason(error);
-      recordDiagnostic('incoming-error', 'translation-failed');
-      scheduleScan();
+      failIncomingRequest(record,requestRevision,error);
     }).finally(() => {
       if(record.generation===incomingGeneration){
         activeTranslations=Math.max(0,activeTranslations-1);
@@ -1364,8 +1464,8 @@ function scan() {
     const retained = new Set(elements),heldOperations=new Map();
     for (const [element, record] of messages) if (!retained.has(element)) {
       record.node?.remove();record.node=null;
-      if(retainIncomingOperation(element,record))heldOperations.set(record.id,{element,record});
-      else messages.delete(element);
+      if(retainIncomingOperation(element,record))heldOperations.set(record.identity,{element,record});
+      else discardIncomingMessage(element,record);
     }
     // Keep the original operations across temporary native/DOM loss. Sharing
     // the retry budget bounds retained rows without evicting a failure back
@@ -1380,9 +1480,10 @@ function scan() {
       const body=contents.get(element),text = body?body.text:messageText(element), imageSignature = messageImageSignature(element);
       let previous = messages.get(element);
       const currentPolicy=messagePolicy(element,false);
+      const identity=incomingOperationIdentity(id,currentPolicy);
       // Native metadata may lag a virtual row remount. Keep its original
       // operation until source/time is known again; absence cannot retry it.
-      if(telegramAdapter()&&currentPolicy.historyUnknown&&(previous&&holdsIncomingOperation(previous)||heldOperations.has(id))){previous?.node?.remove();if(previous)previous.node=null;continue;}
+      if(telegramAdapter()&&currentPolicy.historyUnknown&&(previous&&holdsIncomingOperation(previous)||heldOperations.has(identity))){previous?.node?.remove();if(previous)previous.node=null;continue;}
       const whatsappArrival=modernWhatsApp()?whatsappMessageDirections.get(element.closest('[data-id]')?.getAttribute('data-id')):null;
       const whatsappArrivalEligible=!!whatsappArrival&&!whatsappIncomingPauseReason()&&whatsappIncomingBaseline?.eligible.has(whatsappArrival.nativeMessageId);
       // DOM and global native arrivals claim the same durable identity. Keep
@@ -1396,13 +1497,12 @@ function scan() {
           if(typeof notify==='function'&&notify({id:metadata.nativeMessageKey,remoteId:metadata.nativeRemoteId,messageType:metadata.nativeType})===true){eligible.delete(metadata.nativeMessageId);observedNewMessages++;}
         }
       }
-      if(!previous&&heldOperations.has(id)){
-        const held=heldOperations.get(id);
+      if(!previous&&heldOperations.has(identity)){
+        const held=heldOperations.get(identity);
         const matches=(!held.element.isConnected||wa&&held.record.bodyRow===body.row)&&(!wa||held.record.bodyRow===body.row||!held.record.bodyRow.isConnected)&&sameIncomingBody(held.record,id,text,currentPolicy,imageSignature);
-        if(matches&&held.record.state==='loading')continue; // The original promise still owns the operation.
-        messages.delete(held.element);heldOperations.delete(id);
-        if(!matches&&holdsIncomingOperation(held.record))operationCount--;
-        if(matches){previous=held.record;if(wa)previous.bodyRow=body.row;messages.set(element,previous);}
+        heldOperations.delete(identity);
+        if(matches){previous=held.record;bindIncomingMessage(element,previous,body?.row);}
+        else{if(holdsIncomingOperation(held.record))operationCount--;discardIncomingMessage(held.element,held.record);}
       }
       if (sameIncomingBody(previous,id,text,currentPolicy,imageSignature)&&(!wa||previous.bodyRow===body.row)) {
         // This synchronous scan already refreshed native metadata. Settlement
@@ -1413,7 +1513,7 @@ function scan() {
         if (['done','failed','manual','same'].includes(previous.state)) showTranslation(element, previous);
         continue;
       }
-      previous?.node?.remove(); messages.delete(element);
+      if(previous)discardIncomingMessage(element,previous);
       if(previous&&holdsIncomingOperation(previous))operationCount--;
       const isNew = modernWhatsApp()
         ? whatsappArrivalEligible && !observedMessageIds.has(id)
@@ -1427,9 +1527,10 @@ function scan() {
       remember(element);
       if (!wa && !telegramAdapter() && adapter.arrivalReliable !== false && isNew && !policy.self && !baseline && context.conversationKey) { observedNewMessages++; send('free:chat:new-message', { conversationId: context.conversationId, conversationKey: context.conversationKey, preview: text.slice(0, 200) }); }
       if ((['whatsapp','whatsapp-pure'].includes(adapterName)||telegramAdapter()||googleAdapter()||lineZoomAdapter()||isNew||previous?.id===id||config.settings?.historyTranslation)&&incomingAllowed(policy)&&text&&text.length<=12000&&!skipMessageTranslation(text)) {
-        const record = {id,text,...(body?{bodyRow:body.row}:{}),...(imageSignature?{imageSignature}:{}),...policy,newArrival:isNew,state:policy.historyUnknown?'unavailable':'queued',generation:incomingGeneration};messages.set(element,record);
+        const record = {id,identity:incomingOperationIdentity(id,policy),text,...(imageSignature?{imageSignature}:{}),...policy,newArrival:isNew,generation:incomingGeneration};
+        transitionIncomingMessage(record,policy.historyUnknown?'unavailable':'queued');bindIncomingMessage(element,record,body?.row);
         if(holdsIncomingOperation(record)){
-          if(operationCount>=INCOMING_OPERATION_LIMIT){record.state='manual';record.manual='capacity';}
+          if(operationCount>=INCOMING_OPERATION_LIMIT)transitionIncomingMessage(record,'manual',{manual:'capacity'});
           else operationCount++;
         }
         if (policy.historyUnknown||record.manual==='capacity') showTranslation(element,record);
@@ -1833,7 +1934,7 @@ async function command(payload) {
         closeTranslationMenu();
         incomingGeneration++;
         activeTranslations=0;
-        for (const record of messages.values()) { record.node?.remove(); record.node = null; record.result = ''; record.state = 'cleared'; }
+        for (const record of messages.values()) { record.node?.remove(); record.node=null;record.renderState=null;delete record.settledResult;transitionIncomingMessage(record,'cleared',{result:''}); }
       } else {
         translationsVisible = payload.action === 'show-translations';
         if(!translationsVisible)closeTranslationMenu();
@@ -1955,9 +2056,32 @@ ipcRenderer.on('free:chat:config', (_event, payload) => {
   for (const [element,record] of messages) if(record.node){showTranslation(element,record);if(record.node)styleTranslation(record.node);}
   scheduleScan(); scheduleTelegramArrivals(); status();
 });
+function mutationNeedsScan(record) {
+  const owned = node => (node.nodeType === 1 ? node : node.parentElement)?.closest?.('[data-free-translation], [data-free-draft-controls]');
+  if (owned(record.target)) return false;
+  // Inserting/removing our UI targets the native parent, not the authored node.
+  // Inspect both sides of childList so translations do not schedule themselves.
+  if (record.type === 'childList') {
+    const changed = [...record.addedNodes, ...record.removedNodes];
+    if (changed.length && changed.every(owned)) return false;
+  }
+  if (['whatsapp', 'whatsapp-pure'].includes(adapterName)) {
+    const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+    // Background group counters/previews cannot change the open conversation.
+    // Keep selection transitions and the selected row fully observable; pending
+    // sends also re-read native identity on input, preparation and commit.
+    if (target?.closest('#pane-side') && !target.closest('[aria-selected="true"]')) {
+      if (record.type === 'attributes' && (record.attributeName === 'aria-selected' || target.querySelector('[aria-selected="true"]'))) return true;
+      if (record.type !== 'childList') return false;
+      const selected = node => node.nodeType === 1 && (node.matches('[aria-selected="true"]') || node.querySelector('[aria-selected="true"]'));
+      if (![...record.addedNodes, ...record.removedNodes].some(selected)) return false;
+    }
+  }
+  return true;
+}
 function start() {
   const observer = new MutationObserver(records => {
-    if (records.every(record => record.target.nodeType === 1 && record.target.closest('[data-free-translation], [data-free-draft-controls]') || record.target.parentElement?.closest('[data-free-translation], [data-free-draft-controls]'))) return;
+    if (!records.some(mutationNeedsScan)) return;
     checkPending(); scheduleScan();
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id', 'data-peer-id', 'data-chat-id', 'data-free-conversation', 'data-free-conversation-type', 'aria-selected', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'] });

@@ -27,10 +27,14 @@ function harness(t){
   const bindings=new Map(accounts.map((account,index)=>[account.id,{ready:true,ownerId:String(123+index),sessionId:account.id+':0:3'}]));
   const requests=[],writes=[],cleanupErrors=[];let intercept,fail=false;
   const jobs=new MessageJobs({file,execute:async()=>assert.fail('Media tests must never execute a native sender')});
-  const progress=new MessageJobProgress({getSnapshot:()=>({...jobs.state,runtime:jobs.runtime()}),send:()=>assert.fail('A closed media-action fixture must not receive UI progress')});jobs.onStateChange=()=>progress.publish();
+  const progress=new MessageJobProgress({getSnapshot:()=>({...jobs.state,runtime:jobs.runtime()}),send:()=>assert.fail('A closed media-action fixture must not receive UI progress')});
   const persist=jobs.storage.save.bind(jobs.storage);jobs.storage.save=async value=>{if(fail)throw new Error('public job persistence failure');await persist(value);writes.push(structuredClone(value));};
   const accountById=id=>{const account=accounts.find(value=>value.id===id);if(!account)throw new Error('Unknown public fixture account');return account;};
-  const bridge=new TaskMediaBridge({store:media,getAccount:accountById,getJobs:()=>jobs.snapshot(),selectFile:()=>nativeSource,onCleanupError:()=>cleanupErrors.push(true)});
+  const bridge=new TaskMediaBridge({store:media,getAccount:accountById,getJobs:()=>({jobs:jobs.state.jobs,runtime:{pending:!!jobs.pendingCommit,halted:jobs.halted,storageError:jobs.storageError}}),selectFile:()=>nativeSource,onCleanupError:()=>cleanupErrors.push(true)});
+  // Cleanup belongs to the production durable-state observer. The IPC action
+  // must not be the fixture's only cleanup path after removing a task.
+  const callback=source.match(/onStateChange:(manager=>\{[^\n]+\})\}\);/);assert.ok(callback,'Production lazy-state job observer must be present');
+  jobs.onStateChange=vm.runInNewContext('('+callback[1]+')',{messageJobCount:jobs.state.jobs.length,quitting:false,mediaTransferTurns:new Map(),messageJobProgress:progress,messageJobMetrics:{setActive(){}},mediaLocalSync:null,retainTaskMediaCaches(){},taskMediaBridge:bridge});
   const messagePlatform=async(id,action,input={})=>{
     requests.push({id,action,input:structuredClone(input)});const binding=structuredClone(bindings.get(id));let value;
     if(action==='binding')value=binding;

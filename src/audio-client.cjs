@@ -1,5 +1,7 @@
 'use strict';
 const {webURL}=require('./core.cjs');
+const {isGeminiEndpoint}=require('./service-config.js');
+const {GeminiClientError,transcribeGeminiAudio}=require('./gemini-client.cjs');
 
 const AUDIO_LIMITS=Object.freeze({maxAudioBytes:25_000_000,maxResponseBytes:2_000_000,maxTextChars:30_000,timeoutMs:120_000});
 const FORMATS=new Map([
@@ -24,6 +26,7 @@ function limit(options,name) {
 function transcriptionURL(endpoint) {
   let url;
   try {url=new URL(webURL(endpoint,'音频 API 地址'));}catch {throw fail('INVALID_CONFIG','请配置有效的音频 API 地址');}
+  if(isGeminiEndpoint(url.href))throw fail('INVALID_CONFIG','Gemini 地址不支持当前语音识别接口，请配置独立的 OpenAI 兼容语音服务');
   if(url.search||url.hash)throw fail('INVALID_CONFIG','音频 API 地址不能包含查询参数或片段');
   url.pathname=url.pathname.replace(/\/(?:chat\/completions|models|audio\/transcriptions)\/?$/,'').replace(/\/$/,'')+'/audio/transcriptions';
   return url.href;
@@ -56,6 +59,18 @@ function checkResponse(response) {
 
 /** Explicit, one-shot transcription only. No file/URL loading, retries, or text-model fallback. */
 async function transcribeAudio(config,input,options={}) {
+  if(config?.configurationError)throw fail('INVALID_CONFIG','语音服务的提供方与复用凭据不匹配，请重新配置语音服务');
+  if(config?.provider==='gemini'){
+    try{return await transcribeGeminiAudio(config,input,options);}catch(error){
+      if(!(error instanceof GeminiClientError))throw fail('NETWORK_ERROR','Gemini 音频转写未完成');
+      const codes={AI_INPUT:'INVALID_INPUT',AI_CONFIG:'INVALID_CONFIG',AI_NETWORK:'NETWORK_ERROR',AI_TIMEOUT:'TIMEOUT',AI_CANCELLED:'CANCELLED',AI_INVALID_RESPONSE:'INVALID_RESPONSE',AI_INCOMPLETE:'INVALID_RESPONSE',AI_REFUSED:'FORBIDDEN',AI_LIMIT:'RESPONSE_TOO_LARGE',AI_CLEANUP_FAILED:'CLEANUP_FAILED',AUDIO_TOO_LARGE:'AUDIO_TOO_LARGE',UNSUPPORTED_AUDIO:'UNSUPPORTED_AUDIO'};
+      const httpCodes={401:'UNAUTHORIZED',403:'FORBIDDEN',413:'AUDIO_TOO_LARGE',429:'RATE_LIMITED'};
+      const code=error.code==='AI_HTTP'?(httpCodes[error.status]??'HTTP_ERROR'):(error.code==='AI_LIMIT'&&error.limit==='text'?'TEXT_TOO_LARGE':codes[error.code]??'NETWORK_ERROR');
+      const result=fail(code,error.message,error.status);
+      if(error.cleanupIncomplete)result.cleanupIncomplete=true;
+      throw result;
+    }
+  }
   const {decode=String,fetcher=fetch,signal}=options;
   if(signal?.aborted)throw fail('CANCELLED','音频转写已取消');
   const valid=validateAudio(config,input,options);

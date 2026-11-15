@@ -36,7 +36,7 @@
     async invoke(channel,payload,ack){
       requireContract(channel==='manager'&&ack===false,'manager channel/ack');
       requireContract(Number.isSafeInteger(payload.accountNumber)&&payload.accountNumber===tab.accountNumber,'actual tab slot');
-      const call={index:++sequence,channel,name:payload.name,method:payload.method,args:structuredClone(payload.args),accountNumber:payload.accountNumber,ack};
+      const call={index:++sequence,channel,name:payload.name,method:payload.method,args:structuredClone(payload.args),accountNumber:payload.accountNumber,actualAccountNumber:tab.accountNumber,ack};
       calls.push(call);
       if(payload.name==='appMessagesManager'&&payload.method==='sendText'){
         const value=payload.args[0];

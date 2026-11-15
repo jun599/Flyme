@@ -36,7 +36,8 @@ async function fixture(t,{kind='private',text='公开图片附言',outgoing=true
   const document={body:new Node('BODY'),getElementById:id=>id==='caption-input-text'?input:null,querySelectorAll:selector=>{if(selector==='#caption-input-text')return[input];throw Error('Caption must not discover modules');},createElement:()=>{const node=new Node('P');root.queries['[data-flyme-caption-status]']=node;return node;}};
   const location={origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'};
   const ipcRenderer={on:(name,handler)=>listeners.set(name,handler),send:(channel,payload)=>cancellations.push({channel,payload:plain(payload)}),invoke(channel,payload){return new Promise((resolve,reject)=>requests.push({channel,payload:plain(payload),resolve,reject}));}};
-  const context=vm.createContext({window,document,location,URL,crypto:{randomUUID},Event:class{constructor(type){this.type=type;}},require:()=>({ipcRenderer,contextBridge:{executeInMainWorld:({func,args})=>{nativeActions.push(args[0]?.action);return Reflect.apply(func,null,args);}}}),process:{isMainFrame:true},setInterval:()=>1,clearInterval(){},setTimeout,clearTimeout});
+  const faults=new Set();
+  const context=vm.createContext({window,document,location,URL,crypto:{randomUUID},Event:class{constructor(type){this.type=type;}},require:()=>({ipcRenderer,contextBridge:{executeInMainWorld:({func,args})=>{nativeActions.push(args[0]?.action);if(faults.has(args[0]?.action))throw Error('Private caption exception');return Reflect.apply(func,null,args);}}}),process:{isMainFrame:true},setInterval:()=>1,clearInterval(){},setTimeout,clearTimeout});
   vm.runInContext(contextSource,context);context.installTelegramContextReaderInMainWorld();window[Symbol.for('flyme.telegram.context.v1')].read('telegram-z',list.chatId);
   vm.runInContext((full?source:pageSource),context);
   const config={platform:'telegram-z',pageToken:'tgz-caption-page',configRevision:1,conversationKey:'telegram-z:'+list.chatId,translation:{outgoing,prohibitChinese},settings:{}};
@@ -45,8 +46,26 @@ async function fixture(t,{kind='private',text='公开图片附言',outgoing=true
   configure();await tick();configure();
   t.after(()=>{if(full)for(const handler of events.get('pagehide')||[])handler();else command('disable');});
   const fire=(type,target,extra={})=>{const event={isTrusted:true,type,target,key:type==='keydown'?'Enter':undefined,preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;},...extra};for(const handler of events.get(type)||[]){handler(event);if(event.stopped)break;}return event;};
-  return {root,drop,attachments,media,image,caption,input,element,wrapper,button,menuItem,editor,transactions,window,document,location,api,loads,loadError:value=>{serviceError=value;},resolveLoad:()=>resolveLoad(api),events,listeners,requests,cancellations,nativeActions,context,config,command,configure,fire,text:()=>value,edit:next=>{value=next;editor.state.doc={};},global:()=>global,list:()=>list,globalTo:next=>global=next,listTo:next=>list=next};
+  return {root,drop,attachments,media,image,caption,input,element,wrapper,button,menuItem,editor,transactions,window,document,location,api,loads,faults,loadError:value=>{serviceError=value;},resolveLoad:()=>resolveLoad(api),events,listeners,requests,cancellations,nativeActions,context,config,command,configure,fire,text:()=>value,edit:next=>{value=next;editor.state.doc={};},global:()=>global,list:()=>list,globalTo:next=>global=next,listTo:next=>list=next};
 }
+
+test('TGZ回填异常立即提示并清理待处理态，显式再次翻译才回填，不自动发送',async t=>{
+  const h=await fixture(t,{full:true});h.faults.add('stage');
+  assert.equal(h.fire('click',h.button).prevented,true);h.requests[0].resolve({text:'Public caption'});await tick();
+  assert.equal(h.text(),'公开图片附言');assert.equal(h.root.open,true);assert.equal(h.transactions.length,0);assert.match(h.root.querySelector('[data-flyme-caption-status]').textContent,/接入执行异常/);
+  assert.equal(h.cancellations.filter(item=>item.channel==='free:chat:caption-adapter-state'&&item.payload.phase==='stage'&&item.payload.state==='failed').length,1);
+  assert.doesNotMatch(JSON.stringify(h.cancellations),/Private caption exception/);
+  h.faults.clear();assert.equal(h.fire('click',h.button).prevented,true);assert.equal(h.requests.length,2);h.requests[1].resolve({text:'Public caption'});await tick();assert.equal(h.text(),'Public caption');assert.equal(h.root.open,true);assert.equal(h.fire('click',h.button).prevented,undefined);
+});
+
+test('TGZ取消本身异常不产生未处理拒绝，提示清理失败，恢复后仍须显式重试',async t=>{
+  const h=await fixture(t,{full:true});h.fire('click',h.button);h.faults.add('invalidate');h.requests[0].reject(Error('Public service failure'));await tick();
+  assert.equal(h.transactions.length,0);assert.match(h.root.querySelector('[data-flyme-caption-status]').textContent,/Public service failure/);
+  assert.ok(h.cancellations.some(item=>item.channel==='free:chat:caption-adapter-state'&&item.payload.phase==='invalidate'&&item.payload.state==='failed'));
+  assert.equal(h.fire('click',h.button).prevented,true);assert.equal(h.requests.length,1);
+  assert.match(h.root.querySelector('[data-flyme-caption-status]').textContent,/清理失败/);
+  h.faults.clear();h.root.open=false;h.root.open=true;h.configure();assert.equal(h.requests.length,1,'timer/configuration must not retry the API or send');h.fire('click',h.button);assert.equal(h.requests.length,2);h.requests[1].resolve({text:'Public caption'});await tick();assert.equal(h.text(),'Public caption');
+});
 
 test('TGZ首手势只取附言并经原生Tiptap事务回填；第二手势放行且未包装原生发送',async t=>{
   for(const kind of ['private','group','channel']){
@@ -68,6 +87,19 @@ test('TGZ共享context无语音能力仍可回填中文附言，英文和空附�
     for(const text of ['Public untouched caption','']){h.edit(text);assert.equal(h.command('inspect').state,'bypass');assert.equal(h.text(),text);}
     h.edit('中文不能直接发送');h.config.translation.outgoing=false;h.configure();assert.equal(h.command('inspect').state,'blocked');
   }
+});
+
+test('TGZ缺新来信事件能力不阻断中文附言翻译回填，仍核对当前会话',async t=>{
+  const h=await fixture(t);h.api.capabilities.arrivals=false;
+  h.api.addActionHandler=()=>{throw Error('Caption must not subscribe to arrivals');};
+  h.api.clock=()=>{throw Error('Caption must not require arrival clock');};
+  const request=h.command('inspect');assert.equal(request.state,'pending');
+  assert.equal(h.command('stage',{requestId:request.requestId,text:'Public caption'}).state,'staged');
+  assert.equal(h.text(),'Public caption');assert.equal(h.command('inspect').state,'bypass');
+  h.edit('保留会话校验');const changed=h.command('inspect');assert.equal(changed.state,'pending');
+  h.listTo({chatId:'1003',type:'thread'});
+  assert.equal(h.command('stage',{requestId:changed.requestId,text:'Wrong chat'}).state,'blocked');
+  assert.equal(h.text(),'保留会话校验');
 });
 
 test('TGZ共享识别失败保留具体原因，中文附言无回填无放行，配置重复不反复加载',async t=>{

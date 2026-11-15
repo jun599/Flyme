@@ -933,6 +933,38 @@ async function run() {
   await smartPage.locator('[data-free-draft-controls] textarea').fill('Public reply after reload');await smartPage.locator('[data-free-draft-controls] textarea').press('Enter');const reloadedRequest=await until(async()=>(await hostEvents(smartId,'prepare-send')).findLast(value=>value.text==='Public reply after reload'));assert.equal(reloadedRequest.emotion,'正常');assert.equal(await smartPage.evaluate(()=>fixture.attempts.length),0);assert.equal((await command(smartId,reloadedRequest.draftId,'cancel')).ok,true);
   await smartPage.screenshot({path:path.join(output,'smart-reply-auxiliary-no-scenes.png')});
   checks.push('removed floating and auxiliary emotion UI has no DOM or drag/save emitter; old humor/anger values stay stored but requests always use normal before and after reload; smart-reply protects newer drafts and fills auxiliary only without sending');
+  // Exercise actual sandbox callbacks, DOM replacement and trusted retry clicks.
+  // Only authored local platform fixtures and the in-process translation stub run.
+  for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+    const windows=new Set(electronApp.windows()),id=await electronApp.evaluate((_electron,platform)=>global.chatFixture.open(platform.startsWith('whatsapp')?'whatsapp-modern':platform),platform);
+    const page=await until(()=>electronApp.windows().find(value=>!windows.has(value)));
+    page.on('pageerror',error=>errors.push(error.message));await page.waitForFunction(()=>!!window.fixture);
+    await page.evaluate(()=>{if(fixture.clear)fixture.clear();else document.querySelector('#messages').replaceChildren();});
+    await configure(id,config(platform));await until(async()=>(await hostEvents(id,'context')).at(-1)?.conversationType==='private');
+    const remountLast=()=>page.evaluate(()=>{
+      const row=[...document.querySelectorAll('#messages [data-id],#messages [data-mid],#messages [data-message-id]')].at(-1);
+      if(!row)throw Error('Public remount row missing');
+      // WhatsApp attaches its message model through a React property; cloneNode
+      // does not preserve it. Recreate the row with the same authored model.
+      if(fixture.remount){fixture.remount(row.dataset.id,row.querySelector('[data-testid="selectable-text"]').textContent);return;}
+      const replacement=row.cloneNode(true);replacement.querySelectorAll('[data-free-translation]').forEach(node=>node.remove());row.replaceWith(replacement);
+    });
+    await electronApp.evaluate(()=>{global.chatFixture.failures(false);global.chatFixture.delay(500);});
+    await page.evaluate(()=>fixture.append('Public result after in-flight DOM remount'));
+    await until(async()=>(await translations(id)).length===1);await remountLast();
+    await page.locator('.hg-translate-res').waitFor();assert.equal(await page.locator('.hg-translate-res').innerText(),'译文：Public result after in-flight DOM remount');
+    assert.equal((await translations(id)).length,1,'a remount must reuse its pending operation');
+    await electronApp.evaluate(()=>{global.chatFixture.failures(true);global.chatFixture.delay(500);});
+    await page.evaluate(()=>fixture.append('Public failed result after in-flight DOM remount'));
+    await until(async()=>(await translations(id)).length===2);await remountLast();
+    await page.locator('.hg-translate-error').waitFor();await remountLast();await page.locator('.hg-translate-error').waitFor();
+    await delay(100);assert.equal((await translations(id)).length,2,'remounting a failed message must not automatically retry');
+    await electronApp.evaluate(()=>{global.chatFixture.failures(false);global.chatFixture.delay(0);});
+    await page.locator('.hg-translate-error').click();await until(async()=>await page.locator('.hg-translate-res').count()===2);
+    assert.equal((await translations(id)).length,3);assert.equal((await translations(id)).at(-1).retry,true);
+    assert.equal(await page.locator('.hg-translate-error').count(),0);assert.deepEqual(await page.evaluate(()=>fixture.sent),[]);
+    checks.push(platform+': pending result and service failure survive native DOM remount with one operation; failure remount stays manual; trusted retry requests once and recovers without a send');
+  }
   assert.deepEqual(errors, []);
   fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ passed: true, checks }, null, 2));
   console.log(JSON.stringify({ passed: true, checks }, null, 2));

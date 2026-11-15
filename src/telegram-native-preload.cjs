@@ -22,11 +22,19 @@ function installTelegramNativeReader() {
     if(url!==declaredModule())throw failure('native-module-not-declared','Telegram module declaration changed');
     let namespace;try{namespace=await import(url);}catch{throw failure('native-module-load-failed','Telegram native module could not load');}
     if(url!==declaredModule())throw failure('native-module-not-declared','Telegram module declaration changed');
-    const result={capabilities:Object.freeze({...contract.capabilities})};
-    for(const [name,alias] of Object.entries(contract.exports)) {
-      if(typeof namespace[alias]!=='function')throw failure('native-contract-unavailable',`Telegram native export ${name} is missing`);
-      result[name]=namespace[alias].bind(namespace);
+    const exports=contract.exports,capabilities={context:false,arrivals:false,voice:false},unavailable={...contract.unavailable};
+    if(typeof namespace[exports.getGlobal]!=='function')throw failure('native-contract-unavailable','Telegram native export getGlobal is missing');
+    const result={getGlobal:namespace[exports.getGlobal].bind(namespace)};
+    const groups={context:['getCurrentList'],arrivals:['addActionHandler','clock'],voice:['getMessage','getVoice','getAudio','getMediaHash','callApi','cancelProgress','subscribe','unsubscribe']};
+    for(const [capability,names]of Object.entries(groups)){
+      if(contract.capabilities[capability]!==true)continue;
+      if(capability==='voice'&&!capabilities.context){unavailable.voice='Telegram native context is unavailable';continue;}
+      const missing=names.find(name=>typeof namespace[exports[name]]!=='function');
+      if(missing){unavailable[capability]=`Telegram native export ${missing} is missing`;continue;}
+      for(const name of names)result[name]=namespace[exports[name]].bind(namespace);
+      capabilities[capability]=true;
     }
+    result.capabilities=Object.freeze(capabilities);result.unavailable=Object.freeze(unavailable);
     moduleHref=url;state='ready';reason='';api=Object.freeze(result);return api;
   }
   const reader=Object.freeze({

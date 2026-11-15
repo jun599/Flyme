@@ -4,7 +4,6 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
-const {spawn}=require('node:child_process');
 const {createHash}=require('node:crypto');
 let playwright;
 try {playwright=require('playwright');}
@@ -18,7 +17,7 @@ const timers=new Set();
 const sourceFiles=fs.readdirSync(path.join(root,'src'),{recursive:true}).filter(file=>/\.(?:cjs|js|html|css|wav)$/i.test(file)).map(file=>'src/'+file.replace(/\\/g,'/')).sort();
 const currentSourceHashes=()=>Object.fromEntries(sourceFiles.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
 const startingSourceHashes=currentSourceHashes();
-let server,browser,appProcess,page,endpoint,startupLog='',phase='startup',serviceProbe=null,smartProbe=null,runtimeVersion={};
+let server,browser,electronApp,appProcess,page,endpoint,startupLog='',phase='startup',serviceProbe=null,smartProbe=null,runtimeVersion={};
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(callback,timeout=15000) {
   const end=Date.now()+timeout;let last;
@@ -31,8 +30,15 @@ async function snapshot(name) {await page.screenshot({path:path.join(output,name
 async function state() {return page.evaluate(()=>window.free.invoke('getState'));}
 async function selected(id) {await until(async()=>(await state()).selectedId===id);}
 async function modalClosed() {await until(()=>page.locator('#modal').evaluate(el=>!el.open));}
+async function setServiceModel(kind,value){await page.locator('#setting-'+kind+'-model').selectOption('__custom__');await page.locator('#setting-'+kind+'-custom-model').fill(value);}
 async function saveSettings() {
-  const expected=await page.evaluate(()=>({theme:document.querySelector('#setting-theme').value,layout:document.querySelector('#setting-layout').value,helperStyle:document.querySelector('#setting-helper-style').value,translation:{provider:document.querySelector('#setting-translation-provider').value,endpoint:document.querySelector('#setting-translation-endpoint').value.trim(),model:document.querySelector('#setting-translation-model').value.trim()},ai:{endpoint:document.querySelector('#setting-ai-endpoint').value.trim(),model:document.querySelector('#setting-ai-model').value.trim()}}));
+  const draft=await page.evaluate(()=>{const read=kind=>{const get=field=>document.querySelector('#setting-'+kind+'-'+field).value.trim(),model=get('model');return{endpoint:get('endpoint'),model:model==='__custom__'?get('custom-model'):model,...(kind==='translation'?{provider:['openai','gemini','custom'].includes(get('provider'))?'openai':get('provider'),prompt:get('prompt')}:{})};};return{theme:document.querySelector('#setting-theme').value,layout:document.querySelector('#setting-layout').value,helperStyle:document.querySelector('#setting-helper-style').value,translation:read('translation'),ai:read('ai'),keys:{translation:!!document.querySelector('#setting-translation-key').value.trim(),ai:!!document.querySelector('#setting-ai-key').value.trim()}};});
+  const {keys,...expected}=draft,savedBefore=(await state()).settings;
+  for(const kind of ['translation','ai']){
+    const changed=keys[kind]||Object.entries(expected[kind]).some(([key,value])=>(savedBefore[kind][key]||'')!==value);
+    if(!changed||kind==='translation'&&expected.translation.provider==='none')continue;
+    await page.locator('#'+kind+'-test').click();await until(async()=>await page.locator('#'+kind+'-test').isEnabled()&&/^测试成功：/.test(await page.locator('#'+kind+'-test-result').innerText()));
+  }
   await page.getByTestId('save-settings').click();
   await until(async()=>{
     if(!await page.getByTestId('save-settings').isEnabled()||!await page.evaluate(()=>!settingsDirty))return false;
@@ -50,7 +56,8 @@ async function boot() {
   const env={...process.env,FREE_REBUILD_DATA_DIR:profile,FREE_REBUILD_DEBUG_PORT:String(debugPort)};delete env.ELECTRON_RUN_AS_NODE;delete env.FREE_REBUILD_READONLY_INSPECTION;
   // This suite drives visible native controls. SW_HIDE can keep Electron's
   // window hidden even while CDP reports document.hidden=false and accepts clicks.
-  appProcess=spawn(path.join(root,'runtime','electron.exe'),[],{cwd:root,env,stdio:['ignore','pipe','pipe'],windowsHide:false});
+  electronApp=await playwright._electron.launch({executablePath:path.join(root,'runtime','electron.exe'),cwd:root,env});appProcess=electronApp.process();
+  await electronApp.evaluate(({session},origin)=>{const fetch=globalThis.fetch;globalThis.fetch=(url,options)=>{const target=new URL(String(url));if(target.origin===origin)return fetch(url,options);if(target.href==='https://api.openai.com/v1/models')return Promise.resolve(Response.json({data:[]}));throw Error('Local workflow rejects external API: '+target.origin);};session.fromPartition('flyme-google-translation',{cache:false}).fetch=async url=>{if(new URL(String(url)).origin!=='https://translate.googleapis.com')throw Error('Unexpected Google fixture target');return Response.json([[['Public Google fixture translation']]]);};},endpoint);
   const child=appProcess;processEvents.push({event:'spawn',pid:child.pid,at:new Date().toISOString()});
   child.on('exit',(code,signal)=>processEvents.push({event:'exit',pid:child.pid,code,signal,at:new Date().toISOString()}));
   child.on('close',(code,signal)=>processEvents.push({event:'close',pid:child.pid,code,signal,at:new Date().toISOString()}));
@@ -77,7 +84,7 @@ async function stop() {
     fs.writeFileSync(path.join(output,'shutdown-timeout.json'),JSON.stringify({record,processEvents},null,2));throw error;
   }
   record.elapsedMs=Date.now()-started;record.exitCode=appProcess?.exitCode;assert.equal(record.exitCode,0,'应用应正常退出，不将信号终止算通过');
-  if(browser) await browser.close().catch(()=>{});browser=null;page=null;
+  if(browser) await browser.close().catch(()=>{});if(electronApp)await electronApp.close().catch(()=>{});browser=null;electronApp=null;page=null;
 }
 async function guest(id) {
   return until(async()=>{
@@ -164,7 +171,7 @@ async function serviceQueryRaces() {
   phase='service-query-race';await page.getByTestId('nav-settings').click();
   for(const action of ['listModels','testAI','testTranslation']) {
     const kind=action==='testTranslation'?'translation':'ai',oldEndpoint=endpoint+'/old-'+action+'/v1',newEndpoint=endpoint+'/new-'+action+'/v1';
-    await page.locator('#setting-'+kind+'-endpoint').fill(oldEndpoint);await page.locator('#setting-'+kind+'-model').fill('old-'+action);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');await saveSettings();
+    await page.locator('#setting-'+kind+'-endpoint').fill(oldEndpoint);await setServiceModel(kind,'old-'+action);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');await saveSettings();
     serviceProbe={path:'/old-'+action+'/v1/'+(action==='listModels'?'models':'chat/completions'),...(action==='testTranslation'?{text:'Hello world'}:{}),received:false,release:null};
     await page.evaluate(action=>{
       window.localWorkflowServiceProbe={settled:false};
@@ -172,14 +179,14 @@ async function serviceQueryRaces() {
     },action);
     await until(()=>serviceProbe.received);
     assert.equal(await page.evaluate(()=>window.localWorkflowServiceProbe.settled),false,'旧服务请求应仍处于受控等待中');
-    await page.locator('#setting-'+kind+'-endpoint').fill(newEndpoint);await page.locator('#setting-'+kind+'-model').fill('new-'+action);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');await saveSettings();
+    await page.locator('#setting-'+kind+'-endpoint').fill(newEndpoint);await setServiceModel(kind,'new-'+action);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');await saveSettings();
     serviceProbe.release();
     const stale=await until(()=>page.evaluate(()=>window.localWorkflowServiceProbe.settled?window.localWorkflowServiceProbe:null));
     assert.equal(stale.rejected,true,action+'不应返回旧服务结果');assert.match(stale.error,/配置.*变化|服务.*变化|设置.*变化|失效|更改|修改/);
     const current=(await state()).settings[kind];assert.equal(current.endpoint,newEndpoint);assert.equal(current.model,'new-'+action);assert.equal(current.hasApiKey,true);
     serviceRaces.push({action,kind,oldEndpoint,newEndpoint,rejected:stale.rejected,error:stale.error});serviceProbe=null;
   }
-  for(const [kind,model] of [['translation','fixture-translation'],['ai','fixture-ai']]) {await page.locator('#setting-'+kind+'-endpoint').fill(endpoint+'/v1');await page.locator('#setting-'+kind+'-model').fill(model);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');}
+  for(const [kind,model] of [['translation','fixture-translation'],['ai','fixture-ai']]) {await page.locator('#setting-'+kind+'-endpoint').fill(endpoint+'/v1');await setServiceModel(kind,model);await page.locator('#setting-'+kind+'-key').fill('local-fixture-key');}
   await saveSettings();checked('service-query-race','listModels/testAI/testTranslation在旧服务等待期间经设置UI更换地址与模型，旧IPC结果均拒绝，新配置不被覆盖');
 }
 function smartMessages(request) {
@@ -226,10 +233,10 @@ async function smartReplyWorkflows(b,web) {
 
   await b.page.locator('#message').fill('Service updated draft');smartProbe={hold:true,reply:'Late service reply'};
   await clickSmartReply();await until(()=>smartProbe.received);await page.getByTestId('nav-settings').click();
-  await page.locator('#setting-ai-model').fill('changed-smart-model');await saveSettings();await until(()=>page.evaluate(()=>!smartReplyBusy));await until(()=>smartProbe.request.aborted===true);smartProbe.release();
+  await setServiceModel('ai','changed-smart-model');await saveSettings();await until(()=>page.evaluate(()=>!smartReplyBusy));await until(()=>smartProbe.request.aborted===true);smartProbe.release();
   await page.getByTestId('nav-workspace').click();assert.equal(await b.page.locator('#message').inputValue(),'Service updated draft');assert.equal(await b.page.locator('#messages .mine').count(),beforeSent);
   smartRaces.push({trigger:'service-config-change',aborted:smartProbe.request.aborted,draftPreserved:true});smartProbe=null;
-  await page.getByTestId('nav-settings').click();await page.locator('#setting-ai-model').fill('fixture-ai');await saveSettings();await page.getByTestId('nav-workspace').click();
+  await page.getByTestId('nav-settings').click();await setServiceModel('ai','fixture-ai');await saveSettings();await page.getByTestId('nav-workspace').click();
 
   await sidebar('custom');await selected(web.id);await mark(web.page,'custom-smart','private');
   await web.page.evaluate(()=>{const list=document.querySelector('#messages');list.replaceChildren();for(let index=1;index<=12;index++){const node=document.createElement('div');node.className='message';node.textContent='Incoming '+String(index).padStart(2,'0');list.append(node);}const own=document.createElement('div');own.className='message mine';own.textContent='Unmapped own message must stay local';list.append(own);});
@@ -256,15 +263,15 @@ async function main() {
   phase='settings-and-credentials';
   await page.getByTestId('nav-settings').click();
   await page.locator('#setting-layout').selectOption('vertical');await page.locator('#setting-message-sound').uncheck();await page.locator('#setting-message-notice').selectOption('off');
-  await page.locator('#setting-translation-provider').selectOption('openai');await page.locator('#setting-translation-endpoint').fill(endpoint+'/v1');await page.locator('#setting-translation-model').fill('fixture-translation');await page.locator('#setting-translation-key').fill('local-fixture-key');
-  await page.locator('#setting-ai-endpoint').fill(endpoint+'/v1');await page.locator('#setting-ai-model').fill('fixture-ai');await page.locator('#setting-ai-key').fill('local-fixture-key');await saveSettings();
+  await page.locator('#setting-translation-provider').selectOption('custom');await page.locator('#setting-translation-endpoint').fill(endpoint+'/v1');await setServiceModel('translation','fixture-translation');await page.locator('#setting-translation-key').fill('local-fixture-key');
+  await page.locator('#setting-ai-provider').selectOption('custom');await page.locator('#setting-ai-endpoint').fill(endpoint+'/v1');await setServiceModel('ai','fixture-ai');await page.locator('#setting-ai-key').fill('local-fixture-key');await saveSettings();
   let saved=await state();assert.equal(saved.settings.layout,'vertical');assert.equal(saved.settings.translation.hasApiKey,true);assert.equal(saved.settings.ai.hasApiKey,true);
   assert.equal(saved.settings.translation.apiKeyEncrypted,undefined);assert.equal(saved.settings.ai.apiKeyEncrypted,undefined);
   assert.equal(await page.locator('#setting-translation-key').inputValue(),'');assert.equal(await page.locator('#setting-ai-key').inputValue(),'');
   assert.ok(!fs.readFileSync(path.join(profile,'state.json'),'utf8').includes('local-fixture-key'));
   await page.locator('#setting-translation-provider').selectOption('google');await saveSettings();saved=await state();
   assert.equal(saved.settings.translation.provider,'google');assert.equal(saved.settings.translation.endpoint,endpoint+'/v1');assert.equal(saved.settings.translation.model,'fixture-translation');assert.equal(saved.settings.translation.hasApiKey,true);
-  await page.locator('#setting-translation-provider').selectOption('openai');await saveSettings();
+  await page.locator('#setting-translation-provider').selectOption('custom');await saveSettings();
   checked('settings-credentials','表单保存纵向布局及OpenAI配置；Google切换保留自购配置，密钥加密保存且不回显');
 
   phase='accounts-and-platform-memory';
@@ -308,6 +315,14 @@ async function main() {
   await page.getByTestId('quick-provider').selectOption('openai');await until(async()=>(await state()).accounts.find(account=>account.id===a.id).chatSettings['group-a']?.translation.provider==='openai');
   await page.getByTestId('quick-model').fill('object-model');await page.getByTestId('quick-model').press('Tab');
   await until(async()=>(await state()).accounts.find(account=>account.id===a.id).chatSettings['group-a']?.translation.model==='object-model');
+  assert.equal((await state()).accounts.find(account=>account.id===a.id).translation.group,false);
+  assert.equal(await page.getByTestId('quick-group').isDisabled(),true);assert.equal(await page.getByTestId('quick-group').isChecked(),false);
+  await append(a.page,'Account group master off stays local');await notUploaded('Account group master off stays local');
+  await page.getByTestId('translation-scope').selectOption('account');await page.getByTestId('quick-group').click();await page.locator('#confirm-accept').click();await modalClosed();
+  await until(async()=>(await state()).accounts.find(account=>account.id===a.id).translation.group===true);
+  await page.getByTestId('translation-scope').selectOption('conversation');assert.equal(await page.getByTestId('quick-group').isEnabled(),true);assert.equal(await page.getByTestId('quick-group').isChecked(),true);
+  await page.getByTestId('quick-group').uncheck();await until(async()=>(await state()).accounts.find(account=>account.id===a.id).chatSettings['group-a']?.translation.group===false);
+  await append(a.page,'Conversation group off stays local');await notUploaded('Conversation group off stays local');
   await page.getByTestId('quick-group').click();await page.locator('#confirm-accept').click();await modalClosed();
   await until(async()=>(await state()).accounts.find(account=>account.id===a.id).chatSettings['group-a']?.translation.group===true);
   assert.equal(await page.getByTestId('quick-group').isChecked(),true);
@@ -315,9 +330,12 @@ async function main() {
   await wait(180);await append(a.page,'Enabled group fixture');const groupRequest=await translated('Enabled group fixture');assert.equal(groupRequest.model,'object-model');assert.match(groupRequest.instruction,/from auto to es/);
   assert.ok(groupRequest.text==='Enabled group fixture');
   await page.locator('#conversation-reset').click();await until(async()=>!(await state()).accounts.find(account=>account.id===a.id).chatSettings['group-a']);
+  assert.equal(await page.getByTestId('quick-group').isChecked(),true,'恢复对象设置后继承已开启的账号群总开关');
+  await page.getByTestId('translation-scope').selectOption('account');await page.getByTestId('quick-group').uncheck();await until(async()=>(await state()).accounts.find(account=>account.id===a.id).translation.group===false);
+  await page.getByTestId('translation-scope').selectOption('conversation');assert.equal(await page.getByTestId('quick-group').isDisabled(),true);assert.equal(await page.getByTestId('quick-group').isChecked(),false);
   await wait(150);await append(a.page,'Reset group stays local');await notUploaded('Reset group stays local');
   await mark(a.page,'private-a','private');await page.getByTestId('translation-scope').selectOption('account');
-  checked('conversation-gates-overrides','真实guest识别private/group/unknown；默认群与未知类型不上传；UI类型标记、对象模型/语言/群开关及恢复生效');
+  checked('conversation-gates-overrides','真实guest识别private/group/unknown；账号群总开关关闭时对象开关禁用且不上传；账号开启后对象可关闭或确认开启，保留对象模型/语言；恢复继承后关闭账号总开关仍不上传');
 
   phase='shared-style-and-channel';
   await page.getByTestId('quick-font-size').selectOption('22');

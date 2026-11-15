@@ -13,6 +13,14 @@ function harness({bindings=[{ready:true,ownerId:'123@c.us'}],isOff=false}={}){
   vm.runInNewContext(code+'\nthis.binding=messageJobBinding;this.platform=messagePlatform;',scope);
   return{scope,account,record,calls,policies,policyReads,timings};
 }
+
+test('刷新对象列表将原owner透传给原页面校验，不默默读取新登录账号列表',async()=>{
+  const code=source.slice(source.indexOf('  messageTargets:'),source.indexOf('  saveMessageJob:async ')),calls=[];
+  const scope={messagePlatform:async(...args)=>{calls.push(args);return{targetState:'error',code:'login-owner-changed'};}};
+  vm.runInNewContext('this.actions={'+code+'};',scope);
+  await scope.actions.messageTargets({accountId:'a',ownerId:'old-owner'});await scope.actions.messageTargets({accountId:'a'});
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[['a','targets',{ownerId:'old-owner'}],['a','targets',{}]]);
+});
 test('冷启动owner先出现也继续等待真实发送接口，不把未就绪永久判成绑定失败',async()=>{
   const h=harness({bindings:[{ready:false,ownerId:'123@c.us'},{ready:true,ownerId:'123@c.us'}]});
   const result=await h.scope.binding('a');assert.equal(result.ready,true);assert.equal(result.ownerId,'123@c.us');assert.equal(h.calls.length,2);assert.equal(h.timings.length,1);assert.equal(h.timings[0].phase,'binding');assert.ok(Number.isFinite(h.timings[0].durationMs)&&h.timings[0].durationMs>=0);
@@ -90,11 +98,11 @@ test('已取消TG请求无页面调用；预检异常不伪称原生提交成功
   const result=await h.scope.platform('a','submit',telegramInput());assert.equal(result.submitted,false);assert.equal(result.code,'native-preparation-failed');assert.equal(h.requests.some(value=>value.action==='commit'),false);
 });
 
-test('TG native期间取消的消息即使清理IPC丢失也不把晚ack写成普通成功',async()=>{
+test('TG native期间取消不撤销已提交事实；清理IPC丢失仍保留同页面晚ack供调度核对',async()=>{
   let finish;const h=telegramHarness(input=>{if(input.action==='prepare')return prepared(input);if(input.action==='commit')return new Promise(resolve=>finish=resolve);throw new Error('Public lost cancellation IPC');});
   const controller=new AbortController(),work=h.scope.platform('a','submit',telegramInput(controller.signal));while(!finish)await Promise.resolve();controller.abort();
   assert.equal(h.scope.nativeSubmits.pending('a'),true);finish({ready:true,submitted:true,state:'submitted'});const result=await work;
-  assert.equal(result.uncertain,true);assert.equal(result.submitted,false);assert.equal(result.state,undefined);assert.equal(h.requests.filter(value=>value.action==='commit').length,1);assert.equal(h.scope.nativeSubmits.pending('a'),false);
+  assert.equal(result.uncertain,undefined);assert.equal(result.submitted,true);assert.equal(result.state,'submitted');assert.equal(h.requests.filter(value=>value.action==='commit').length,1);assert.equal(h.scope.nativeSubmits.pending('a'),false);
 });
 
 test('TG最后提交门拒绝已取消的任务阶段，预检成功仍不调用native commit',async()=>{
@@ -140,8 +148,8 @@ test('媒体附言命中禁中文时首项未提交，不误记uncertain或调�
   const h=mediaTaskHarness({onMedia:(input,scope)=>{if(input.action==='finish')scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.state,'not-submitted');assert.equal(result.submitted,false);assert.equal(result.uncertain,undefined);assert.equal(h.requests.some(value=>value.action==='commit-item'),false);assert.deepEqual(h.progress,[]);
 });
 
-test('首相册已ACK后开启禁中文，停止后续提交但保留已发凭证和不可重发语义',async()=>{
-  const h=mediaTaskHarness({count:11,onMedia:(input,scope)=>{if(input.action==='commit-album'&&input.index===9)scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.submitted,false);assert.equal(result.uncertain,true);assert.equal(result.mediaSubmitted,10);assert.equal(result.receipts[0].status,'submitted');assert.equal(result.receipts[0].messageId,'public-message-0');assert.equal(h.requests.filter(value=>value.action==='commit-album').length,1);assert.equal(h.progress.at(-1).status,'submitted');assert.equal(h.scope.nativeSubmits.pending('a'),false);
+test('首相册已ACK后开启禁中文，保留已发凭证，尾部明确未发而非结果未明',async()=>{
+  const h=mediaTaskHarness({count:11,onMedia:(input,scope)=>{if(input.action==='commit-album'&&input.index===9)scope.account.translation.prohibitChinese=true;}}),result=await h.scope.platform('a','submit',h.input());assert.equal(result.code,'chinese-prohibited');assert.equal(result.submitted,false);assert.equal(result.uncertain,false);assert.equal(result.mediaSubmitted,10);assert.equal(result.receipts[0].status,'submitted');assert.equal(result.receipts[0].messageId,'public-message-0');assert.equal(h.requests.filter(value=>value.action==='commit-album').length,1);assert.equal(h.progress.at(-1).status,'submitted');assert.equal(h.scope.nativeSubmits.pending('a'),false);
 });
 test('相册最后一条意图落盘期间开启禁中文，主进程最后commit-album门阻断整组',async()=>{
  const h=mediaTaskHarness({count:2}),request=h.input();request.recordMediaProgress=value=>{h.progress.push(value);if(value.index===1&&value.status==='uncertain')h.account.translation.prohibitChinese=true;return true;};

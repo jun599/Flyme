@@ -16,6 +16,89 @@ test('固定枚举和绑定只读；单目标只调用已确认原生文本函�
   const result=await h.run({action:'submit',ownerId:'123@c.us',uid:'menu_456@c.us',text:'Public text',mediaList:[]});assert.equal(result.submitted,true);assert.equal(result.state,'submitted');assert.equal(h.sent.length,1);assert.deepEqual(JSON.parse(JSON.stringify(h.sent[0].options)),{quotedMsg:null,mentionedJidList:[],groupMentions:[],quotedMsgAdminGroupJid:null,botMsgBodyType:null});
 });
 
+test('WA群按确认的g.us身份分类，群资料延迟及联系人附带资料不改变类型',async()=>{
+  const h=fixture();delete h.chats[1].groupMetadata;h.chats[0].groupMetadata={};
+  const result=await h.run({action:'targets'});
+  assert.equal(result.targetState,'ready');assert.equal(result.sessionId,'1:0');
+  assert.deepEqual(result.targets.map(({uid,kind,selectable})=>({uid,kind,selectable})),[{uid:'456@c.us',kind:'contact',selectable:true},{uid:'789@g.us',kind:'group',selectable:true}]);
+  assert.equal(h.sent.length,0);
+});
+
+test('WA群名空白仍显示固定ID和待加载提示，原生名称就绪后重读恢复',async()=>{
+  const h=fixture(),group=h.chats[1];group.formattedTitle='  ';
+  const first=await h.run({action:'targets'}),row=first.targets.find(value=>value.kind==='group');
+  assert.equal(first.targetState,'loading');assert.equal(first.code,'target-details-pending');assert.equal(row.name,'群名未加载 · 789@g.us');assert.equal(row.uid,'789@g.us');
+  group.__x_formattedTitle='Public loaded group';
+  const next=await h.run({action:'targets'});assert.equal(next.targetState,'ready');assert.equal(next.targets.find(value=>value.kind==='group').name,'Public loaded group');assert.equal(h.sent.length,0);
+});
+
+test('WA权限资料延迟不隐藏群，不可发送和未就绪分别返回原因且不能提交',async()=>{
+  for(const state of ['permission-pending','status-pending','forbidden','terminated']){
+    const h=fixture(),group=h.chats[1];
+    if(state==='permission-pending')delete group.canSend;if(state==='status-pending')delete group.isSuspendedOrTerminated;
+    if(state==='forbidden')group.canSend=false;if(state==='terminated')group.isSuspendedOrTerminated=()=>true;
+    const result=await h.run({action:'targets'}),row=result.targets.find(value=>value.uid==='789@g.us'),pending=state.endsWith('pending');
+    assert.equal(row.kind,'group');assert.equal(row.selectable,false);assert.equal(row.reasonCode,pending?'target-permission-unconfirmed':'target-send-forbidden');assert.equal(result.targetState,pending?'loading':'ready');
+    assert.equal((await h.run({action:'submit',ownerId:'123@c.us',uid:row.uid,text:'Public blocked group',mediaList:[]})).submitted,false);assert.equal(h.sent.length,0);
+    group.canSend=true;group.isSuspendedOrTerminated=()=>false;
+    const recovered=await h.run({action:'targets'});assert.equal(recovered.targetState,'ready');assert.equal(recovered.targets.find(value=>value.uid===row.uid).selectable,true);
+  }
+});
+
+test('WA同步中不能把空集合当作加载成功；完成后重读得到晚到群',async()=>{
+  const h=fixture(),group=h.chats.pop();h.chats.length=0;h.socket.hasSynced=false;
+  const first=await h.run({action:'targets'});assert.equal(first.ready,false);assert.equal(first.targetState,'loading');assert.equal(first.code,'session-not-synchronized');assert.deepEqual(first.targets,[]);
+  h.chats.push(group);const during=await h.run({action:'targets'});assert.equal(during.targets[0].selectable,false);assert.equal(during.targets[0].reasonCode,'session-not-synchronized');
+  h.socket.hasSynced=true;h.emit('change:hasSynced');
+  const after=await h.run({action:'targets'});assert.equal(after.ready,true);assert.equal(after.targetState,'ready');assert.equal(after.targets[0].uid,'789@g.us');assert.equal(after.targets[0].selectable,true);assert.equal(h.sent.length,0);
+});
+
+test('WA单条模型读取异常明确报告部分失败，保留其他对象和出错群身份',async()=>{
+  const h=fixture();Object.defineProperty(h.chats[1],'canSend',{get(){throw Error('Public native getter failed');}});
+  const result=await h.run({action:'targets'});
+  assert.equal(result.targetState,'error');assert.equal(result.code,'target-read-failed');assert.equal(result.failedCount,1);
+  assert.equal(result.targets[0].uid,'456@c.us');assert.equal(result.targets[0].selectable,true);
+  assert.equal(result.targets[1].uid,'789@g.us');assert.equal(result.targets[1].kind,'group');assert.equal(result.targets[1].selectable,false);assert.equal(result.targets[1].reasonCode,'target-read-failed');assert.equal(h.sent.length,0);
+});
+
+test('WA无关群权限getter异常不妨碍健康群保存与发送，选中坏群仍明确失败',async()=>{
+  const h=fixture(),bad=h.chats[1],healthy={...bad,id:{_serialized:'790@g.us',user:'790',server:'g.us'}};h.chats.push(healthy);
+  let badReads=0;Object.defineProperty(bad,'canSend',{get(){badReads++;throw Error('Public broken group permission');}});
+  const listed=await h.run({action:'targets'});assert.equal(listed.failedCount,1);assert.equal(listed.targets.find(value=>value.uid==='790@g.us').selectable,true);badReads=0;
+  const saved=await h.invoke({action:'resolve-targets',ownerId:'123@c.us',targets:['790@g.us']});assert.equal(saved.resolved,true);assert.deepEqual(saved.targets,['790@g.us']);assert.equal(badReads,0);
+  const sent=await h.run({action:'submit',ownerId:'123@c.us',uid:'790@g.us',text:'Public healthy selected group',mediaList:[]});assert.equal(sent.submitted,true);assert.equal(h.sent.length,1);assert.equal(h.sent[0].chat,healthy);assert.equal(badReads,0);
+  const denied=await h.invoke({action:'prepare',operationId:'public-broken-target',ownerId:'123@c.us',uid:'789@g.us',text:'Public broken target',mediaList:[]});assert.equal(denied.prepared,undefined);assert.equal(denied.code,'native-contract-unavailable');assert.equal(badReads,1);assert.equal(h.sent.length,1);
+  const rejected=await h.invoke({action:'resolve-targets',operationId:'public-broken-save',ownerId:'123@c.us',targets:['789@g.us']});assert.equal(rejected.resolved,false);assert.equal(rejected.code,'native-contract-unavailable');assert.equal(h.sent.length,1);
+});
+
+test('WA重复ID保持首个可发送原生Chat语义，身份读取异常不能被猜成无关对象',async()=>{
+  const h=fixture(),original=h.chats[1],forbidden={...original,canSend:false};h.chats.unshift(forbidden);
+  const result=await h.run({action:'submit',ownerId:'123@c.us',uid:'789@g.us',text:'Public first eligible native group',mediaList:[]});assert.equal(result.submitted,true);assert.equal(h.sent[0].chat,original);
+  const unknown=fixture();Object.defineProperty(unknown.chats[0],'id',{get(){throw Error('Public unreadable native identity');}});
+  const rejected=await unknown.invoke({action:'prepare',ownerId:'123@c.us',uid:'789@g.us',text:'Public unknown native identity',mediaList:[]});assert.equal(rejected.code,'native-contract-unavailable');assert.equal(unknown.sent.length,0);
+});
+
+test('WA群列表全局读取失败明确标错而非空成功；错误owner不返回对象',async()=>{
+  const broken=fixture();broken.collection._models=null;const result=await broken.run({action:'targets'});
+  assert.equal(result.targetState,'error');assert.equal(result.ready,false);assert.equal(result.code,'chat-collection-unavailable');assert.deepEqual(result.targets,[]);
+  const changed=fixture(),rejected=await changed.run({action:'targets',ownerId:'999@c.us'});
+  assert.equal(rejected.code,'login-owner-changed');assert.equal(rejected.targetState,'error');assert.deepEqual(rejected.targets,[]);assert.equal(changed.sent.length,0);
+});
+
+test('WA读取群名期间身份变更，不能把旧账号群列表标成当前账号结果',async()=>{
+  const h=fixture();Object.defineProperty(h.chats[1],'formattedTitle',{get(){h.setOwner('999@c.us');return 'Public old group';}});
+  const result=await h.run({action:'targets'});assert.equal(result.targetState,'error');assert.equal(result.code,'login-session-changed');assert.deepEqual(result.targets,[]);assert.equal(h.sent.length,0);
+});
+
+test('WA同名群、列表重排及来信不改变所选固定群ID的发送对象',async()=>{
+  const h=fixture(),selected=h.chats[1],other={...selected,id:{_serialized:'790@g.us',user:'790',server:'g.us'}};delete selected.groupMetadata;h.chats.push(other);
+  const before=await h.run({action:'targets'});assert.equal(before.targets.filter(value=>value.kind==='group').length,2);assert.equal(before.targets.filter(value=>value.name==='Public group').length,2);
+  h.chats.reverse();selected.unreadCount=10;selected.formattedTitle='Public renamed group';
+  const after=await h.run({action:'targets'});assert.equal(after.targets.find(value=>value.uid==='789@g.us').name,'Public renamed group');
+  const result=await h.run({action:'submit',ownerId:before.ownerId,uid:'789@g.us',text:'Public selected group text',mediaList:[]});
+  assert.equal(result.submitted,true);assert.equal(h.sent.length,1);assert.equal(h.sent[0].chat,selected);assert.notEqual(h.sent[0].chat,other);
+});
+
 test('WA热绑定不枚举一万条无关Chat，仍核owner、原生callee和Socket代次',async()=>{
  const h=fixture();let checks=0;
  for(let index=h.chats.length;index<10000;index++)h.chats.push({id:{_serialized:(100000+index)+'@c.us',user:String(100000+index),server:'c.us'},canSend:true,isSuspendedOrTerminated:()=>false});
@@ -64,7 +147,27 @@ test('WA文字返回OK后仍保留owner和Socket代次校验，不能将迟到�
   }
 });
 
-test('真实任务调度接收WA非OK结果后阻断同账号，不把失败记成功或继续下一对象',async()=>{
+test('WA群来信、未读变化和列表重排不改变原生发送目标；超时取消后的同身份OK仍是确认回执',async()=>{
+  for(const cancelled of [false,true]){
+    const h=fixture();let release,entered;
+    const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve),target=h.chats[1];
+    h.action.sendTextMsgToChat=async(chat,text,options)=>{h.sent.push({chat,text,options});entered();await gate;return{messageSendResult:'OK'};};
+    const binding=await h.invoke({action:'binding'});
+    assert.equal((await h.invoke({action:'prepare',ownerId:'123@c.us',uid:'789@g.us',text:'Public group send',mediaList:[]})).prepared,true);
+    const pending=h.invoke({action:'commit',ownerId:'123@c.us'});await started;
+    for(let i=0;i<25;i++){
+      target.unreadCount=i+1;target.lastReceivedKey='public-incoming-'+i;
+      h.chats.reverse();h.emit('add');h.emit('change:lastReceivedKey');h.emit('change:unreadCount');h.emit('sort');
+    }
+    assert.equal((await h.invoke({action:'binding'})).sessionId,binding.sessionId);
+    if(cancelled)await h.invoke({action:'cancel'});
+    release();const result=await pending;
+    assert.equal(result.submitted,true);assert.equal(result.uncertain,undefined);
+    assert.equal(h.sent.length,1);assert.equal(h.sent[0].chat,target);assert.equal(h.sent[0].text,'Public group send');
+  }
+});
+
+test('WA原生非OK结果隔离当前对象，原调用结束后继续未处理对象且不重发未知项',async()=>{
   const {MessageJobs}=require('../src/message-jobs.cjs'),h=fixture();h.action.result={messageSendResult:'ERROR_NETWORK'};
   let saved={version:1,jobs:[]},timerId=0;
   const jobs=new MessageJobs({storage:{load:()=>structuredClone(saved),save:value=>{saved=structuredClone(value);}},getBinding:async accountId=>({accountId,platform:'whatsapp',ownerId:'123@c.us',ready:true}),now:()=>1700000000000,random:()=>0,setTimer:()=>++timerId,clearTimer(){},execute:async input=>{
@@ -74,8 +177,10 @@ test('真实任务调度接收WA非OK结果后阻断同账号，不把失败记�
   }});
   try{
     const created=jobs.create({accountId:'public-account',platform:'whatsapp',ownerId:'123@c.us',targets:['789@g.us','456@c.us'],messageList:['Public blocked task'],stepMin:0,stepMax:0});jobs.resume(created.id);
-    await jobs.tick();await jobs.tick();
-    const current=jobs.snapshot().jobs.find(value=>value.id===created.id);assert.equal(current.status,'blocked');assert.equal(current.reasonCode,'uncertain-submission');assert.equal(current.members[0].status,'uncertain');assert.equal(current.members[0].submitted,null);assert.equal(current.members[0].reasonCode,'native-submit-result-uncertain');assert.equal(current.members[1].status,'waiting');assert.equal(h.sent.length,1);
+    await jobs.tick();
+    let current=jobs.snapshot().jobs.find(value=>value.id===created.id);assert.equal(current.status,'waiting');assert.equal(current.members[0].status,'uncertain');assert.equal(current.members[0].submitted,null);assert.equal(current.members[0].reasonCode,'native-submit-result-uncertain');assert.equal(current.members[1].status,'waiting');assert.equal(h.sent.length,1);
+    h.action.result={messageSendResult:'OK'};await jobs.tick();await jobs.tick();
+    current=jobs.snapshot().jobs.find(value=>value.id===created.id);assert.equal(current.status,'blocked');assert.equal(current.reasonCode,'uncertain-submission');assert.equal(current.members[0].status,'uncertain');assert.equal(current.members[1].status,'complete');assert.equal(h.sent.length,2);assert.deepEqual(h.sent.map(value=>value.chat.id._serialized),['789@g.us','456@c.us']);
   }finally{jobs.close();}
 });
 test('错误owner/未知目标/媒体/纯净版和TG身份缺合同都在调用前拒绝',async()=>{

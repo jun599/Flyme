@@ -27,7 +27,7 @@ function harness(){
     setAudioMuted(){} setUserAgent(){} setWindowOpenHandler(){} setZoomFactor(){}
     loadURL(url){this.url=url;loads.push({id:this.accountId,url});return Promise.resolve();}
   }
-  const scope={quitting:false,performance,messageJobMetrics:{record(){}},shown:true,bounds:null,currentView:null,nativeModalDepth:0,activationTicket:0,dismissMessageNotice(){},
+  const scope={ViewPermissions:require('../src/permissions.cjs').ViewPermissions,quitting:false,performance,messageJobMetrics:{record(){}},shown:true,bounds:null,currentView:null,nativeModalDepth:0,activationTicket:0,dismissMessageNotice(){},
     views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),newMessages:new Map(),translationAttempts:new Map(),
     store:{state:{selectedId:A,accounts,settings:{spellcheck:false}},public(){return structuredClone(this.state);},effectiveTranslation:()=>({})},
     session:{fromPartition(partition){const id=partition.replace('persist:free-rebuild-','');if(!sessions.has(id)){const ses=new EventEmitter();ses.accountId=id;ses.setPermissionCheckHandler=()=>{};ses.setPermissionRequestHandler=()=>{};sessions.set(id,ses);}return sessions.get(id);}},

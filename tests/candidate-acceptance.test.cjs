@@ -1,0 +1,33 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { snapshot, fingerprint, validate, summary } = require('../scripts/candidate-acceptance.cjs');
+const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const base = path.resolve(__dirname, '../output/third-batch-20261112/acceptance');
+fs.mkdirSync(base, { recursive: true });
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(base, 'manifest-test-'));
+  t.after(() => { assert.equal(path.dirname(root), base); fs.rmSync(root, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(root, 'src')); fs.mkdirSync(path.join(root, 'output'));
+  fs.writeFileSync(path.join(root, 'src/main.cjs'), 'module.exports = 1;');
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'public-fixture', version: '0.1.37' }));
+  fs.writeFileSync(path.join(root, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'public-fixture', version: '0.1.37' } } }));
+  fs.writeFileSync(path.join(root, 'output/result.json'), JSON.stringify({ passed: true }));
+  const identity = snapshot(root), manifest = { schema: 1, id: 'public-candidate', identity, identityHash: fingerprint(identity), artifact: null, checks: [{ id: 'public', environment: 'isolated', status: 'passed', scope: '公开夹具', limits: ['不代表真实平台'], evidence: [{ path: 'output/result.json', sha256: sha(path.join(root, 'output/result.json')) }], testedFiles: { 'src/main.cjs': sha(path.join(root, 'src/main.cjs')) }, result: { path: 'output/result.json' } }] };
+  return { root, manifest };
+}
+test('source candidate validates and summary keeps explicit live limitation', t => { const { root, manifest } = fixture(t), result = validate(manifest, root); assert.equal(result.allListedChecksAccepted, true); assert.match(summary(manifest, result), /未打包/); assert.match(summary(manifest, result), /不代表真实平台/); });
+test('source mutation invalidates candidate identity', t => { const { root, manifest } = fixture(t); fs.appendFileSync(path.join(root, 'src/main.cjs'), '\n// changed'); assert.throws(() => validate(manifest, root), /已改变/); });
+test('new source file invalidates candidate identity', t => { const { root, manifest } = fixture(t); fs.writeFileSync(path.join(root, 'src/new.cjs'), ''); assert.throws(() => validate(manifest, root), /已改变/); });
+test('lock mutation invalidates candidate identity', t => { const { root, manifest } = fixture(t); fs.appendFileSync(path.join(root, 'package-lock.json'), '\n'); assert.throws(() => validate(manifest, root), /已改变/); });
+test('changed evidence invalidates passed status', t => { const { root, manifest } = fixture(t); fs.writeFileSync(path.join(root, 'output/result.json'), '{"passed":false}'); assert.throws(() => validate(manifest, root), /证据身份不一致/); });
+test('false structured result cannot be counted as passed', t => { const { root, manifest } = fixture(t); fs.writeFileSync(path.join(root, 'output/result.json'), '{"passed":false}'); manifest.checks[0].evidence[0].sha256 = sha(path.join(root, 'output/result.json')); assert.throws(() => validate(manifest, root), /结构化结果未通过/); });
+test('changed tested source cannot be excused by new candidate snapshot', t => { const { root, manifest } = fixture(t); fs.appendFileSync(path.join(root, 'src/main.cjs'), '\n// changed'); manifest.identity = snapshot(root); manifest.identityHash = fingerprint(manifest.identity); assert.throws(() => validate(manifest, root), /检查源码身份不一致/); });
+test('reuse requires explicit scope reason and matching source', t => { const { root, manifest } = fixture(t); manifest.checks[0].status = 'reused'; assert.throws(() => validate(manifest, root), /复用项缺少理由/); manifest.checks[0].reuseReason = '该路径未改，仅复用公开输入回填'; assert.equal(validate(manifest, root).counts.reused, 1); });
+test('blocked and not-run remain unaccepted instead of fake passes', t => { const { root, manifest } = fixture(t); manifest.checks.push({ id: 'live', environment: 'live', status: 'not-run', scope: '真实 K', limits: [], reason: '无本轮实机结果' }); const result = validate(manifest, root); assert.equal(result.allListedChecksAccepted, false); assert.equal(result.counts['not-run'], 1); });
+test('old installer cannot be attached to an unbuilt source candidate', t => { const { root, manifest } = fixture(t); manifest.artifact = { path: 'old.exe' }; assert.throws(() => validate(manifest, root), /源码候选必须 artifact=null/); });
+test('evidence may not point to real data or outside root', t => { const { root, manifest } = fixture(t); manifest.checks[0].evidence[0].path = 'data/state.json'; assert.throws(() => validate(manifest, root), /真实数据/); manifest.checks[0].evidence[0].path = '../secret'; assert.throws(() => validate(manifest, root), /项目内/); });
+test('passed without evidence or production source cannot be accepted', t => { const { root, manifest } = fixture(t); manifest.checks[0].evidence = []; assert.throws(() => validate(manifest, root), /通过项缺少证据/); });

@@ -7,7 +7,7 @@ function harness(){
   const job={id:'job',accountId:'account',platform:'telegram-k',ownerId:'10001',membersRecord:[],members:[{uid:'menu_2',attemptId:'public-operation',status:'complete',mediaResults:[{index:0,assetId:'public-asset',status:'submitted',messageId:'42',localUpdateId:'public-operation:0',localUpdateState:'pending'}]}]};
   const record={navigationRevision:1,view:{webContents:{isDestroyed:()=>false}}},views=new Map([['account',record]]),account={id:'account',platform:'telegram-k',isOff:false},timers=new Map(),writes=[],queries=[];let timerId=0,snapshotReads=0,errors=0;
   const options={views,getAccount:()=>account,getSnapshot:()=>{snapshotReads++;return{jobs:[structuredClone(job)]};},getJob:id=>id===job.id?job:null,binding:async()=>({ready:true,ownerId:'10001'}),query:async(_record,input)=>{queries.push(input);return{ready:true,updates:[{id:'public-operation:0',index:0,state:'applied'}]};},update:input=>{
-    assert.deepEqual(Object.keys(input).sort(),['accountId','assetId','attemptId','index','jobId','localUpdateId','ownerId','state','uid']);writes.push(input);for(const member of findMediaSyncMembers(job,input.uid,input.attemptId))member.mediaResults.find(receipt=>receipt.index===input.index).localUpdateState=input.state;
+    assert.deepEqual(Object.keys(input).sort(),['accountId','assetId','attemptId','index','jobId','localUpdateId','ownerId','state','uid']);writes.push(input);for(const receipt of mediaSyncReceipts(findMediaSyncMembers(job,input.uid,input.attemptId),input.index).pending)receipt.localUpdateState=input.state;
   },onError:()=>errors++,setTimer:(fn,delay)=>{assert.equal(delay,1000);const timer={id:++timerId,unref(){}};timers.set(timer.id,{fn,timer});return timer;},clearTimer:timer=>timers.delete(timer.id)};
   const sync=new MediaLocalSync(options);
   return{sync,options,job,record,account,views,timers,writes,queries,get snapshotReads(){return snapshotReads;},get errors(){return errors;},fire:async()=>{const next=timers.values().next().value;assert.ok(next,'Expected scheduled own probe');timers.delete(next.timer.id);next.fn();await flush();}};
@@ -56,4 +56,15 @@ test('归档探测在途期间owner、页面、attempt或附件回执身份变�
  for(const change of [h=>h.job.ownerId='another-owner',h=>h.record.navigationRevision++,h=>h.job.membersRecord[0].members[0].attemptId='new-attempt',h=>h.job.membersRecord[0].members[0].mediaResults[0].assetId='other-asset',h=>h.job.membersRecord[0].members[0].mediaResults[0].messageId='43']){
   const h=harness(),old=structuredClone(h.job.members[0]);h.job.membersRecord.push({execTime:1,members:[old]});h.job.members=[];let release;h.sync.query=()=>new Promise(resolve=>release=resolve);h.sync.start();await h.fire();assert.equal(typeof release,'function');change(h);release({ready:true,updates:[{id:'public-operation:0',index:0,state:'applied'}]});await flush();assert.equal(h.writes.length,0);assert.equal(old.mediaResults[0].localUpdateState,'pending');assert.equal(h.sync.entries.size,0);
  }
+});
+
+test('部分附件续发后的新回执不被同attempt旧快照缺项或明确未提交阻挡',async()=>{
+ for(const status of ['waiting','fail','complete'])for(const previous of ['absent','not-submitted']){
+  const h=harness(),current=h.job.members[0],old=structuredClone(current);
+  current.status=status;old.status='fail';old.mediaResults=previous==='absent'?[]:[{index:0,assetId:'public-asset',status:'not-submitted'}];
+  h.job.membersRecord.push({execTime:1,members:[old]});h.sync.start();await h.fire();
+  assert.equal(h.writes.length,1);assert.equal(current.mediaResults[0].localUpdateState,'applied');assert.equal(old.mediaResults.some(value=>value.localUpdateState),false);assert.equal(current.status,status);
+ }
+ const h=harness(),old=structuredClone(h.job.members[0]);old.mediaResults=[];
+ assert.equal(mediaSyncReceipts([old],0),null);
 });

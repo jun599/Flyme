@@ -123,7 +123,7 @@ class EnvironmentTemplates{
   }
   recover(journal,accounts,versions){
     if(journal?.version!==1||!['copying','staged','backing-up','backed-up','installed','removing','catalog-removed'].includes(journal.phase))throw fail('journal-corrupt');const operation=this.operation(journal.operation);
-    if(operation.kind==='remove')return this.finishRemove(operation,true);
+    if(operation.kind==='remove')return this.finishRemove(operation,true,journal.phase==='catalog-removed');
     this.account(operation.accountId,accounts);
     if(this.account(operation.accountId,accounts).platform!==operation.platform||!versionsMatch(operation.versions,versions)){
       this.rollback(journal);const result={operationId:operation.id,kind:operation.kind,status:'failed',code:'recovery-binding-mismatch',recovered:true,loginRestorationVerified:false};atomicJSON(this.resultFile,result);if(fs.existsSync(this.pendingFile))fs.unlinkSync(this.pendingFile);fs.unlinkSync(this.journalFile);return result;
@@ -154,12 +154,17 @@ class EnvironmentTemplates{
     this.uuid(templateId);if(this.pending()||fs.existsSync(this.journalFile))throw fail('operation-pending');const catalog=this.catalog(),index=catalog.templates.findIndex(item=>item.id===templateId);if(index<0)throw fail('template-not-found');
     const item=catalog.templates[index],operation={version:1,id:crypto.randomUUID(),kind:'remove',templateId,accountId:item.sourceAccountId,platform:item.platform,versions:item.versions,requestedAt:Date.now()};this.journal(operation,'removing');return this.finishRemove(operation,false);
   }
-  finishRemove(operation,recovered){
+  finishRemove(operation,recovered,catalogRemoved=false){
     const directory=this.snapshotDir(operation.templateId),quarantine=this.stageDir(operation.id);let moved=false;
+    const catalog=this.catalog();if(catalogRemoved&&catalog.templates.some(item=>item.id===operation.templateId))throw fail('recovery-template-conflict');
     try{
-      if(fs.existsSync(directory)){if(fs.existsSync(quarantine))throw fail('recovery-template-conflict');this.manifest(operation.templateId);this.tree(directory);fs.mkdirSync(path.dirname(quarantine),{recursive:true});fs.renameSync(directory,quarantine);moved=true;this.point('remove-after-rename');}
-      const catalog=this.catalog();catalog.templates=catalog.templates.filter(item=>item.id!==operation.templateId);atomicJSON(this.catalogFile,catalog);this.journal(operation,'catalog-removed');this.cleanupStage(operation.id);return this.complete(operation,{removed:true,recovered,partitionsTouched:false});
-    }catch(error){if(error.interrupted)throw error;if(moved&&fs.existsSync(quarantine)&&!fs.existsSync(directory))fs.renameSync(quarantine,directory);throw error;}
+      // Older versions moved a partly deleted directory back after committing
+      // removal. Its manifest may be gone; the journal and absent catalog entry
+      // now own cleanup, while tree() still rejects links and unsafe contents.
+      if(fs.existsSync(directory)){if(fs.existsSync(quarantine))throw fail('recovery-template-conflict');if(!catalogRemoved)this.manifest(operation.templateId);this.tree(directory);fs.mkdirSync(path.dirname(quarantine),{recursive:true});fs.renameSync(directory,quarantine);moved=true;this.point('remove-after-rename');}
+      if(!catalogRemoved){catalog.templates=catalog.templates.filter(item=>item.id!==operation.templateId);atomicJSON(this.catalogFile,catalog);this.journal(operation,'catalog-removed');catalogRemoved=true;}
+      this.cleanupStage(operation.id);return this.complete(operation,{removed:true,recovered,partitionsTouched:false});
+    }catch(error){if(error.interrupted)throw error;if(!catalogRemoved&&moved&&fs.existsSync(quarantine)&&!fs.existsSync(directory))fs.renameSync(quarantine,directory);throw error;}
   }
 }
 module.exports={EnvironmentTemplates};

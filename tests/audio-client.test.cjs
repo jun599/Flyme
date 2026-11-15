@@ -103,3 +103,28 @@ test('UTF8分块有效；无效编码/网络错误/密钥解密错误不会泄�
   await rejectsCode(transcribeAudio(config,audio,{fetcher:async()=>new Response(new Uint8Array([255]),{headers:{'content-type':'application/json'}})}),'INVALID_RESPONSE');
   for(const [options,code] of [[{fetcher:async()=>{throw new Error('private transport key');}},'NETWORK_ERROR'],[{decode:()=>{throw new Error('private decrypt key');}},'INVALID_CONFIG'],[{decode:()=> 'private\r\nkey'},'INVALID_CONFIG']])await assert.rejects(transcribeAudio(config,audio,options),error=>error.code===code&&!/private/.test(error.message));
 });
+
+test('Gemini显式provider走原生inline音频，保持转写输出和独立模型契约',async()=>{
+  const native={...config,provider:'gemini',endpoint:'https://generativelanguage.googleapis.com/v1beta',audioModel:'gemini-3.5-flash-lite'};
+  let calls=0;
+  const result=await transcribeAudio(native,audio,{fetcher:async(url,options)=>{
+    calls++;assert.equal(url,native.endpoint+'/models/gemini-3.5-flash-lite:generateContent');assert.equal(options.headers['x-goog-api-key'],'encrypted-fixture');const body=JSON.parse(options.body);
+    assert.equal(body.contents[0].parts[0].inlineData.mimeType,'audio/ogg');return json({candidates:[{content:{parts:[{text:'Native transcript'}]},finishReason:'STOP'}]});
+  }});
+  assert.equal(calls,1);assert.deepEqual(result,{text:'Native transcript'});
+});
+
+test('Gemini错误映射原音频错误契约，旧不匹配配置不会解密或联网',async()=>{
+  const native={...config,provider:'gemini',endpoint:'https://generativelanguage.googleapis.com/v1beta',audioModel:'gemini-3.5-flash-lite'};
+  let calls=0;
+  await rejectsCode(transcribeAudio({...native,configurationError:'private draft detail'},audio,{decode:()=>{calls++;return 'key';},fetcher:()=>{calls++;}}),'INVALID_CONFIG');assert.equal(calls,0);
+  await rejectsCode(transcribeAudio(native,audio,{fetcher:async()=>new Response('private detail',{status:429})}),'RATE_LIMITED');
+  await rejectsCode(transcribeAudio(native,audio,{maxTextChars:2,fetcher:async()=>json({candidates:[{content:{parts:[{text:'long'}]},finishReason:'STOP'}]})}),'TEXT_TOO_LARGE');
+  await rejectsCode(transcribeAudio(native,audio,{timeoutMs:5,fetcher:async()=>new Promise(()=>{})}),'TIMEOUT');
+  await rejectsCode(transcribeAudio(native,audio,{fetcher:async()=>json({promptFeedback:{blockReason:'SAFETY'}})}),'FORBIDDEN');
+});
+
+test('旧OpenAI协议不被官方Gemini地址静默改路由',async()=>{
+  let calls=0;
+  await rejectsCode(transcribeAudio({...config,provider:'openai',endpoint:'https://generativelanguage.googleapis.com/v1beta/openai'},audio,{fetcher:async()=>{calls++;return json({text:'unexpected'});}}),'INVALID_CONFIG');assert.equal(calls,0);
+});

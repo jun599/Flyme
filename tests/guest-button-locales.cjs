@@ -12,6 +12,8 @@ fs.writeFileSync(path.join(entry,'package.json'),JSON.stringify({name:'guest-but
 fs.writeFileSync(path.join(entry,'index.cjs'),`require(${JSON.stringify(path.join(root,'tests/fixtures/chat-main.cjs'))});\n`);
 const evidence=JSON.parse(fs.readFileSync(path.join(root,'tests/fixtures/guest-locale-literals.json'),'utf8')),dictionary=Object.fromEntries(evidence.entriesInOriginalOrder);
 const checks=[],errors=[],blocked=[];let app,passed=false,error='';
+const locales=process.env.FREE_GUEST_TEST_LOCALES?.split(',')||['zh-CN','en-US','vi'];
+assert.ok(locales.length&&locales.every(locale=>['zh-CN','en-US','vi'].includes(locale)));
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){let last;for(let i=0;i<160;i++){try{const result=await fn();if(result)return result;}catch(e){last=e;}await delay(50);}throw last||Error('Guest locale fixture timed out');}
 const events=(id,channel)=>app.evaluate((_electron,{id,channel})=>global.chatFixture.events.filter(x=>x.guest===id&&x.channel===channel).map(x=>x.payload),{id,channel});
@@ -36,7 +38,7 @@ function pass(value){checks.push(value);console.log('PASS '+value);}
     const record={id:messageId(element),text:messageText(element),self:false,isOld:true,state,result:state==='done'?'刷新':'',provider:'openai',generation:incomingGeneration,manual:'old'};
     messages.get(element)?.node?.remove();messages.set(element,record);showTranslation(element,record);
   });\n`);
-  for(const locale of ['zh-CN','en-US','vi']){
+  for(const locale of locales){
     const prior=new Set(app.windows());const id=await app.evaluate(()=>global.chatFixture.open('demo'));
     const page=await until(()=>app.windows().find(candidate=>!prior.has(candidate)));page.setDefaultTimeout(9000);page.on('pageerror',e=>errors.push(e.message));
     // The shared chat harness creates hidden windows. Screenshots require an
@@ -53,13 +55,13 @@ function pass(value){checks.push(value);console.log('PASS '+value);}
     }
     let bubble=await stage(id,page,'done');assert.equal(await bubble.locator('.hg-translate-res').innerText(),'刷新');
     assert.equal((await bubble.locator('.lw-translate-refresh-more').textContent()).replace('⏷',''),label('刷新'));assert.equal(await bubble.locator('.lw-auto-reply-btn').innerText(),label('智能回复'));
-    await bubble.locator('.lw-more-type').click();assert.deepEqual(await page.locator('.custom-menu-item').allTextContents(),['使用ChatGPT重新翻译','使用谷歌重新翻译']);await page.locator('header').click();
+    await bubble.locator('.lw-more-type').click();assert.deepEqual(await page.locator('.custom-menu-item').allTextContents(),[locale==='en-US'?'Retranslate using AI':'使用 AI 重新翻译','使用谷歌重新翻译']);await page.locator('header').click();
     const beforeReply=(await events(id,'smart-reply-request')).length;await bubble.getByRole('button',{name:label('智能回复'),exact:true}).click();await until(async()=>(await events(id,'smart-reply-request')).length===beforeReply+1);
     await app.evaluate((_electron,id)=>global.chatFixture.finishSmartReply(id,{filled:false,reason:'Fixture leaves the draft intact'}),id);
     await until(async()=>await bubble.locator('.lw-auto-reply-btn').isEnabled());
     assert.equal(await page.locator('#message').inputValue(),'智能回复');assert.equal(await page.locator('[data-fixture-locale-case]').innerText(),'手动翻译');assert.equal(await bubble.locator('.hg-translate-res').innerText(),'刷新');
     const beforeRefresh=(await translations(id)).length;await bubble.locator('.lw-translate-refresh-more').click({position:{x:8,y:8}});await until(async()=>(await translations(id)).length===beforeRefresh+1);
-    await configure(id,locale==='en-US'?'vi':'en-US');bubble=await stage(id,page,'manual');assert.equal(await bubble.getByRole('button',{name:label('手动翻译'),exact:true}).count(),1);
+    await configure(id,locale==='en-US'?'zh-CN':'en-US');bubble=await stage(id,page,'manual');assert.equal(await bubble.getByRole('button',{name:label('手动翻译'),exact:true}).count(),1);
     await page.screenshot({path:path.join(output,locale+'-manual.png')});assert.deepEqual(await page.evaluate(()=>fixture.sent),[]);
     pass(locale+'-five-labels-exact-clicks-once-unknown-menu-fallback-user-text-intact-and-later-config-cannot-change-locale');
   }

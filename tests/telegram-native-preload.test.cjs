@@ -2,11 +2,13 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require.resolve('../src/telegram-native-preload.cjs'),'utf8').split('(function startTelegramNativeReader(){')[0].replace('await import(url)','await importFixture(url)');
 function fixture(){
-  const state={nodes:[],discoveries:0,imports:0,error:null},url='https://web.telegram.org/a/assets/InputText-Renamed_37.js';
-  const window={__flymeTelegramModules:{discover:async href=>{state.discoveries++;assert.equal(href,url);return state.error||{ok:true,exports:{getGlobal:'renamed'},capabilities:{context:true,arrivals:true,voice:false}};}}};
-  const context=vm.createContext({window,location:{origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'},URL,document:{querySelectorAll:()=>state.nodes},importFixture:async href=>{state.imports++;assert.equal(href,url);return {renamed:()=>({publicFixture:true})};}});
+  const state={nodes:[],discoveries:0,imports:0,error:null,url:'https://web.telegram.org/a/assets/InputText-Renamed_37.js',
+    contract:{ok:true,exports:{getGlobal:'renamed',getCurrentList:'list',addActionHandler:'observe',clock:'now'},capabilities:{context:true,arrivals:true,voice:false},unavailable:{voice:'Voice unavailable'}},
+    namespace:{renamed:()=>({publicFixture:true}),list:()=>({chatId:'1001'}),observe:()=>{},now:()=>1000}};
+  const window={__flymeTelegramModules:{discover:async href=>{state.discoveries++;assert.equal(href,state.url);return state.error||state.contract;}}};
+  const context=vm.createContext({window,location:{origin:'https://web.telegram.org',pathname:'/a/',href:'https://web.telegram.org/a/'},URL,document:{querySelectorAll:()=>state.nodes},importFixture:async href=>{state.imports++;assert.equal(href,state.url);return state.namespace;}});
   vm.runInContext(source+';installTelegramNativeReader()',context);
-  return {state,context,reader:window[Symbol.for('flyme.telegram.native.v1')],declare:()=>state.nodes.push({getAttribute:name=>name==='href'?url:null})};
+  return {state,context,reader:window[Symbol.for('flyme.telegram.native.v1')],declare:()=>{const url=state.url;state.nodes.push({getAttribute:name=>name==='href'?url:null});}};
 }
 test('late module declaration recovers and consumers share one namespace load',async()=>{
   const f=fixture();await assert.rejects(f.reader.load(),{code:'native-module-not-declared'});assert.equal(f.state.discoveries,0);
@@ -22,4 +24,57 @@ test('ambiguous declarations do not choose the first module',async()=>{
 });
 test('module declaration changed during resolution prevents namespace import',async()=>{
   const f=fixture();f.declare();const promise=f.reader.load();f.state.nodes=[];await assert.rejects(promise,{code:'native-module-not-declared'});assert.equal(f.state.imports,0);
+});
+
+test('missing runtime arrival export preserves context and identifies the failed capability',async()=>{
+  for(const alias of ['observe','now']){
+    const f=fixture();delete f.state.namespace[alias];f.declare();const api=await f.reader.load();
+    assert.equal(api.capabilities.context,true);assert.equal(api.capabilities.arrivals,false);
+    assert.deepEqual(api.getCurrentList(),{chatId:'1001'});
+    assert.equal(api.addActionHandler,undefined);assert.equal(api.clock,undefined);
+    assert.match(api.unavailable.arrivals,/native export (?:addActionHandler|clock) is missing/);
+    assert.equal(f.reader.status().state,'ready');assert.equal(f.state.imports,1);
+  }
+});
+
+test('missing runtime current list preserves arrivals but disables dependent voice',async()=>{
+  const f=fixture();delete f.state.namespace.list;f.state.contract.capabilities.voice=true;f.declare();
+  const api=await f.reader.load();
+  assert.equal(api.capabilities.context,false);assert.equal(api.capabilities.arrivals,true);assert.equal(api.capabilities.voice,false);
+  assert.equal(api.clock(),1000);assert.equal(typeof api.addActionHandler,'function');assert.equal(api.getCurrentList,undefined);
+  assert.match(api.unavailable.context,/getCurrentList is missing/);assert.match(api.unavailable.voice,/context is unavailable/);
+});
+
+test('unavailable capability is never bound even when a matching export exists',async()=>{
+  const f=fixture();f.state.contract.capabilities.arrivals=false;f.state.contract.unavailable.arrivals='Observer ambiguous';
+  Object.defineProperty(f.state.namespace,'observe',{get(){throw Error('Disabled observer must not be accessed');}});
+  f.declare();const api=await f.reader.load();assert.equal(api.capabilities.context,true);assert.equal(api.capabilities.arrivals,false);
+  assert.equal(api.addActionHandler,undefined);assert.equal(api.unavailable.arrivals,'Observer ambiguous');
+});
+
+test('missing shared store rejects all capabilities without publishing a ready reader',async()=>{
+  const f=fixture();delete f.state.namespace.renamed;f.declare();
+  await assert.rejects(f.reader.load(),{code:'native-contract-unavailable',message:/getGlobal is missing/});
+  assert.equal(f.reader.status().state,'unavailable');
+});
+
+test('partial capability result is shared without repeat import and a new module can recover',async()=>{
+  const f=fixture();delete f.state.namespace.now;f.declare();const first=await f.reader.load();
+  for(let i=0;i<3;i++)assert.equal(await f.reader.load(),first);
+  assert.equal(f.state.discoveries,1);assert.equal(f.state.imports,1);assert.equal(first.capabilities.arrivals,false);
+  f.state.url='https://web.telegram.org/a/assets/InputText-Renamed_38.js';f.state.namespace.now=()=>1001;
+  f.state.nodes=[];f.declare();const recovered=await f.reader.load();
+  assert.notEqual(recovered,first);assert.equal(recovered.capabilities.arrivals,true);assert.equal(recovered.clock(),1001);
+  assert.equal(f.state.discoveries,2);assert.equal(f.state.imports,2);assert.equal(first.capabilities.arrivals,false);
+});
+
+test('voice exports are bound as one optional group and do not change other capabilities',async()=>{
+  const f=fixture();const names=['getMessage','getVoice','getAudio','getMediaHash','callApi','cancelProgress','subscribe','unsubscribe'];
+  f.state.contract.capabilities.voice=true;delete f.state.contract.unavailable.voice;
+  for(const name of names){f.state.contract.exports[name]=name;f.state.namespace[name]=()=>name;}
+  f.declare();const api=await f.reader.load();
+  assert.equal(api.capabilities.voice,true);for(const name of names)assert.equal(api[name](),name);
+  const partial=fixture();partial.state.contract.capabilities.voice=true;partial.declare();const missing=await partial.reader.load();
+  assert.equal(missing.capabilities.voice,false);assert.match(missing.unavailable.voice,/getMessage is missing/);
+  assert.equal(missing.capabilities.context,true);assert.equal(missing.capabilities.arrivals,true);assert.equal(missing.getMessage,undefined);
 });

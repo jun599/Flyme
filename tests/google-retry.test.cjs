@@ -38,6 +38,23 @@ test('Google响应解析/格式/空译文不重试，正文明确瞬时读错误
   const h=fixture();let calls=0;const outcome=run(h,async()=>++calls===1?new Response(new ReadableStream({pull(c){c.error(Object.assign(Error('Public body reset'),{code:'ECONNRESET'}));}})):success());await tick();await h.advance(250);assert.equal((await outcome).ok,true);assert.equal(calls,2);
 });
 
+test('Google任一响应段缺失或异常都整体失败，不静默拼接部分译文或重试格式错误',async()=>{
+  for(const segment of [null,[null,'Public middle'],['','Public middle'],[12,'Public middle'],{0:'Object is not a segment'},'not a segment']){
+    const h=fixture();let calls=0;
+    const result=await run(h,async()=>{calls++;return Response.json([[['第一段','Public first'],segment,['最后段','Public last']]]);});
+    assert.equal(result.ok,false);assert.match(result.error.message,/格式已变化/);assert.equal(calls,1);
+  }
+  const h=fixture();let calls=0;
+  const result=await run(h,async()=>{calls++;return calls===1?success():Response.json([[['第二段开头','Public second start'],[null,'Public second end']]]);},{text:'A'.repeat(1200)+'B'.repeat(1200)+'C'});
+  assert.equal(result.ok,false);assert.equal(calls,2,'异常段之后不继续请求或返回此前成功的部分译文');
+});
+
+test('Google正常多段保留换行和可选元数据，一次返回完整译文',async()=>{
+  const h=fixture();let calls=0;
+  const result=await run(h,async()=>{calls++;return Response.json([[['第一段','Public first',null,null,10],['\n','\n'],['最后段','Public last']]]);});
+  assert.equal(result.ok,true);assert.equal(result.value.text,'第一段\n最后段');assert.equal(calls,1);
+});
+
 test('Google Retry-After秒与HTTP日期被遵守，过长不抢先补试，异常值按默认有限等待',async()=>{
   for(const header of ['1',new Date(Date.UTC(2026,10,11,12,0,1)).toUTCString(),'not-a-date']){const h=fixture();let calls=0;const outcome=run(h,async()=>++calls===1?new Response('',{status:429,headers:{'retry-after':header}}):success());await tick();const wait=header==='not-a-date'?250:1000;await h.advance(wait-1);assert.equal(calls,1);await h.advance(1);assert.equal((await outcome).ok,true);assert.equal(calls,2);}
   for(const header of ['2','60',new Date(Date.UTC(2026,10,11,12,0,10)).toUTCString()]){const h=fixture();let calls=0;const result=await run(h,async()=>{calls++;return new Response('',{status:503,headers:{'retry-after':header}});});assert.equal(result.ok,false);assert.match(result.error.message,/HTTP 503/);assert.equal(calls,1);assert.equal(h.now(),0);}

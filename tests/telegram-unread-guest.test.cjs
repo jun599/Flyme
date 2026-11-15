@@ -49,6 +49,13 @@ test('Telegram共用一秒节流并保留末次变化，重复scan不重复IPC�
   g.advance(5000);assert.equal(g.reads.length,3);
 });
 
+test('Telegram fast完整读取继续以该次读取为准安排下次普通读取',()=>{
+  const g=guest();g.start();g.publish();g.advance(900);g.refresh();
+  assert.deepEqual(g.reads,[10000,10900]);g.advance(100);
+  assert.deepEqual(g.reads,[10000,10900]);g.advance(900);
+  assert.deepEqual(g.reads,[10000,10900,11900]);
+});
+
 test('Telegram计数1→3→0与不可用分别上报，不把计数变化当来信或触发服务',()=>{
   for(const platform of ['telegram-k','telegram-z']){
     const g=guest(platform);g.publish();

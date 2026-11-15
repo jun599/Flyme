@@ -49,7 +49,7 @@ function installTelegramContextReaderInMainWorld() {
       const api=await Reflect.apply(load,service,[]);
       if(disposed||!origin()||!/^\/(?:a|z)(?:\/|$)/.test(location.pathname))return;
       const getGlobal=own(api,'getGlobal'),getCurrentList=own(api,'getCurrentList');
-      if(own(own(api,'capabilities'),'context')===true&&typeof getGlobal==='function'&&typeof getCurrentList==='function'){
+      if(typeof getGlobal==='function'){
         nativeZ={namespace:api,getGlobal,getCurrentList};zReason='';
       }else zReason='native-contract-unavailable';
     })().catch(error=>{
@@ -61,6 +61,7 @@ function installTelegramContextReaderInMainWorld() {
   }
   const zRead=candidate=>{
     if(!nativeZ){startZ();return result('unavailable','','unknown',zReason);}
+    if(own(own(nativeZ.namespace,'capabilities'),'context')!==true||typeof nativeZ.getCurrentList!=='function')return result('unavailable','','unknown','native-contract-unavailable');
     const global=Reflect.apply(nativeZ.getGlobal,nativeZ.namespace,[]);
     if(field(field(global,'auth'),'state')!=='authorizationStateReady')return result('unavailable','','unknown','login-required');
     const list=Reflect.apply(nativeZ.getCurrentList,nativeZ.namespace,[global]),selected=id(field(list,'chatId'));
@@ -264,7 +265,7 @@ function installTelegramContextReaderInMainWorld() {
           return snapshot('unavailable',zReason==='native-module-load-failed'?'module-load-failed':'context-contract-unavailable');
         }
         const api=nativeZ.namespace,subscribe=own(api,'addActionHandler'),clock=own(api,'clock');
-        if(typeof subscribe!=='function'||typeof clock!=='function')return snapshot('unavailable','event-contract-unavailable');
+        if(own(own(api,'capabilities'),'arrivals')!==true||typeof subscribe!=='function'||typeof clock!=='function')return snapshot('unavailable','event-contract-unavailable');
         const global=Reflect.apply(nativeZ.getGlobal,api,[]),owner=id(field(global,'currentUserId'));
         const ready=global=>{const owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);return field(field(global,'auth'),'state')==='authorizationStateReady'&&field(global,'connectionState')==='connectionStateReady'&&field(global,'isInited')===true&&Array.isArray(field(field(field(global,'chats'),'listIds'),'active'))&&!!owner&&!owner.startsWith('-')&&id(field(self,'id'))===owner&&field(self,'isSelf')===true;};
         const arm=global=>{if(!ready(global)){state.ready=false;state.reason='sync-pending';return;}const owner=id(field(global,'currentUserId'));if(!state.ready||state.owner!==owner){const now=Reflect.apply(clock,api,[]);if(!Number.isSafeInteger(now)||now<=0){state.ready=false;state.reason=nativeInitializing()?'native-initializing':'native-metadata-unavailable';return;}if(state.owner!==owner){state.seen.clear();state.ranges=0;}state.pending.clear();state.owner=owner;state.boundary=now;state.ready=true;state.established=true;state.reason='';}};

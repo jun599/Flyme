@@ -103,6 +103,11 @@ class TaskMediaStore {
     return{...clone(ref),id:itemId,legacy:false,available:!error,previewable:!error&&PREVIEW_TYPES.has(ref.type),sendable:SEND_TYPES.includes(ref.type),error};
   }
   snapshot(draftId){const draft=this.draft(draftId);return{draftId,accountId:draft.accountId,mediaList:draft.items.map(item=>this.view(item.ref,item.itemId)),importing:draft.imports.size>0};}
+  viewDraftAsset(draftId,assetId){
+    identifier(assetId);const item=this.draft(draftId).items.find(item=>item.ref.assetId===assetId);
+    if(!item)throw new Error('媒体预览不可用');
+    return this.view(item.ref,item.itemId);
+  }
   describe(mediaList){return this.validatedList(mediaList).map(ref=>this.view(ref,ref.assetId?ref.id:randomUUID()));}
   references(draftId){const draft=this.draft(draftId);if(draft.imports.size)throw new Error('媒体仍在导入，请等待完成');return clone(draft.items.map(item=>item.ref));}
   remove(draftId,itemId){const draft=this.draft(draftId);identifier(itemId,'媒体项ID');const index=draft.items.findIndex(item=>item.itemId===itemId);if(index<0)throw new Error('媒体项不存在');draft.items.splice(index,1);return this.snapshot(draftId);}

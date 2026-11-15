@@ -8,6 +8,8 @@ function harness(){
   Object.defineProperty(node('setting-message-notice-status'),'innerHTML',{set(){assert.fail('通知状态必须使用纯文本渲染');}});
   const noop=()=>{},scope={state:{accounts:[],settings:{translationTool:{from:'auto',to:'zh'}},runtime:{},selectedId:null},translationServiceKey:null,localeInitialized:true,contextMenu:null,accountUnread:new Map(),activePlatformFamily:'all',settingsDirty:false,autoLaunchTouched:false,lastSelectedId:null,blockedChatAction:null,currentView:{},renderSnapshots:new Map(),$:selector=>node(selector.slice(1)),t:value=>value,options:()=>'',selectedAccount:noop,applyTheme:noop,renderSidebarApps:noop,renderPlatforms:noop,renderAccounts:noop,renderReplies:noop,renderServiceStatus:noop,renderAbout:noop,renderSelectedAccount:noop,renderToolLanguages:noop,invalidateToolTranslation:noop,refreshContextMenu:noop,scheduleView:noop,renderTranslationProviderFields:noop,renderVoiceServiceFields:noop};
   function section(start,end){const first=source.indexOf(start),last=source.indexOf(end,first);assert.ok(first>=0&&last>first);return source.slice(first,last);}
+  scope.microphonePermissions={refresh:noop};
+  scope.serviceSettings=require('./fixtures/service-settings-double.cjs')(node);
   vm.runInNewContext(section('function renderChanged(','function setAttribute(')+section('function updateState(','function renderSidebarApps(')+section('function fillSettings(','function renderAbout('),scope);
   const snapshot=failure=>({accounts:[],platforms:[],groups:[],quickReplies:[],selectedId:null,settings:{messageNotice:'always',messageSound:true,theme:'light',translation:{},translationTool:{from:'auto',to:'zh'},ai:{}},runtime:{notificationFailure:failure}});
   return {scope,node,update:failure=>scope.updateState(snapshot(failure))};

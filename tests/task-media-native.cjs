@@ -52,6 +52,74 @@ async function completedAndCleaned(id,label,receiptCount,timeout=30000){
 async function hold(stage,offset=1){return guest.evaluate(({stage,offset})=>fixture.hold(stage,offset),{stage,offset});}
 async function entered(id){return until(async()=>(await snapshot()).gates.find(value=>value.id===id&&value.entered),'native gate entered');}
 async function release(id,reject=false){return guest.evaluate(({id,reject})=>fixture.release(id,reject),{id,reject});}
+async function partialMediaRecovery(){
+ phase='wa-pause-between-attachments';await attach('whatsapp');
+ const paused=await save('WA pause after first media ACK',[imageFile,videoFile],{selected:'456@c.us'}),secondPrep=await hold('wa-wait',2);
+ await start(paused.id);await entered(secondPrep);
+ const beforePause=await job(paused.id),firstReceipt=beforePause.members[0].mediaResults[0],attemptId=beforePause.members[0].attemptId;
+ assert.equal(firstReceipt.index,0);assert.equal(firstReceipt.status,'submitted');assert.equal((await snapshot()).sent.length,1);
+ await invoke('messageJobAction',{id:paused.id,command:'pause'});
+ const pauseRuntime=(await jobs()).runtime;assert.ok(pauseRuntime.activeAccountIds.includes(accountId));assert.ok(pauseRuntime.pendingJobIds.includes(paused.id));
+ await release(secondPrep);
+ const interrupted=await inactive(paused.id,value=>value?.status==='paused'&&value.members[0].status==='waiting','paused partial media preserves first ACK');
+ assert.equal(interrupted.members[0].submitted,null,'a partially submitted member must not be labelled wholly unsent');
+ assert.deepEqual(interrupted.members[0].mediaResults,[firstReceipt]);assert.equal(interrupted.members[0].reasonCode,'cancelled-before-submit');
+ const pausedNative=await snapshot();assert.equal(pausedNative.sent.length,1);assert.equal(pausedNative.accepted.length,1);assert.equal(pausedNative.sent[0].type,'image/png');
+ await delay(250);assert.equal((await snapshot()).sent.length,1,'pause must not send the prepared second attachment');
+ await start(paused.id);const done=await completedAndCleaned(paused.id,'partial pause resumes remaining attachment only',2),resumedNative=await snapshot();
+ assert.equal(done.members[0].attemptId,attemptId);assert.deepEqual(done.members[0].mediaResults[0],firstReceipt);
+ assert.deepEqual(resumedNative.sent.map(value=>[value.type,value.caption]),[['image/png','Public final caption'],['video/webm','']]);assert.equal(resumedNative.accepted.length,2);
+ snapshots.push({label:phase,beforePause,interrupted,job:done,fixture:resumedNative});
+ check('first-media-ACK-survives-pause-before-second-native-call-and-explicit-continue-sends-only-remaining-index');
+
+ phase='wa-retry-only-known-unsent-attachment';
+ const before=await snapshot(),failed=await save('WA known unsent remaining attachment',[imageFile,videoFile],{selected:'456@c.us'}),failedPrep=await hold('wa-wait',2);
+ await start(failed.id);await entered(failedPrep);const initial=await job(failed.id),ack=initial.members[0].mediaResults[0];await release(failedPrep,true);
+ const rejected=await inactive(failed.id,value=>value?.members[0].status==='fail','second preparation is definitely unsent');
+ assert.equal(rejected.members[0].submitted,null);assert.equal(rejected.members[0].reasonCode,'native-media-preparation-failed');assert.deepEqual(rejected.members[0].mediaResults,[ack]);
+ assert.equal((await snapshot()).sent.length,before.sent.length+1);assert.equal(rejected.members[0].mediaResults.some(value=>value.status==='uncertain'),false);
+ const row=page.locator('[data-job-record="'+failed.id+'"]');await row.locator('summary').click();const retry=row.locator('[data-job-retry-failed="'+failed.id+'"]');await retry.waitFor();assert.equal(await retry.innerText(),'重试剩余附件');await retry.click();
+ const ready=await until(async()=>{const value=await job(failed.id);return value?.status==='paused'&&value.members[0].status==='waiting'?value:null;},'retry restores only remaining media intent');assert.deepEqual(ready.members[0].mediaResults,[ack]);
+ await delay(150);assert.equal((await snapshot()).sent.length,before.sent.length+1,'retry button alone must not dispatch');
+ await start(failed.id);const retried=await completedAndCleaned(failed.id,'retry known unsent media only',2),after=await snapshot();
+ assert.equal(retried.members[0].attemptId,initial.members[0].attemptId);assert.deepEqual(retried.members[0].mediaResults[0],ack);
+ assert.deepEqual(after.sent.slice(before.sent.length).map(value=>[value.type,value.caption]),[['image/png','Public final caption'],['video/webm','']]);
+ assert.equal(after.accepted.length,before.accepted.length+2);snapshots.push({label:phase,rejected,job:retried,fixture:after});
+ check('partial-proven-preparation-failure-exposes-retry-remaining-media-and-keeps-old-ACK-without-duplicate-first-item');
+}
+async function localMediaAcceptance(){
+ phase='wa-native-record-before-send-promise';await attach('whatsapp');await guest.evaluate(()=>fixture.localMedia(true));
+ const local=await save('WA uploaded native record is submitted',[imageFile,videoFile],{selected:'789@g.us'}),firstGate=await hold('wa-send'),secondGate=await hold('wa-send',2);
+ await start(local.id);await entered(firstGate);const first=await snapshot();assert.equal(first.sent.length,1);assert.equal(first.accepted.length,0);assert.equal(first.localMedia[0].uploadStage,'uploading');assert.equal(first.localMedia[0].ack,0);
+ await delay(150);assert.equal((await snapshot()).sent.length,1);assert.equal((await job(local.id)).members[0].mediaResults[0].status,'uncertain','native record and key callback without completed upload are not submission');
+ await guest.evaluate(key=>fixture.uploadLocalMedia(key),first.sent[0].key);await entered(secondGate);
+ const midway=await job(local.id),second=await snapshot();assert.equal(midway.members[0].mediaResults[0].status,'submitted');assert.equal(midway.members[0].mediaResults[0].messageId,first.sent[0].key);assert.equal(second.sent.length,2);assert.equal(second.accepted.length,0);assert.equal(second.gates.find(value=>value.id===firstGate).released,false);
+ await guest.evaluate(key=>fixture.uploadLocalMedia(key,'mediaData'),second.sent[1].key);
+ const done=await completedAndCleaned(local.id,'uploaded native models complete without send promise or ticks',2),submitted=await snapshot();
+ assert.equal(submitted.accepted.length,0,'both original native send promises must still be pending');assert.ok(submitted.gates.filter(value=>[firstGate,secondGate].includes(value.id)).every(value=>!value.released));
+ assert.ok(submitted.localMedia.every(value=>value.ack===0&&value.uploadStage==='uploaded'&&value.registeredInTarget&&value.listenerCount===0));assert.deepEqual(submitted.localMedia.map(value=>value.uploadEvent),['message','mediaData']);assert.deepEqual(done.members[0].mediaResults.map(value=>value.messageId),submitted.localMedia.map(value=>value.key));
+ await release(firstGate);await release(secondGate);await until(async()=>(await snapshot()).accepted.length===2,'original native promises finish naturally');await delay(150);assert.equal((await snapshot()).sent.length,2);assert.equal(await job(local.id),undefined);
+ snapshots.push({label:phase,midway,job:done,fixtureBeforeNativePromise:submitted,fixtureAfterNativePromise:await snapshot()});
+ check('WA-uploaded-model-in-correct-chat-is-submitted-at-ack-zero-with-original-send-promises-pending-and-no-duplicate-after-settlement');
+
+ for(const command of ['pause','stop']){
+  phase='wa-'+command+'-before-local-media-confirmation';const before=await snapshot();
+  const pending=await save('WA '+command+' before late local media confirmation',[imageFile,videoFile],{selected:'789@g.us',manual:'456'}),gate=await hold('wa-send');
+  await start(pending.id);await entered(gate);const during=await snapshot(),key=during.sent.at(-1).key;
+  await invoke('messageJobAction',{id:pending.id,command});assert.equal((await job(pending.id)).status,command==='pause'?'paused':'stopped');
+  assert.equal((await snapshot()).accepted.length,before.accepted.length);assert.ok((await jobs()).runtime.pendingJobIds.includes(pending.id));
+  await guest.evaluate(value=>fixture.uploadLocalMedia(value),key);
+  const expectedStatus=command==='pause'?'paused':'stopped',confirmed=await inactive(pending.id,value=>value?.status===expectedStatus&&value.members[0].status==='waiting',command+' keeps late local ACK without dispatching remaining media');
+  assert.equal(confirmed.members[0].submitted,null);assert.equal(confirmed.members[0].mediaResults.length,1);assert.equal(confirmed.members[0].mediaResults[0].status,'submitted');assert.equal(confirmed.members[0].mediaResults[0].messageId,key);
+  assert.equal(confirmed.members[1].status,'waiting');assert.equal((await snapshot()).sent.length,before.sent.length+1);assert.equal((await snapshot()).gates.find(value=>value.id===gate).released,false);
+  await delay(250);assert.equal((await snapshot()).sent.length,before.sent.length+1,'late confirmation must not revoke explicit '+command);
+  await release(gate);await until(async()=>(await snapshot()).accepted.length===before.accepted.length+1,'original '+command+' native call finishes');await delay(150);
+  assert.equal((await job(pending.id)).status,expectedStatus);assert.equal((await snapshot()).sent.length,before.sent.length+1);assert.equal((await snapshot()).sent.at(-1).uid,'789@g.us');
+  snapshots.push({label:phase,job:await job(pending.id),fixture:await snapshot()});
+  check('WA-'+command+'-survives-late-local-media-ACK-and-later-send-promise-with-remaining-attachments-and-recipients-unsent');
+ }
+ await guest.evaluate(()=>fixture.localMedia(false));
+}
 function withWebmDuration(bytes,milliseconds){const buffer=Buffer.from(bytes),needle=Buffer.from([0x15,0x49,0xa9,0x66]),at=buffer.indexOf(needle);assert.ok(at>=0);const start=at+4;let width=1,mask=128;while(!(buffer[start]&mask)){width++;mask>>=1;assert.ok(width<=8);}let size=buffer[start]&(mask-1);for(let n=1;n<width;n++)size=size*256+buffer[start+n];assert.ok(Number.isSafeInteger(size)&&size<65536);const duration=Buffer.alloc(11);duration[0]=0x44;duration[1]=0x89;duration[2]=0x88;duration.writeDoubleBE(milliseconds,3);let newWidth=width;while(size+duration.length>=2**(7*newWidth)-1)newWidth++;let value=BigInt(size+duration.length)|(1n<<BigInt(7*newWidth));const encoded=Buffer.alloc(newWidth);for(let i=newWidth-1;i>=0;i--){encoded[i]=Number(value&255n);value>>=8n;}return Buffer.concat([buffer.subarray(0,start),encoded,buffer.subarray(start+width,start+width+size),duration,buffer.subarray(start+width+size)]);}
 async function video(){const bytes=await page.evaluate(async()=>{const canvas=document.createElement('canvas');canvas.width=canvas.height=32;const context=canvas.getContext('2d'),stream=canvas.captureStream(0),track=stream.getVideoTracks()[0],chunks=[],recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8'}),finished=new Promise((resolve,reject)=>{recorder.ondataavailable=event=>{if(event.data.size)chunks.push(event.data);};recorder.onstop=resolve;recorder.onerror=reject;});recorder.start();for(let index=0;index<3;index++){context.fillStyle=index%2?'#47beb9':'#fff';context.fillRect(0,0,32,32);track.requestFrame();await new Promise(resolve=>setTimeout(resolve,350));}recorder.stop();await finished;stream.getTracks().forEach(value=>value.stop());return Array.from(new Uint8Array(await new Blob(chunks,{type:'video/webm'}).arrayBuffer()));});fs.writeFileSync(videoFile,withWebmDuration(bytes,1050));}
 async function closeDraftDuringSave(){
@@ -82,6 +150,8 @@ async function core(){
  phase='wa-ui-native-image-video';await attach('whatsapp');assert.deepEqual((await snapshot()).mediaExports,{opaque:'function',opaqueDefault:'undefined',create:'function',send:'function',sendDefault:'undefined',msgKey:'function',msgKeyToString:'function',msgKeySerialized:'undefined'});await closeDraftDuringSave();const first=await save('WA native PNG and WebM',[imageFile,videoFile],{manual:'18005550999'});assert.deepEqual(first.members.map(value=>value.uid),['99000@lid']);assert.deepEqual(first.targetReferences,{'99000@lid':'18005550999'});await start(first.id);const complete=await completedAndCleaned(first.id,'WA actual native media',2);assert.equal(complete.members[0].status,'complete');assert.equal(complete.members[0].mediaResults.length,2);const wa=await snapshot();assert.deepEqual(wa.accepted.filter(value=>value.stage==='wa-send').map(value=>[value.uid,value.type,value.caption]),[['99000@lid','image/png','Public final caption'],['99000@lid','video/webm','']]);assert.equal(wa.sent.length,2);assert.deepEqual(complete.members[0].mediaResults.map(value=>value.messageId),wa.accepted.map(value=>value.key));snapshots.push({label:'wa-complete-and-history-cleared',job:complete,fixture:wa,at:new Date().toISOString()});check('production-ui-import-to-WA-native-image-video-File-key-first-caption-and-canonical-unloaded-PN-LID');
  phase='wa-preparation-pause';const paused=await save('WA pause native prep',[imageFile],{selected:'456@c.us'});await guest.evaluate(()=>fixture.evict('456@c.us'));const gate=await hold('wa-resolve');await start(paused.id);await entered(gate);await invoke('messageJobAction',{id:paused.id,command:'pause'});await release(gate);const cancelled=await inactive(paused.id,value=>value?.status==='paused','WA cancelled preparation');assert.equal(cancelled.members[0].status,'waiting');assert.equal((await snapshot()).accepted.length,2);check('production-pause-before-native-handoff-keeps-waiting-with-no-media-upload');
  phase='wa-partial-rejection';const partial=await save('WA partial native rejection',[imageFile,imageFile],{selected:'456@c.us'}),rejectGate=await hold('wa-send',2);await start(partial.id);await entered(rejectGate);const during=await job(partial.id);assert.equal(during.members[0].mediaResults[0].status,'submitted');await release(rejectGate,true);const unknown=await inactive(partial.id,value=>value?.status==='blocked','partial result blocked');assert.equal(unknown.members[0].status,'uncertain');assert.equal(unknown.members[0].mediaResults[0].status,'submitted');await assert.rejects(()=>invoke('messageJobAction',{id:partial.id,command:'resolveUncertain',uid:unknown.members[0].uid,submitted:false}),/已有媒体明确提交/);const sentCount=(await snapshot()).sent.length;await delay(1000);assert.equal((await snapshot()).sent.length,sentCount);await record('partial-ACK-kept',partial.id);check('first-item-ACK-durable-before-second-error-and-no-automatic-batch-replay');
+ await partialMediaRecovery();
+ await localMediaAcceptance();
  phase='wa-cron-last-caption';await attach('whatsapp');const cron=await save('WA cron final caption',[imageFile,videoFile],{selected:'456@c.us',kind:'cron'});await start(cron.id);const cronDone=await completedAndCleaned(cron.id,'WA cron media',2),cronNative=await snapshot();assert.equal(cronDone.kind,'cron');assert.deepEqual(cronNative.accepted.map(value=>value.caption),['','Public final caption']);assert.equal(cronNative.sent.length,2);snapshots.push({label:'wa-cron-last-caption',job:cronDone,fixture:cronNative});check('WA-cron-media-keeps-last-caption-while-ordinary-broadcast-uses-first');
  phase='tg-ui-native-image-video';await attach('telegram-k');const tg=await save('TG native PNG and WebM',[imageFile,videoFile],{selected:'menu_456',kind:'cron',dailySend:'everyDay'}),syncGate=await hold('tg-sync');await start(tg.id);const tgDone=await inactive(tg.id,value=>value?.status==='complete','TG actual native image/video');assert.equal(tgDone.members[0].status,'complete');assert.equal(tgDone.members[0].mediaResults.length,2);const tgs=await snapshot();assert.deepEqual(tgs.accepted.map(value=>[value.kind,value.caption]),[['image','Public final caption'],['video','']]);assert.equal(tgs.calls.filter(value=>value.stage==='tg-send').length,1);assert.ok(tgs.accepted.every(value=>value.rpc==='messages.sendMultiMedia'&&value.accountNumber===3));assert.ok(tgs.accepted.every(value=>value.groupedId===tgs.accepted[0].groupedId));assert.deepEqual(tgDone.members[0].mediaResults.map(value=>value.groupedId),tgs.accepted.map(value=>value.groupedId));assert.ok(tgs.calls.some(value=>value.stage==='tg-upload'&&value.width===32&&value.height===32&&value.duration>0));await record('tg-complete',tg.id);check('TG-real-Electron-File-image-and-video-metadata-upload-and-correlated-server-Updates');
  phase='tg-local-sync-observation';await entered(syncGate);const beforeSync=await job(tg.id);assert.equal(beforeSync.members[0].status,'complete');assert.equal(beforeSync.members[0].mediaResults[0].localUpdateState,'pending');const oldAttempt=beforeSync.members[0].attemptId;
@@ -95,7 +165,28 @@ async function core(){
  assert.equal(ownerChanged.members[0].submitted,false);assert.equal(ownerChanged.members[0].reasonCode,'native-media-interrupted');assert.deepEqual(ownerChanged.members[0].mediaResults,[]);assert.equal((await snapshot()).sent.length,2);await delay(150);assert.equal((await snapshot()).sent.length,2);await record('tg-owner-changed-not-submitted',ownerJob.id);check('TG-owner-change-during-upload-is-proven-not-submitted-and-cannot-start-sendMedia-or-repeat-old-item');
  // Use a fresh ordinary account after the deliberate TG owner change so the
  // independent real-timeout regression starts with its own valid binding.
- phase='real-native-timeout';await attach('whatsapp');const timed=await save('WA durable real timeout',[imageFile,imageFile],{selected:'456@c.us'}),timeoutGate=await hold('wa-send',2);await start(timed.id);await entered(timeoutGate);const persisted=JSON.parse(fs.readFileSync(path.join(profile,'message-jobs.json'),'utf8')).jobs.find(value=>value.id===timed.id);assert.equal(persisted.members[0].mediaResults[0].status,'submitted');const timedOut=await inactive(timed.id,value=>value?.status==='blocked','real production 60000ms native timeout',75000);assert.equal(timedOut.members[0].mediaResults[0].status,'submitted');await release(timeoutGate);await delay(700);const after=await job(timed.id);assert.equal(after.members[0].status,'uncertain');assert.equal(after.members[0].mediaResults[0].status,'submitted');assert.equal((await snapshot()).sent.length,2);await record('real-timeout-and-late-native-settle',timed.id);check('real-production-timeout-preserves-partial-ACK-and-native-guard-with-no-auto-retry');
+ phase='real-native-timeout';await attach('whatsapp');
+ await until(()=>guest.evaluate(()=>window[Symbol.for('free.rebuild.whatsapp.activity.v1')]?.synced===true),'production incoming listener ready');
+ const timed=await save('WA durable real timeout',[imageFile,imageFile],{selected:'789@g.us',manual:'456'}),timeoutGate=await hold('wa-send',2);
+ await start(timed.id);await entered(timeoutGate);
+ const heldAt=Date.now(),persisted=JSON.parse(fs.readFileSync(path.join(profile,'message-jobs.json'),'utf8')).jobs.find(value=>value.id===timed.id);
+ assert.equal(persisted.members[0].uid,'789@g.us');assert.equal(persisted.members[0].mediaResults[0].status,'submitted');
+ const initialEpoch=await guest.evaluate(()=>window[Symbol.for('free.rebuild.message.whatsapp.v2')].epoch);
+ for(let i=0;i<25;i++){const event=await guest.evaluate(()=>fixture.incoming());assert.equal(event.epoch,initialEpoch);await delay(20);}
+ await until(()=>guest.evaluate(()=>window[Symbol.for('free.rebuild.whatsapp.activity.v1')]?.sequence===25),'25 incoming events observed by production listener');
+ const duringIncoming=await job(timed.id);assert.equal(duringIncoming.status,'waitSending');assert.equal(duringIncoming.members[0].status,'sending');assert.equal((await snapshot()).sent.length,2);
+ check('group-incoming-native-events-DOM-updates-unread-and-reorder-do-not-pause-or-change-active-send');
+  const timedOut=await until(async()=>{const value=await job(timed.id);return value?.status==='blocked'&&value.members[0].status==='uncertain'?value:null;},'real production 60000ms no-progress timeout',75000);
+ assert.equal(timedOut.members[0].status,'uncertain');assert.equal(timedOut.members[0].reasonCode,'execution-timeout');assert.equal(timedOut.members[0].mediaResults[0].status,'submitted');
+  const timedRuntime=(await jobs()).runtime;assert.ok(timedRuntime.activeAccountIds.includes(accountId));assert.ok(timedRuntime.pendingJobIds.includes(timed.id));assert.equal((await snapshot()).gates.find(value=>value.id===timeoutGate).released,false);assert.equal((await snapshot()).localMedia.length,0,'no local confirmation is present in the real-timeout case');
+  await assert.rejects(()=>invoke('messageJobAction',{id:timed.id,command:'start'}),/原提交尚未结束/);
+ assert.ok(Date.now()-heldAt>=59000);await record('real-timeout-before-late-ACK',timed.id);
+ await release(timeoutGate);
+ const after=await completedAndCleaned(timed.id,'late ACK reconciles and remaining recipient finishes',2),native=await snapshot();
+ assert.equal(after.members.length,2);assert.deepEqual(native.sent.map(value=>value.uid),['789@g.us','789@g.us','456@c.us','456@c.us']);
+ assert.equal(native.accepted.length,4);assert.deepEqual(native.accepted.map(value=>value.caption),['Public final caption','','Public final caption','']);
+ snapshots.push({label:'real-timeout-late-ACK-continues-remaining-only',job:after,fixture:native});
+ check('real-no-progress-timeout-keeps-partial-ACK-and-late-complete-confirmation-resumes-only-unsent-targets');
 }
 async function gifCases(){
  for(const selectedFiles of [[gifFile],[imageFile,gifFile,videoFile]]){

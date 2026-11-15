@@ -8,9 +8,45 @@ fs.mkdirSync(base,{recursive:true});
 const output=fs.mkdtempSync(path.join(base,'message-jobs-tgk-')),profile=path.join(output,'profile');
 fs.mkdirSync(profile);
 const fixtureURL='https://web.telegram.org/k',fixtureURLs=new Set([fixtureURL,fixtureURL+'/']),fixture=fs.readFileSync(path.join(__dirname,'fixtures','telegram-message-native.html'),'utf8');
+// A queued job may create its guest before Playwright's launch promise resolves.
+// Route the authored document before production main starts, including cold boots;
+// a post-launch context.route is too late and would hit the DNS blackhole instead.
+const fixtureRuntime=path.join(output,'runtime'),bootstrap=path.join(fixtureRuntime,'resources','app');
+function linkRuntime(from,to){
+  fs.mkdirSync(to,{recursive:true});
+  for(const entry of fs.readdirSync(from,{withFileTypes:true})){
+    if(from===path.join(root,'runtime','resources')&&entry.name==='app')continue;
+    const source=path.join(from,entry.name),target=path.join(to,entry.name);
+    if(entry.isDirectory())linkRuntime(source,target);else fs.linkSync(source,target);
+  }
+}
+linkRuntime(path.join(root,'runtime'),fixtureRuntime);fs.mkdirSync(bootstrap,{recursive:true});
+const currentPackage=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+fs.writeFileSync(path.join(bootstrap,'package.json'),JSON.stringify({name:currentPackage.name,version:currentPackage.version,main:'index.cjs'}));
+fs.writeFileSync(path.join(bootstrap,'index.cjs'),`'use strict';
+const {app,session}=require('electron');
+const expectedProfile=${JSON.stringify(profile)},productionMain=${JSON.stringify(path.join(root,'src','main.cjs'))};
+if(process.env.FREE_REBUILD_DATA_DIR!==expectedProfile)throw Error('TGK fixture requires its isolated profile');
+const allowed=new Set(${JSON.stringify([...fixtureURLs])}),installed=new WeakSet();
+const html=${JSON.stringify(fixture)}+(process.env.FREE_TGK_CONTRACT_HOLD_RESTORED_SEND==='1'?'<script>window.fixtureRestoredSendGate=fixture.hold("sendText");</script>':'');
+const routing=globalThis.__tgkFixtureRouting={requests:[],productionMain};
+function install(ses){
+  if(installed.has(ses))return;
+  installed.add(ses);
+  for(const scheme of ['http','https'])ses.protocol.handle(scheme,request=>{
+    const accepted=request.method==='GET'&&allowed.has(request.url);
+    routing.requests.push({url:request.url,method:request.method,accepted});
+    return new Response(accepted?html:'Blocked by authored TGK fixture',{status:accepted?200:403,headers:{'content-type':'text/html;charset=utf-8'}});
+  });
+}
+app.on('session-created',install);
+app.whenReady().then(()=>install(session.defaultSession));
+require(productionMain);
+routing.mainLoaded=!!require.cache[productionMain];
+`);
 const sourceFiles=['src/main.cjs','src/core.cjs','src/preload.cjs','src/message-jobs.cjs','src/message-job-progress.cjs','src/message-platform.cjs','src/native-submit-guard.cjs','src/renderer/message-jobs.js','tests/fixtures/message-jobs-completion.cjs'];
 const sourceHashes=()=>Object.fromEntries(sourceFiles.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
-const beforeHashes=sourceHashes(),checks=[],snapshots=[],completedJobs=[],errors=[],blockedNetwork=[],launchedPids=[],actionBoundaries=[];
+const beforeHashes=sourceHashes(),checks=[],snapshots=[],completedJobs=[],errors=[],blockedNetwork=[],fixtureRequests=[],launchedPids=[],actionBoundaries=[];
 let app,page,guest,accountId,passed=false,error='',bootNumber=0,failureMetadata=[];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label='condition',timeout=25000){const end=Date.now()+timeout;let last;while(Date.now()<end){try{const value=await fn();if(value)return value;}catch(value){last=value;}await sleep(75);}throw new Error('TGK contract timeout: '+label,{cause:last});}
@@ -19,18 +55,14 @@ const state=()=>invoke('getState'),jobs=()=>invoke('getMessageJobs');
 const snapshot=()=>guest.evaluate(()=>fixture.snapshot());
 const job=id=>jobs().then(value=>value.jobs.find(item=>item.id===id));
 async function record(label){snapshots.push({label,boot:bootNumber,fixture:await snapshot(),jobs:await jobs()});}
-async function boot(){
-  const env={...process.env,FREE_REBUILD_DATA_DIR:profile};
+async function boot({holdRestoredSend=false}={}){
+  const env={...process.env,FREE_REBUILD_DATA_DIR:profile,FREE_TGK_CONTRACT_HOLD_RESTORED_SEND:holdRestoredSend?'1':'0'};
   for(const key of ['ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION'])delete env[key];
-  app=await pw._electron.launch({executablePath:path.join(root,'runtime','electron.exe'),cwd:root,env,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
-  // Install immediately after launch, before locating a window or creating an account.
-  await app.context().route('**/*',route=>{
-    const url=new URL(route.request().url()),document=route.request().resourceType()==='document';
-    if(document&&fixtureURLs.has(url.href))return route.fulfill({status:200,contentType:'text/html;charset=utf-8',body:fixture});
-    if(['file:','data:','about:','devtools:'].includes(url.protocol))return route.continue();
-    blockedNetwork.push({boot:bootNumber+1,url:url.href,type:route.request().resourceType()});
-    return route.abort('blockedbyclient');
-  });
+  app=await pw._electron.launch({executablePath:path.join(fixtureRuntime,'electron.exe'),cwd:root,env,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  const bootIdentity=await app.evaluate(({app})=>({main:globalThis.__tgkFixtureRouting?.productionMain,mainLoaded:globalThis.__tgkFixtureRouting?.mainLoaded,appPath:app.getAppPath(),version:app.getVersion(),executable:process.execPath}));
+  assert.equal(bootIdentity.main,path.join(root,'src','main.cjs'));assert.equal(bootIdentity.mainLoaded,true);
+  assert.equal(path.resolve(bootIdentity.appPath),bootstrap);assert.equal(bootIdentity.version,currentPackage.version);
+  assert.equal(path.resolve(bootIdentity.executable),path.join(fixtureRuntime,'electron.exe'));
   const pid=app.process().pid;
   assert.ok(Number.isSafeInteger(pid)&&pid>0);
   assert.notEqual(pid,8624,'The protected existing application must never be this test process');
@@ -53,14 +85,22 @@ async function boot(){
   },profile);
   await page.evaluate(()=>{window.fixtureJobUpdates=[];free.onMessageJobs(snapshot=>window.fixtureJobUpdates.push(snapshot));});
 }
-async function attachGuest(){
-  await page.getByTestId('nav-workspace').click();
+async function attachGuest({showWorkspace=true}={}){
+  if(showWorkspace)await page.getByTestId('nav-workspace').click();
   guest=await until(()=>app.context().pages().find(candidate=>candidate!==page&&candidate.url()===fixtureURL),'exact authored TGK origin');
   guest.on('pageerror',value=>errors.push({boot:bootNumber,surface:'guest',message:value.message}));
-  await guest.locator('#fixture-ready').waitFor();
+  await guest.locator('#fixture-ready').waitFor({state:showWorkspace?'visible':'attached'});
+  if(!showWorkspace)assert.equal(await guest.locator('#fixture-ready').isVisible(),false,'Restored task stays in a hidden guest and does not steal the foreground');
   assert.equal(guest.url(),fixtureURL);
 }
-async function close(){if(app){const own=app;app=null;assert.notEqual(own.process().pid,8624);await own.close();}}
+async function close(){
+  if(!app)return;
+  const own=app;app=null;assert.notEqual(own.process().pid,8624);
+  try{
+    const requests=await own.evaluate(()=>structuredClone(globalThis.__tgkFixtureRouting.requests));
+    for(const request of requests){fixtureRequests.push({boot:bootNumber,...request});if(!request.accepted)blockedNetwork.push({boot:bootNumber,...request});}
+  }finally{await own.close();}
+}
 async function ownPageMetadata(){
   if(!app)return [];
   const result=[];
@@ -188,6 +228,10 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   const preparationPause=await action(preparation.id,'pause'),pausedDuringPreparation=await job(preparation.id),heldPreparation=await snapshot(),durablePreparation=JSON.parse(fs.readFileSync(path.join(profile,'message-jobs.json'),'utf8')).jobs.find(value=>value.id===preparation.id);
   assert.equal(pausedDuringPreparation.status,'paused');assert.equal(durablePreparation.status,'paused');assert.equal(heldPreparation.gates.find(value=>value.id===prepareGate).entered,true);assert.equal(heldPreparation.gates.find(value=>value.id===prepareGate).released,false,'getAppConfig remains held until the real pause ACK and durable state are checked');assert.equal(heldPreparation.sent.length,prepareCount,'no native send may precede the confirmed pause during preparation');
   snapshots.push({label:'pause-command-ACK-durable-before-preparation-gate-release',boot:bootNumber,command:preparationPause,job:pausedDuringPreparation,durable:durablePreparation,fixture:heldPreparation});
+  const preparationPending=await until(async()=>{const value=await jobs(),item=value.jobs.find(entry=>entry.id===preparation.id);return item?.status==='paused'&&item.members[0].status==='waiting'&&value.runtime.activeAccountIds.includes(accountId)&&value.runtime.pendingJobIds.includes(preparation.id)?value:null;},'cancelled preparation keeps its original unfinished execution lock');
+  assert.equal(preparationPending.jobs.find(value=>value.id===preparation.id).members[0].submitted,false);assert.equal((await snapshot()).gates.find(value=>value.id===prepareGate).released,false);assert.equal((await snapshot()).sent.length,prepareCount);
+  await rejectAction({command:'start',id:preparation.id},/原提交尚未结束/);await rejectAction({command:'remove',id:preparation.id},/当前提交尚未结束|原网页提交仍未结束/);
+  await until(()=>page.locator('[data-job-id="'+preparation.id+'"][data-job-command="start"]').isDisabled(),'unfinished preparation cannot be restarted through the UI');assert.equal(await page.locator('[data-job-id="'+preparation.id+'"][data-job-command="start"]').innerText(),'原提交尚未结束');
   await release(prepareGate);
   const cancelled=await inactive(preparation.id,value=>value.status==='paused'&&value.members[0].status==='waiting','pause cancels preparation');
   assert.equal(cancelled.members[0].submitted,false);assert.equal(cancelled.members[0].reasonCode,'cancelled-before-submit');
@@ -197,7 +241,7 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   assert.notEqual(resumed.members[0].attemptId,oldAttempt);
   assert.equal((await snapshot()).accepted.filter(value=>value.text==='Public TGK resumed fresh attempt').length,1);
   assert.equal((await snapshot()).sent.length,prepareCount+1);
-  checks.push('pause-during-held-native-preparation-sends-zero-and-explicit-continue-uses-a-new-durable-attempt');
+  checks.push('pause-during-held-native-preparation-keeps-pending-resource-lock-sends-zero-and-only-after-settlement-explicit-continue-uses-a-new-durable-attempt');
 
   const nativePause=await save('TGK pause after native entry','Public TGK paused native can finish');
   const nativePauseGate=await hold('sendText'),beforeNativePause=(await snapshot()).sent.length;
@@ -219,15 +263,16 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   await rejectAction({command:'remove',id:timeoutTask.id},/原网页提交仍未结束/);
   console.log('TGK fixture native call is held; waiting for the unmodified production 60-second timeout.');
   const uncertain=await until(async()=>{const value=await job(timeoutTask.id);return value?.members[0].status==='uncertain'?value:null;},'real production native timeout',70000);
-  assert.equal(uncertain.status,'blocked');assert.equal(uncertain.members[0].submitted,null);assert.equal(uncertain.members[0].reasonCode,'execution-timeout');
+  assert.equal(uncertain.status,'paused','timeout must not cancel the user\'s durable pause');assert.equal(uncertain.members[0].submitted,null);assert.equal(uncertain.members[0].reasonCode,'execution-timeout');
+  const pendingRuntime=(await jobs()).runtime;assert.ok(pendingRuntime.activeAccountIds.includes(accountId));assert.ok(pendingRuntime.pendingJobIds.includes(timeoutTask.id));assert.equal((await snapshot()).gates.find(value=>value.id===pendingGate).released,false);
   await rejectAction({command:'resolveUncertain',id:timeoutTask.id,uid:uncertain.members[0].uid,submitted:true},/原网页提交仍未结束/);
   await rejectAction({command:'remove',id:timeoutTask.id},/原网页提交仍未结束/);
-  await rejectAction({command:'start',id:timeoutTask.id},/提交结果未明/);
-  const later=await save('TGK later intent blocked by uncertain account','Public TGK later must wait');
+  await rejectAction({command:'start',id:timeoutTask.id},/原提交尚未结束/);
+  const later=await save('TGK later intent waits only for active native call','Public TGK later must wait');
   await action(later.id,'start');await sleep(550);
   assert.equal((await job(later.id)).status,'waiting');await assertNoNewSend(beforeTimeout+1);
   assert.equal((await snapshot()).accepted.filter(value=>value.text==='Public TGK unresolved native').length,0);
-  checks.push('native-pause-and-real-timeout-retain-guard-and-uncertain-state-block-reconcile-remove-repeat-and-later-account-jobs');
+  checks.push('native-pause-survives-real-timeout-and-unfinished-native-call-retains-guard-blocking-reconcile-remove-repeat-and-later-dispatch');
   await record('native-still-pending-after-production-timeout');
   await page.screenshot({path:path.join(output,'uncertain-native.png')});
   await close();
@@ -236,25 +281,38 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   for(const id of [paused.id,unknown.id,preparation.id])assert.equal(persisted.jobs.some(value=>value.id===id),false,'Confirmed successful one-off tasks must stay cleared on disk');
   assert.equal(completedJobs.length,3);
   assert.equal(persisted.jobs.find(value=>value.id===timeoutTask.id).members[0].status,'uncertain');
-  await boot();await attachGuest();await openManager();
+  assert.equal(persisted.jobs.find(value=>value.id===timeoutTask.id).status,'paused');
+  // Hold only this authored fixture's restored send so the durable completion
+  // observer is installed before it finishes. Production scheduling is unchanged.
+  await boot({holdRestoredSend:true});await attachGuest({showWorkspace:false});
+  // The restored worker must enter the native fixture without UI activation,
+  // reload, reopening the tool, or an explicit resume command.
+  const restoredGate=await guest.evaluate(()=>window.fixtureRestoredSendGate);await entered(restoredGate);
+  assert.equal((await snapshot()).sent.length,1);assert.equal((await snapshot()).sent[0].text,'Public TGK later must wait');assert.equal((await snapshot()).accepted.length,0);assert.equal((await job(later.id)).status,'waitSending');
   for(const id of [paused.id,unknown.id,preparation.id])assert.equal(await job(id),undefined,'Cleared successful history must not return after restart');
   assert.equal((await job(nativePause.id)).status,'paused');
   assert.equal((await job(nativePause.id)).members[0].status,'complete');
-  assert.equal((await job(timeoutTask.id)).status,'blocked');
+  assert.equal((await job(timeoutTask.id)).status,'paused');
   assert.equal((await job(timeoutTask.id)).members[0].status,'uncertain');
   await rejectAction({command:'start',id:timeoutTask.id},/提交结果未明/);
-  await sleep(650);assert.equal((await snapshot()).sent.length,0);
-  assert.equal((await job(later.id)).status,'waiting');
-  checks.push('production-Store-restart-keeps-confirmed-success-cleared-but-preserves-paused-and-uncertain-records-with-zero-replay-or-later-account-submission');
-  await record('final-restart-no-submission');
-  for(const entry of snapshots)for(const call of entry.fixture.calls){assert.equal(call.channel,'manager');assert.equal(call.ack,false);assert.equal(call.accountNumber,3);}
+  await release(restoredGate);const restoredLater=await completedAndCleaned(later.id,'previously queued task resumes after old process ends');assert.equal(restoredLater.members[0].submitted,true);assert.equal(completedJobs.length,4);
+  await assertNoNewSend(1);assert.deepEqual((await snapshot()).accepted.map(({uid,text,accountNumber})=>({uid,text,accountNumber})),[{uid:'456',text:'Public TGK later must wait',accountNumber:3}]);assert.equal((await snapshot()).sent.filter(value=>value.text==='Public TGK unresolved native').length,0);assert.equal((await job(timeoutTask.id)).status,'paused');assert.equal((await job(timeoutTask.id)).members[0].status,'uncertain');
+  checks.push('production-Store-restart-preserves-paused-unknown-without-replay-and-resumes-independent-queued-task-after-old-native-resource-is-gone');
+  await record('final-restart-independent-queued-task-completed');
+  // The invalidation scenarios deliberately switch the live slot to 2. Native
+  // read-only arrival checks may then use 2; every call must match its actual
+  // slot at entry, while all task sends must remain on the authorized slot 3.
+  for(const entry of snapshots){
+    for(const call of entry.fixture.calls){assert.equal(call.channel,'manager');assert.equal(call.ack,false);assert.equal(call.accountNumber,call.actualAccountNumber);}
+    for(const sent of entry.fixture.sent)assert.equal(sent.accountNumber,3);
+  }
   assert.deepEqual(sourceHashes(),beforeHashes,'The production source must stay frozen throughout this run');
   assert.deepEqual(errors,[]);
   passed=true;
 })().catch(async value=>{error=value.stack||String(value);console.error(error);process.exitCode=1;try{failureMetadata=await ownPageMetadata();}catch(metadataError){failureMetadata=[{error:metadataError.message}];}}).finally(async()=>{
   try{if(guest&&!guest.isClosed())await record('finally');}catch{}
   try{await close();}catch(value){error+=(error?'\n':'')+'Close: '+(value.stack||value);passed=false;process.exitCode=1;}
-  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,errors,blockedNetwork,launchedPids,protectedPid:8624,profile,sourceHashes:beforeHashes,snapshots,completedJobs,actionBoundaries,failureMetadata,fixtureOnly:true,realDataTouched:false,originalExecuted:false,thirdPartyScriptExecuted:false,realMessageSent:false,externalApiCalled:false,realTelegramAccepted:false},null,2));
+  fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,errors,blockedNetwork,fixtureRequests,launchedPids,protectedPid:8624,profile,sourceHashes:beforeHashes,snapshots,completedJobs,actionBoundaries,failureMetadata,fixtureOnly:true,realDataTouched:false,originalExecuted:false,thirdPartyScriptExecuted:false,realMessageSent:false,externalApiCalled:false,realTelegramAccepted:false},null,2));
   console.log(JSON.stringify({passed,checks,output}));
 });
 

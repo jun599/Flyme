@@ -310,7 +310,7 @@ test('真实Store有效总闸门接入ChatBridge：当前/原生异来源/星标
   for(const peer of [current,source])store.saveConversationTranslation({id,conversationId:peer,translation:{incoming:true,outgoing:true}});
   const webContents={isDestroyed:()=>false,send:(channel,payload)=>guest.push({channel,payload})},record={id,chatRevision:1,pageToken:'public-master-gate-page',historyBoundary:Date.now(),view:{webContents},context:{conversationId:current,conversationKey:'whatsapp:'+current,conversationType:'private'}};
   bridge=new ChatBridge({ipcMain:Object.assign(new EventEmitter(),{handle(){}}),views:new Map([[id,record]]),getAccount:accountId=>store.state.accounts.find(account=>account.id===accountId),getTranslation:(accountId,peer)=>store.effectiveTranslation(accountId,peer),getService:(accountId,peer)=>store.translationService(accountId,peer),getSelectedId:()=>id,getSettings:()=>({historyTranslation:store.state.settings.historyTranslation,pauseTransFromSelf:true}),translate:async input=>{calls.push(input);return{text:'公开API译文'};},send(){},report(){}});
-  bridge.translationCache.set('en','zh','Have you eaten?','公开旧译文');bridge.configure(record);
+  bridge.cacheFor(record).set('en','zh','Have you eaten?','公开旧译文');bridge.configure(record);
   assert.deepEqual([guest.at(-1).payload.translation.incoming,guest.at(-1).payload.translation.outgoing],[false,false]);
   const base={text:'Have you eaten?',direction:'incoming',pageToken:record.pageToken,conversationId:current,conversationKey:record.context.conversationKey,isOld:true,timestamp:1,star:false},origin={sourceConversationId:source,sourceConversationKey:'whatsapp:'+source,sourceConversationType:'private'},sources=[base,{...base,...origin,sourceKind:'native-message'},{...base,...origin,star:true}],payloads=sources.flatMap(payload=>[payload,{...payload,direction:'self'}]);
   for(const historyTranslation of [false,true]){
@@ -319,7 +319,7 @@ test('真实Store有效总闸门接入ChatBridge：当前/原生异来源/星标
     assert.equal(store.state.settings.historyTranslation,historyTranslation,'总闸门不修改已保存历史偏好');
   }
   await assert.rejects(bridge.prepare(record,{pageToken:record.pageToken,text:'公开草稿',draftId:'public-draft',conversationId:current,conversationKey:record.context.conversationKey}),/关闭/);
-  assert.equal(calls.length,0);assert.equal(bridge.translationCache.get('en','zh',base.text),'公开旧译文');
+  assert.equal(calls.length,0);assert.equal(bridge.cacheFor(record).get('en','zh',base.text),'公开旧译文');
   store.saveAccount({id,translation:{incoming:true,outgoing:true}});store.saveSettings({historyTranslation:false});bridge.configure(record);
   for(const payload of payloads)assert.equal((await bridge.incoming(record,payload)).text,'公开旧译文');
   assert.equal(calls.length,0,'重新开启只复用旧缓存，不发API');assert.equal(store.state.accounts[0].chatSettings[source].translation.incoming,true);

@@ -1,9 +1,10 @@
 'use strict';
-const {app,BrowserWindow,WebContentsView,ipcMain,session,net,protocol,Menu,dialog,clipboard,shell,nativeTheme,safeStorage,Tray,nativeImage,Notification}=require('electron');
+const {app,BrowserWindow,WebContentsView,ipcMain,session,net,protocol,Menu,dialog,clipboard,shell,nativeTheme,safeStorage,Tray,nativeImage,Notification,systemPreferences}=require('electron');
 const fs=require('node:fs');
 const path=require('node:path');
 const {pathToFileURL,fileURLToPath}=require('node:url');
-const {Store,PLATFORMS,assertAccountPlatformAvailable,webURL,validateMessages,translate:translateCore,parseProxyInput,proxyConfig,settingsConfig,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
+const {Store,PLATFORMS,assertAccountPlatformAvailable,webURL,validateMessages,translate:translateCore,parseProxyInput,proxyConfig,settingsConfig,serviceConfig,voiceConfig,resolveVoiceService,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
+const {isGeminiEndpoint}=require('./service-config.js');
 const {ChatBridge,smartReplyError}=require('./chat-bridge.cjs');
 const {TelegramModuleService,registerTelegramModuleIPC}=require('./telegram-module-service.cjs');
 const telegramModules=new TelegramModuleService();
@@ -31,7 +32,7 @@ const {ContactExportBridge}=require('./contact-export-bridge.cjs');
 const {runWhatsAppTool}=require('./whatsapp-tools.cjs');
 const {atomicExportFile}=require('./export-file.cjs');
 const {askAIStream,listModels}=require('./openai-client.cjs');
-const {permissionScope,clipboardWriteScope}=require('./permissions.cjs');
+const {clipboardWriteScope,ViewPermissions,microphoneSystemMessage}=require('./permissions.cjs');
 const {LocalDiagnostics}=require('./diagnostics.cjs');
 const {getProxyCredentials}=require('./proxy-auth.cjs');
 const {SessionProxyRouter}=require('./session-proxy.cjs');
@@ -105,6 +106,7 @@ const viewCreationErrors=new Map();
 let loginStartupStatus={available:false,registered:null,enabled:null,changed:false,openAsHiddenSupported:false};
 const aiRequests=new Map(),newMessages=new Map(),nativeUnread=new Map(),translationAttempts=new Map();
 const googleServiceQueries=new Set();
+const serviceDraftQueries=new Set();
 const messageNotices=new Map();
 const frameURL=pathToFileURL(path.join(__dirname,'renderer','index.html')).href;
 function isDesktopURL(value){
@@ -159,6 +161,7 @@ function reportView(record,extra={},force=false) {
   const context=record.context??{conversationId:'',conversationKey:'',conversationType:'unknown',reason:''};
   const payload={accountId:record.id,viewId:contents.id,url:contents.getURL(),navigationRevision:record.navigationRevision??0,title:contents.getTitle(),loading:contents.isLoading(),error:record.error??'',chatStatus:record.chatStatus??null,waEnhancements:record.waEnhancements??null,waActivity:record.waActivity??null,telegramActivity:record.telegramActivity??null,voiceStatus:record.voiceStatus??null,...context,effectiveTranslation:store.effectiveTranslation(record.id,context.conversationId),zoomLevel:accountById(record.id).zoomLevel,observedNewMessages:newMessages.get(record.id)??0,nativeUnread:nativeUnread.get(record.id)??null,accountState:accountState(accountById(record.id),record),canGoBack:contents.navigationHistory.canGoBack(),canGoForward:contents.navigationHistory.canGoForward(),...extra};
   payload.telegramLocalization=record.telegramLocalization??null;
+  payload.microphonePermission=record.permissions?.microphone()??null;
   const signature=JSON.stringify(payload);if(!force&&!Object.hasOwn(extra,'selection')&&record.lastViewReport===signature)return;
   record.lastViewReport=signature;win.webContents.send('free:view',payload);
 }
@@ -212,11 +215,11 @@ async function createView(id,creationScope) {
   if(['telegram-k','telegram-z'].includes(account.platform)&&!ses.freeTelegramContextPreload)ses.freeTelegramContextPreload=ses.registerPreloadScript({type:'frame',id:'flyme-telegram-context',filePath:path.join(__dirname,'telegram-context-preload.cjs')});
   if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(account.platform)&&!ses.freeVoicePreload)ses.freeVoicePreload=ses.registerPreloadScript({type:'frame',id:'free-voice',filePath:path.join(__dirname,'voice-preload.cjs')});
   if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(account.platform)&&!ses.freeCaptionPreload)ses.freeCaptionPreload=ses.registerPreloadScript({type:'frame',id:'free-caption',filePath:path.join(__dirname,'caption-preload.cjs')});
-  const grants=new Set();let navigationEpoch=0,clipboardWriteGesture=null;
+  let navigationEpoch=0,clipboardWriteGesture=null;
   ses.setPermissionCheckHandler((contents,permission,origin,details)=>{
     if(permission==='notifications'&&store.state.settings.messageNotice==='off')return false;
-    const scope=permissionScope(contents,permission,{...details,securityOrigin:origin});
-    return !!scope&&scope.keys.every(key=>grants.has(key));
+    const scope=record?.permissions?.scope(contents,permission,{...details,requestingOrigin:origin});
+    return record?.permissions?.allows(scope)===true;
   });
   ses.setPermissionRequestHandler(async(contents,permission,callback,details)=>{
     if(permission==='notifications'&&store.state.settings.messageNotice==='off'){callback(false);return;}
@@ -226,22 +229,27 @@ async function createView(id,creationScope) {
       if(allowed)clipboardWriteGesture=null;
       callback(allowed);return;
     }
-    const scope=permissionScope(contents,permission,details);
+    const scope=record?.permissions?.scope(contents,permission,details);
     if (!scope||!win||win.isDestroyed()||contents!==record?.view.webContents) {callback(false);return;}
     const epoch=navigationEpoch;
-    if (scope.keys.every(key=>grants.has(key))) {callback(true);return;}
+    if (record.permissions.allows(scope)) {callback(true);return;}
     const finishModal=beginNativeModal();
     try {
-      const result=await dialog.showMessageBox(win,{type:'question',title:'网页权限请求',message:`${account.name} 请求${permission==='media'?'摄像头或麦克风':'系统通知'}权限`,detail:`来源：${scope.origin}\n仅在本账号的当前运行会话中允许。`,buttons:['拒绝','允许本次会话'],defaultId:0,cancelId:0});
+      if(scope.keys.some(key=>key.endsWith(':media:audio'))){const status=systemPreferences.getMediaAccessStatus('microphone');if(['denied','restricted'].includes(status))throw new Error(microphoneSystemMessage(status));}
+      const capability=permission==='media'?scope.keys.filter(key=>!record.permissions.allows({...scope,keys:[key]})).map(key=>key.endsWith(':media:audio')?'麦克风':'摄像头').join('和'):'系统通知';
+      const result=await dialog.showMessageBox(win,{type:'question',title:'网页权限请求',message:`${account.name} 请求${capability}权限`,detail:`来源：${scope.origin}\n同源刷新和聊天切换保留授权；关闭本账号网页或离开此来源后失效。`,buttons:['拒绝','允许本次会话'],defaultId:0,cancelId:0});
       const allowed=result.response===1&&!contents.isDestroyed()&&views.get(id)===record&&contents.getURL()===scope.topURL&&epoch===navigationEpoch&&(permission!=='notifications'||store.state.settings.messageNotice!=='off');
-      if(allowed)scope.keys.forEach(key=>grants.add(key));callback(allowed);
-    }catch {callback(false);}finally {finishModal();}
+      if(allowed){record.permissions.grant(scope);reportView(record);}callback(allowed);
+    }catch(error){callback(false);reportView(record,{error:'网页权限未允许：'+error.message});}finally {finishModal();}
   });
   // Free's standard web guests explicitly disable throttling. Its custom-app
   // branch does not specify this preference; demo has no original counterpart.
   const backgroundPreference=platform&&platform.available!==false&&!['custom','demo'].includes(platform.id)?{backgroundThrottling:false}:{};
   const view=new WebContentsView({webPreferences:{session:ses,preload:path.join(__dirname,'chat-preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true,spellcheck:store.state.settings.spellcheck,...backgroundPreference}});
-  record={id,view,session:ses,error:'',starting:true,directClaimed:!creationScope};views.set(id,record);reportView(record);
+  record={id,view,session:ses,error:'',starting:true,directClaimed:!creationScope};
+  record.permissions=new ViewPermissions(view.webContents,()=>!quitting&&views.get(id)===record&&store.state.accounts.some(account=>account.id===id&&!account.isOff),account.platform);
+  views.set(id,record);reportView(record);
+  view.webContents.once('destroyed',()=>record.permissions.close());
   view.webContents.once('destroyed',()=>nativeSubmits.releaseView(id,record));
   contactBridge?.register(record);
   contactExportBridge?.register(record);
@@ -279,7 +287,7 @@ async function createView(id,creationScope) {
   });
   contents.on('blur',()=>{clipboardWriteGesture=null;});
   contents.on('will-navigate',(event,url)=>{if (!allowNavigation(url,accountById(id))) event.preventDefault();});
-  contents.on('will-redirect',(event,url)=>{if (!allowNavigation(url,accountById(id))) event.preventDefault();});
+  contents.on('will-redirect',(event,url)=>{if (!allowNavigation(url,accountById(id))) event.preventDefault();else record.permissions.navigate(url);});
   contents.setWindowOpenHandler(({url})=>{
     if (/^https?:\/\//i.test(url)) contents.loadURL(url).catch(()=>{});
     return {action:'deny'};
@@ -322,7 +330,7 @@ async function createView(id,creationScope) {
   });
   contents.on('did-start-navigation',(details,_url,isInPlace,isMainFrame)=>{
     if(!(details.isMainFrame??isMainFrame))return;
-    record.error='';viewCreationErrors.delete(id);navigationEpoch++;record.navigationRevision=navigationEpoch;grants.clear();clipboardWriteGesture=null;
+    record.error='';viewCreationErrors.delete(id);navigationEpoch++;record.navigationRevision=navigationEpoch;record.permissions.navigate(details.url??_url);clipboardWriteGesture=null;
     clearTaskMediaCache(record);
     if(!(details.isSameDocument??isInPlace)){record.waEnhancementsToken='';record.waEnhancements=null;record.pageState=null;chatBridge?.beginNavigation(record);reportView(record);}
   });
@@ -408,6 +416,7 @@ function destroyView(id,{resetBackground=true,preserveErrorScope=false}={}) {
   chatBridge?.drop(id);
   viewPromises.delete(id);
   if (!record) return;
+  record.permissions.close();
   record.taskMediaCacheReferences=null;
   if (currentView===record) detachView();
   if (!record.view.webContents.isDestroyed()) record.view.webContents.close();
@@ -433,6 +442,7 @@ function beginShutdown() {
   telegramLocalization?.close();
   for(const controller of aiRequests.values())controller.abort();
   for(const controller of googleServiceQueries)controller.abort();
+  for(const controller of serviceDraftQueries)controller.abort();
   for(const id of [...views.keys()])destroyView(id);
 }
 function recordDiagnostic(level,event,id='',code='',scope) {if(!diagnostics.record(level,event,id,code,scope))process.stderr.write(`[Diagnostics] write failed (${diagnostics.lastErrorCode})\n`);}
@@ -515,7 +525,7 @@ async function messagePlatform(accountId,action,input={}) {
         if(cancelled||signal?.aborted||!current())return notSubmitted('cancelled-before-submit');
         if(chineseProhibited())return notSubmitted('chinese-prohibited');
         if(input.mediaList?.length)return executeTaskMedia({
-          input,chunks:request=>requireTaskMedia().submissionChunks(request),recordMediaProgress:input.recordMediaProgress,onTiming:value=>messageJobMetrics.record(value),
+          input,chunks:request=>requireTaskMedia().submissionChunks(request),recordMediaProgress:input.recordMediaProgress,onPhase:input.markMediaPhase,onTiming:value=>messageJobMetrics.record(value),
           invoke:payload=>{
             // finish has completed all native preparation/upload awaits here;
             // A single-item or album commit invokes the sender immediately after this check.
@@ -534,7 +544,9 @@ async function messagePlatform(accountId,action,input={}) {
       // After an earlier media ACK, preserve its receipts and blocked/uncertain
       // state: an already submitted part must never be labelled safe to resend.
       if(mediaProhibited)result=committed?{...result,code:'chinese-prohibited'}:notSubmitted('chinese-prohibited');
-      if(committed&&(cancelled||signal?.aborted)&&result?.submitted===true)result={ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
+      // Abort stops new handoffs, not an already submitted native request.
+      // Keep a validated late receipt for the scheduler to reconcile; it alone
+      // decides whether user intent still permits subsequent targets to run.
     }catch(error){
       if(!committed)return notSubmitted(error?.code==='NATIVE_SUBMIT_PENDING'?'native-submit-pending':'native-preparation-failed');
       throw error;
@@ -569,7 +581,7 @@ async function messageJobBinding(id,{signal}={}) {
   return {accountId:id,platform:account.platform,ready:false};
   }finally{messageJobMetrics.record({phase:'binding',durationMs:performance.now()-startedAt});}
 }
-async function resolveJobTargets(account,targets,binding,previousReferences={}) {
+async function resolveJobTargets(account,targets,binding,previousReferences={},targetSource=null) {
   const normalized=normalizeMessageTargets({platform:account.platform,targets});
   if(!['whatsapp','telegram-k'].includes(account.platform))return {targets:normalized};
   const wa=account.platform==='whatsapp',platformName=wa?'WhatsApp':'Telegram K';
@@ -589,13 +601,28 @@ async function resolveJobTargets(account,targets,binding,previousReferences={}) 
   for(const [key,value]of Object.entries(previousReferences))if(normalized.includes(key)){if(!userCanonical(key)||typeof value!=='string'||!/^\d{1,100}$/.test(value))throw new Error('原任务目标来源无效，未保存任务');references[key]=value;allowedPhones.add(value);}
   const result=await messagePlatform(account.id,'resolve-targets',{operationId:require('node:crypto').randomUUID(),ownerId:binding.ownerId,targets:normalized,references});
   if(!current()||result?.resolved!==true||result.ready!==true||result.ownerId!==binding.ownerId||result.sessionId!==binding.sessionId||!Array.isArray(result.targets)||!result.targets.length||result.targets.length>normalized.length||result.targets.some(value=>!canonical(value))||new Set(result.targets).size!==result.targets.length)throw new Error(platformName+' 目标未全部确认或登录已变化，未保存任务');
+  const isGroup=value=>wa?value.endsWith('@g.us'):value.startsWith('menu_-'),selectedGroups=new Set(normalized.filter(isGroup));
+  if(result.targets.some(value=>isGroup(value)&&!selectedGroups.has(value))||[...selectedGroups].some(value=>!result.targets.includes(value)))throw new Error('群对象回执与所选群不一致，未保存任务');
   const sourceReferences=result.references;
   if(!sourceReferences||typeof sourceReferences!=='object'||Array.isArray(sourceReferences)||Object.getOwnPropertySymbols(sourceReferences).length)throw new Error('目标来源回执无效，未保存任务');
   const targetReferences={};
   for(const [uid,descriptor]of Object.entries(Object.getOwnPropertyDescriptors(sourceReferences))){const phone=descriptor.value;if(!Object.hasOwn(descriptor,'value')||!userCanonical(uid)||!result.targets.includes(uid)||typeof phone!=='string'||!/^\d{1,100}$/.test(phone)||!allowedPhones.has(phone))throw new Error('目标来源回执与输入不符，未保存任务');targetReferences[uid]=phone;}
-  const confirmed=await messagePlatform(account.id,'binding');
+  const [confirmed]=await Promise.all([messagePlatform(account.id,'binding'),targetSource?.verify()]);
+  targetSource?.assertCurrent();
   if(!current()||confirmed.ready!==true||confirmed.ownerId!==binding.ownerId||confirmed.sessionId!==binding.sessionId)throw new Error('原账号登录会话已变化，未保存任务');
   return {targets:[...result.targets],targetReferences};
+}
+async function captureJobTargetSource(source,platform) {
+  if(source===undefined)return null;
+  if(!source||typeof source!=='object'||Array.isArray(source)||Object.keys(source).length!==2||Object.keys(source).some(key=>!['accountId','ownerId'].includes(key))||['accountId','ownerId'].some(key=>typeof source[key]!=='string'||!source[key]||source[key].length>200||/[\0-\x20]/.test(source[key])))throw new Error('对象列表来源无效，未保存任务');
+  const {accountId,ownerId}=source,account=accountById(accountId),record=views.get(accountId),revision=record?.navigationRevision??0;
+  const assertCurrent=()=>{const latest=accountById(accountId);if(quitting||latest.platform!==platform||latest.isOff||views.get(accountId)!==record||!record||record.view.webContents.isDestroyed()||(record.navigationRevision??0)!==revision)throw new Error('对象列表来源账号或窗口已变化，请重新读取对象，未保存任务');};
+  if(account.platform!==platform)throw new Error('对象列表来源平台不匹配，未保存任务');
+  assertCurrent();
+  const binding=await messagePlatform(accountId,'binding');
+  assertCurrent();
+  if(binding.ready!==true||binding.ownerId!==ownerId||typeof binding.sessionId!=='string'||!binding.sessionId)throw new Error('对象列表来源登录身份已变化或尚未就绪，请重新读取对象，未保存任务');
+  return {assertCurrent,async verify(){assertCurrent();const next=await messagePlatform(accountId,'binding');assertCurrent();if(next.ready!==true||next.ownerId!==ownerId||next.sessionId!==binding.sessionId)throw new Error('对象列表来源登录会话已变化，请重新读取对象，未保存任务');}};
 }
 function diagnosticErrorCode(error) {
   if(error?.code==='SMART_REPLY_CONTEXT_UNAVAILABLE')return 'SMART_REPLY_NO_CONTEXT';
@@ -667,10 +694,40 @@ async function withCurrentService(kind,operation) {
 async function withVoiceService(operation,requireModel=true) {
   if(readOnlyInspection)throw new Error('只读检查期间不调用语音服务');
   const config=store.voiceService(),signature=JSON.stringify(config);
+  if(config.configurationError)throw new Error(config.configurationError);
   if(!config.endpoint||requireModel&&!config.audioModel)throw new Error('请先保存有效的语音 API 地址和识别模型');
+  if(config.provider!=='gemini'&&isGeminiEndpoint(config.endpoint))throw new Error('旧 Gemini 兼容地址不支持语音，请选择 Gemini 原生服务并测试');
   const result=await operation(config);
   if(signature!==JSON.stringify(store.voiceService()))throw new Error('语音服务配置已变化，旧结果已丢弃，请重新测试');
   return result;
+}
+async function queryService(kind,draft,operation,{requireModel=true}={}) {
+  if(draft===undefined)return withCurrentService(kind,operation);
+  if(readOnlyInspection||quitting)throw new Error('当前状态不允许测试服务');
+  if(draft&&Object.hasOwn(draft,'apiKeyEncrypted'))throw new Error('服务草稿不能包含已加密密钥');
+  const config=serviceConfig(draft,store.state.settings[kind],{kind,encode,requireModel});
+  const controller=new AbortController();serviceDraftQueries.add(controller);
+  try {
+    const result=await operation(config,controller.signal);
+    controller.signal.throwIfAborted();
+    return result;
+  }catch(error){
+    if(!controller.signal.aborted)recordDiagnostic('warn','service-failed','',diagnosticErrorCode(error));
+    throw controller.signal.aborted?controller.signal.reason:error;
+  }finally{serviceDraftQueries.delete(controller);}
+}
+async function queryVoiceService(draft,translationDraft,operation,{requireModel=true}={}) {
+  if(draft===undefined)return withVoiceService(operation,requireModel);
+  if(readOnlyInspection||quitting)throw new Error('当前状态不允许测试服务');
+  for(const value of [draft,translationDraft])if(value&&Object.hasOwn(value,'apiKeyEncrypted'))throw new Error('服务草稿不能包含已加密密钥');
+  const voice=voiceConfig(draft,store.state.settings.voice,{encode});
+  const getTranslation=()=>translationDraft===undefined?store.state.settings.translation:serviceConfig(translationDraft,store.state.settings.translation,{kind:'translation',encode,requireModel:false});
+  const translation=voice.reuseTranslation?getTranslation():null;
+  const config=resolveVoiceService(voice,translation||{},{requireReady:true,requireModel});
+  const controller=new AbortController();serviceDraftQueries.add(controller);
+  try {const result=await operation(config,controller.signal,()=>translation||getTranslation());controller.signal.throwIfAborted();return result;}
+  catch(error){if(!controller.signal.aborted)recordDiagnostic('warn','service-failed','',diagnosticErrorCode(error));throw controller.signal.aborted?controller.signal.reason:error;}
+  finally{serviceDraftQueries.delete(controller);}
 }
 function isForegroundView(record) {
   return !!record&&currentView===record&&views.get(record.id)===record&&store.state.selectedId===record.id&&shown&&!!win&&!win.isDestroyed()&&win.isVisible()&&!win.isMinimized()&&win.isFocused();
@@ -742,8 +799,13 @@ function onNewMessage(record,event) {
   }
 }
 function translationCacheIdentity(accountId,conversationId,providerOverride) {
-  const service=providerOverride==='google'?{provider:'google'}:providerOverride==='openai'?{...store.state.settings.translation,provider:'openai'}:store.translationService(accountId,conversationId);
+  const service=translationOverrideService(providerOverride)||store.translationService(accountId,conversationId);
   return translationPromptIdentity(service);
+}
+function translationOverrideService(provider){
+  if(provider==='google')return {provider:'google'};
+  if(provider==='openai')return {...store.state.settings.ai,provider:store.state.settings.ai.provider||'openai',prompt:store.state.settings.translation.prompt};
+  return null;
 }
 async function translateFor(input,record,providerOverride,subject) {
   if(readOnlyInspection)throw new Error('只读结构检查期间不调用翻译服务');
@@ -751,7 +813,7 @@ async function translateFor(input,record,providerOverride,subject) {
   const conversation=subject?.conversationId??input.conversationId??record?.context?.conversationId;
   let result;
   translationAttempts.set(accountId,(translationAttempts.get(accountId)??0)+1);
-  const service=providerOverride==='google'?{provider:'google'}:providerOverride==='openai'?{...store.state.settings.ai,provider:'openai',prompt:store.state.settings.translation.prompt}:store.translationService(accountId,conversation);
+  const service=translationOverrideService(providerOverride)||store.translationService(accountId,conversation);
   try {result=await translate(service,input,decode);}catch(error){if(!input.signal?.aborted)recordDiagnostic('warn','service-failed',accountId??'',diagnosticErrorCode(error));throw error;}
   return store.state.settings.removeEndpoint?{text:result.text.replace(/[.。]$/,'')}:result;
 }
@@ -781,8 +843,39 @@ async function saveContactExport({bytes,suggestedName,validate,isCurrent},title=
     return await atomicExportFile({filePath:result.filePath,bytes,validate,isCurrent});
   } finally {finishModal();}
 }
+function microphonePermissionStatus(accountId) {
+  const account=accountById(accountId);
+  if(account.id!==store.state.selectedId)throw new Error('请选择该账号后管理麦克风权限');
+  const record=views.get(accountId),contents=record?.view.webContents;
+  if(account.isOff||!contents||contents.isDestroyed())return {accountId,available:false,allowed:false,origin:'',reason:'请先打开当前账号网页。'};
+  const permission=record.permissions.microphone();
+  const target={accountId,viewId:contents.id,navigationRevision:record.navigationRevision??0};
+  if(!permission.available)return {...permission,...target,reason:'当前页面不是可授权的 HTTP 或 HTTPS 网页。'};
+  let systemStatus,systemMessage;
+  try {systemStatus=systemPreferences.getMediaAccessStatus('microphone');systemMessage=microphoneSystemMessage(systemStatus);}
+  catch(error){systemStatus='unavailable';systemMessage='无法读取系统麦克风权限：'+error.message;}
+  return {...permission,...target,systemStatus,systemMessage,loading:contents.isLoadingMainFrame()};
+}
 const actions={
   getState:()=>state(),
+  getMicrophonePermission:({accountId})=>microphonePermissionStatus(accountId),
+  setMicrophonePermission:input=>{
+    if(!input||Object.keys(input).some(key=>!['accountId','viewId','origin','navigationRevision','revision','allowed'].includes(key))||typeof input.allowed!=='boolean')throw new Error('麦克风权限操作无效');
+    const status=microphonePermissionStatus(input.accountId),record=views.get(input.accountId);
+    if(!status.available||status.viewId!==input.viewId||status.origin!==input.origin||status.navigationRevision!==input.navigationRevision||status.revision!==input.revision)throw new Error('账号网页或权限状态已变化，请重新确认权限');
+    if(status.loading)throw new Error('网页正在加载，请完成后重新确认权限');
+    if(input.allowed){
+      if(['denied','restricted','unavailable'].includes(status.systemStatus))throw new Error(status.systemMessage);
+      record.permissions.grant(record.permissions.scope(record.view.webContents,'media',{mediaTypes:['audio']}));
+    }else{
+      record.permissions.revokeMicrophone();
+      // A check-handler update alone does not end an already running capture.
+      // Reload explicitly closes that document and its media tracks.
+      record.view.webContents.reload();
+    }
+    reportView(record);
+    return microphonePermissionStatus(input.accountId);
+  },
   parseProxyInput:({value})=>parseProxyInput(value),
   saveAccount:async input=>{
     const previousSelected=store.state.selectedId;
@@ -862,9 +955,20 @@ const actions={
   navigate:async ({command,accountId=store.state.selectedId,requireOpen=false})=>{
     if(typeof requireOpen!=='boolean'||requireOpen&&command!=='reload')throw new Error('重新检测窗口参数无效');
     if (!['home','back','forward','ip'].includes(command)&&accountId!==store.state.selectedId) throw new Error('当前账号已变化，请重新操作目标窗口');
+    if(requireOpen){const current=views.get(accountId);if(accountById(accountId).isOff||!current||current.view.webContents.isDestroyed())throw new Error('账号窗口已经关闭，未重新打开；请先手动打开账号');}
+    if(['home','back','forward','ip','reload'].includes(command)){
+      const opening=views.get(accountId),preparing=viewPromises.get(accountId);
+      // A view is published before its isolated proxy has finished configuring.
+      // User navigation must wait for that exact preparation, not open a new view.
+      if(opening&&!(command==='reload'&&accountById(accountId).isOff)){
+        if(preparing)await preparing;
+        if(quitting||views.get(accountId)!==opening||opening.view.webContents.isDestroyed()||!store.state.accounts.some(account=>account.id===accountId&&!account.isOff))throw new Error('账号窗口已变化，旧导航已取消');
+        if(opening.starting||!proxyRouter.isCurrent(opening.session,opening.configuredProxy))throw new Error('账号代理尚未就绪，未执行导航');
+        if(command==='reload'&&accountId!==store.state.selectedId)throw new Error('当前账号已变化，旧刷新已取消');
+      }
+    }
     if(command==='reload') {
       const account=accountById(accountId),current=views.get(accountId);
-      if(requireOpen&&(account.isOff||!current||current.view.webContents.isDestroyed()))throw new Error('账号窗口已经关闭，未重新打开；请先手动打开账号');
       if(account.platform==='telegram-z'&&current&&!current.view.webContents.isDestroyed()) {
         const contents=current.view.webContents,revision=current.chatRevision,navigationRevision=current.navigationRevision??0,url=contents.getURL();
         const refreshCurrent=()=>!quitting&&store.state.selectedId===accountId&&views.get(accountId)===current&&!contents.isDestroyed()&&current.chatRevision===revision&&(current.navigationRevision??0)===navigationRevision&&contents.getURL()===url&&(!requireOpen||!accountById(accountId).isOff);
@@ -938,9 +1042,9 @@ const actions={
   cancelProxyCheck:({requestId})=>{proxyInspector?.cancel(requestId);return {ok:true};},
   copyText:({text})=>{if (typeof text!=='string'||text.length>100000) throw new Error('复制内容无效');clipboard.writeText(text);return {ok:true};},
   translate:input=>translateTool(input),
-  testTranslation:()=>withCurrentService('translation',async(_config,signal)=>{const started=Date.now();const result=await translate(store.translationService(),{text:'Hello world',from:'en',to:'zh',...(signal?{signal}:{})},decode);return {...result,elapsedMs:Date.now()-started};}),
-  testVoice:()=>withVoiceService(async config=>{const started=Date.now(),data=new Uint8Array(await fs.promises.readFile(path.join(__dirname,'renderer/assets/voice-test.wav')));const result=await transcribeAudio(config,{data,mimeType:'audio/wav',filename:'voice-test.wav'},{decode,maxTextChars:12000});return{transcript:result.text,elapsedMs:Date.now()-started};}),
-  voiceModels:()=>withVoiceService(config=>listModels(config,{decode}),false),
+  testTranslation:({draft}={})=>queryService('translation',draft,async(config,signal)=>{const started=Date.now();const result=await translate(config,{text:'Hello world',from:'en',to:'zh',...(signal?{signal}:{})},decode);return {...result,elapsedMs:Date.now()-started};}),
+  testVoice:({draft,translationDraft}={})=>queryVoiceService(draft,translationDraft,async(config,signal,getTextConfig)=>{const started=Date.now(),data=new Uint8Array(await fs.promises.readFile(path.join(__dirname,'renderer/assets/voice-test.wav')));const result=await transcribeAudio(config,{data,mimeType:'audio/wav',filename:'voice-test.wav'},{decode,signal,maxTextChars:12000});const response={transcript:result.text,elapsedMs:Date.now()-started};if(getTextConfig){try{const textConfig=getTextConfig();if(textConfig.provider!=='none')response.translation=(await translate(textConfig,{text:result.text,from:'en',to:'zh',signal},decode)).text;}catch(error){signal?.throwIfAborted();response.translationError=error.message;}}return response;}),
+  voiceModels:({draft,translationDraft}={})=>queryVoiceService(draft,translationDraft,(config,signal)=>listModels(config,{decode,signal,purpose:'voice'}),{requireModel:false}),
   confirmChatSend:input=>chatBridge.confirm(input),
   askAI:async input=>{
     const id=typeof input.requestId==='string'?input.requestId:String(Date.now());
@@ -953,8 +1057,8 @@ const actions={
     finally {aiRequests.delete(id);}
   },
   cancelAI:({requestId})=>{if(requestId)aiRequests.get(requestId)?.abort();else for(const controller of aiRequests.values())controller.abort();return {ok:true};},
-  listModels:({kind='ai'}={})=>{if(!['ai','translation'].includes(kind))throw new Error('服务类型无效');return withCurrentService(kind,config=>listModels(config,{decode}));},
-  testAI:()=>withCurrentService('ai',async config=>{const started=Date.now();const result=await askAIStream(config,[{role:'user',content:'Reply with OK.'}],{decode});return {...result,elapsedMs:Date.now()-started};}),
+  listModels:({kind='ai',draft}={})=>{if(!['ai','translation'].includes(kind))throw new Error('服务类型无效');return queryService(kind,draft,(config,signal)=>listModels(config,{decode,signal}),{requireModel:false});},
+  testAI:({draft}={})=>queryService('ai',draft,async(config,signal)=>{const started=Date.now();const result=await askAIStream(config,[{role:'user',content:'Reply with OK.'}],{decode,signal});return {...result,elapsedMs:Date.now()-started};}),
   fillChatDraft:input=>{const id=input.accountId??store.state.selectedId;if(id!==store.state.selectedId)throw new Error('请先切换到目标账号');return chatBridge.contextCommand(id,'fill-draft',input.text,input.conversationKey);},
   generateSmartReply:async input=>{
     const id=input.accountId??store.state.selectedId,record=views.get(id);
@@ -1031,23 +1135,23 @@ const actions={
   requestSaveEnvironment:input=>environmentTemplates.requestSave(input,store.state.accounts,process.versions),
   requestApplyEnvironment:input=>environmentTemplates.requestApply(input,store.state.accounts,process.versions),
   removeEnvironment:input=>environmentTemplates.remove(input),
-  messageTargets:({accountId})=>messagePlatform(accountId,'targets'),
+  messageTargets:({accountId,ownerId})=>messagePlatform(accountId,'targets',ownerId===undefined?{}:{ownerId}),
   saveMessageJob:async input=>{
-    if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(key=>!['accountId','kind','title','targets','messageList','mediaList','mediaDraftId','stepMin','stepMax','sendType','dailySend','specifiedDate','hours','minutes','outTime'].includes(key)))throw new Error('任务表单无效');
-    const account=accountById(input.accountId),binding=await messagePlatform(account.id,'binding');
+    if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(key=>!['accountId','kind','title','targets','targetSource','messageList','mediaList','mediaDraftId','stepMin','stepMax','sendType','dailySend','specifiedDate','hours','minutes','outTime'].includes(key)))throw new Error('任务表单无效');
+    const {targetSource,...form}=input,account=accountById(input.accountId),source=await captureJobTargetSource(targetSource,account.platform),binding=await messagePlatform(account.id,'binding');
     if(!binding.ownerId)throw new Error('尚未确认登录账号身份，未保存任务');
-    const resolved=await resolveJobTargets(account,input.targets,binding);
-    const fields=prepareTaskMediaInput(input,{accountId:account.id});
+    const resolved=await resolveJobTargets(account,input.targets,binding,{},source);
+    const fields=prepareTaskMediaInput(form,{accountId:account.id});
     const result=await messageJobs.create({...fields,...resolved,platform:account.platform,ownerId:binding.ownerId});taskMediaBridge?.collect();return result;
   },
   updateMessageJob:async ({id,...input})=>{
-    if(!input||Object.keys(input).some(key=>!['accountId','kind','title','targets','messageList','mediaList','mediaDraftId','stepMin','stepMax','sendType','dailySend','specifiedDate','hours','minutes','outTime'].includes(key)))throw new Error('任务表单无效');
+    if(!input||Object.keys(input).some(key=>!['accountId','kind','title','targets','targetSource','messageList','mediaList','mediaDraftId','stepMin','stepMax','sendType','dailySend','specifiedDate','hours','minutes','outTime'].includes(key)))throw new Error('任务表单无效');
     const job=messageJobs.snapshot().jobs.find(value=>value.id===id);if(!job)throw new Error('任务不存在');
     if(input.accountId!==job.accountId)throw new Error('编辑任务不能切换原账号');
-    const account=accountById(job.accountId),binding=await messagePlatform(account.id,'binding');
+    const {targetSource,...form}=input,account=accountById(job.accountId),source=await captureJobTargetSource(targetSource,account.platform),binding=await messagePlatform(account.id,'binding');
     if(account.platform!==job.platform||binding.ownerId!==job.ownerId)throw new Error('原任务登录身份已变化，未改写任务');
-    const resolved=await resolveJobTargets(account,input.targets,binding,job.targetReferences||{});
-    const fields=prepareTaskMediaInput(input,{accountId:job.accountId,jobId:id});
+    const resolved=await resolveJobTargets(account,input.targets,binding,job.targetReferences||{},source);
+    const fields=prepareTaskMediaInput(form,{accountId:job.accountId,jobId:id});
     const result=await messageJobs.update(id,{...fields,...resolved,platform:job.platform,ownerId:job.ownerId});taskMediaBridge?.collect();return result;
   },
   copyMessageJob:async ({id})=>{
@@ -1060,9 +1164,9 @@ const actions={
     if(!latest||JSON.stringify(latest.mediaList)!==JSON.stringify(job.mediaList))throw new Error('原任务或附件已变化，本次复制已取消，请重新操作');
     const result=await messageJobs.create({...input,...resolved});taskMediaBridge?.collect();return result;
   },
-  saveDistributedMessageJobs:async ({accountId,accountIds,...input})=>{
+  saveDistributedMessageJobs:async ({accountId,accountIds,targetSource,...input})=>{
     if(Object.keys(input).some(key=>!['kind','title','targets','messageList','mediaList','mediaDraftId','stepMin','stepMax','sendType','dailySend','specifiedDate','hours','minutes','outTime'].includes(key)))throw new Error('任务表单无效');
-    const sourceAccount=accountById(accountId),platform=sourceAccount.platform;
+    const sourceAccount=accountById(accountId),platform=sourceAccount.platform,source=await captureJobTargetSource(targetSource,platform);
     if(!Array.isArray(accountIds)||!accountIds.length||accountIds.length>100||new Set(accountIds).size!==accountIds.length)throw new Error('请选择不重复的可用实例');
     const accounts=[],bindings=new Map(),boundViews=new Map();
     const captureView=id=>{const record=views.get(id);if(!record||record.view.webContents.isDestroyed())throw new Error('所选实例的窗口已变化，未保存任何任务');boundViews.set(id,{record,revision:record.navigationRevision??0});};
@@ -1070,11 +1174,13 @@ const actions={
     if(accounts.length!==accountIds.length)throw new Error('所选实例必须属于同一平台');
     const sourceBinding=bindings.get(accountId)||await messagePlatform(accountId,'binding');
     if(!boundViews.has(accountId))captureView(accountId);
-    const resolved=await resolveJobTargets(sourceAccount,input.targets,sourceBinding);
+    const resolved=await resolveJobTargets(sourceAccount,input.targets,sourceBinding,{},source);
     if(['whatsapp','telegram-k'].includes(platform))for(const account of accounts){const binding=await messagePlatform(account.id,'binding'),previous=bindings.get(account.id);if(binding.ready!==true||binding.ownerId!==previous.ownerId||binding.sessionId!==previous.sessionId)throw new Error('所选实例的登录会话已变化，未保存任何任务');}
+    await source?.verify();
     // No await between this final host snapshot and the single durable write.
     // An earlier account may have closed while a later account was being checked.
     for(const [id,{record,revision}] of boundViews){const account=accountById(id);if(quitting||account.platform!==platform||account.isOff||views.get(id)!==record||record.view.webContents.isDestroyed()||(record.navigationRevision??0)!==revision)throw new Error('所选实例的账号或窗口已变化，未保存任何任务');}
+    source?.assertCurrent();
     const portions=distributeTargets({platform,targets:resolved.targets,accounts}).filter(portion=>portion.targets.length);
     const fields=prepareTaskMediaInput(input,{accountId});
     const result=await messageJobs.createMany(portions.map(portion=>({...fields,...portion,...(resolved.targetReferences?{targetReferences:Object.fromEntries(Object.entries(resolved.targetReferences).filter(([uid])=>portion.targets.includes(uid)))}:{})})));taskMediaBridge?.collect();return result;
@@ -1090,7 +1196,7 @@ const actions={
       if(account.platform!==job.platform||binding.ownerId!==job.ownerId)throw new Error('请在原任务登录身份下核对结果');
       return messageJobs.resolveUncertain(id,uid,submitted?'submitted':'not-submitted');
     }
-    const result=await messageJobs[command](...(command==='retryPersistence'?[]:command==='retryFailed'?[id,uid]:[id]));if(command==='remove'||command==='retryPersistence')taskMediaBridge?.collect();return command==='retryPersistence'?messageJobProgress.read():result;
+    const result=await messageJobs[command](...(command==='retryPersistence'?[]:command==='retryFailed'?[id,uid]:[id]));if(command==='retryPersistence')taskMediaBridge?.collect();return command==='retryPersistence'?messageJobProgress.read():result;
   },
   saveAIHistory:({messages})=>{const next=structuredClone(store.state);next.aiHistory=validateMessages(messages);store.commit(next);return {ok:true};},
   exportConfig:()=>exportConfiguration(),
@@ -1173,7 +1279,7 @@ app.whenReady().then(async()=>{
     if(['whatsapp','telegram-k'].includes(input.platform)&&input.markPreparing()!==true)return{submitted:false,code:'cancelled-before-submit'};
     if(input.signal.aborted)return{submitted:false,code:'cancelled-before-submit'};
     if(input.platform==='telegram-k'&&!/^menu_-?[1-9]\d{0,15}$/.test(input.uid))return{submitted:false,code:'target-normalization-required'};
-    const execute=()=>messagePlatform(input.accountId,'submit',{jobId:input.jobId,accountId:input.accountId,platform:input.platform,ownerId:input.ownerId,kind:input.kind,uid:input.uid,text:input.text,mediaList:input.mediaList,attemptId:input.attemptId,signal:input.signal,referencePhone:input.referencePhone,recordMediaProgress:input.recordMediaProgress,...(['whatsapp','telegram-k'].includes(input.platform)?{beforeCommit:input.beginSubmit}:{})});
+    const execute=()=>messagePlatform(input.accountId,'submit',{jobId:input.jobId,accountId:input.accountId,platform:input.platform,ownerId:input.ownerId,kind:input.kind,uid:input.uid,text:input.text,mediaList:input.mediaList,mediaResults:input.mediaResults,attemptId:input.attemptId,signal:input.signal,referencePhone:input.referencePhone,recordMediaProgress:input.recordMediaProgress,markMediaPhase:input.markMediaPhase,...(['whatsapp','telegram-k'].includes(input.platform)?{beforeCommit:input.beginSubmit}:{})});
     const startedAt=performance.now();try{return await (input.mediaList.length?scheduleTaskMedia(input.accountId,input.signal,execute,value=>messageJobMetrics.record(value)):execute());}finally{messageJobMetrics.record({phase:'target-total',durationMs:performance.now()-startedAt});}
   },onStateChange:manager=>{const removed=messageJobCount>manager.state.jobs.length;messageJobCount=manager.state.jobs.length;messageJobProgress.publish();messageJobMetrics.setActive(!quitting&&(manager.active.size>0||mediaTransferTurns.size>0));mediaLocalSync?.start(manager.state);retainTaskMediaCaches(manager);if(removed)taskMediaBridge?.collect();}});
   if(!readOnlyInspection)await messageJobs.prepare();
@@ -1193,9 +1299,9 @@ app.whenReady().then(async()=>{
   voiceBridge=new VoiceBridge({ipcMain,views,getAccount:accountById,getSelectedId:()=>store.state.selectedId,isReadOnly:()=>readOnlyInspection,cacheFile:path.join(dataDir,'voice-cache.json'),
     getConfig:()=>store.voiceService(),
     getTranslation:(id,cid)=>store.effectiveTranslation(id,cid),
-    getTranslationIdentity:(id,cid)=>JSON.stringify(store.translationService(id,cid)),
+    getTranslationIdentity:(id,cid)=>JSON.stringify([store.translationService(id,cid),store.state.settings.removeEndpoint===true]),
     verifyContext:(record,payload)=>{const translation=chatBridge.contextPolicy(record,{...payload,conversationType:record.context?.conversationType});if(!chatBridge.serviceReady(record))throw new Error('请先配置可用的文字翻译服务');return translation;},
-    transcribe:(input,signal)=>transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000}),
+    transcribe:async(input,signal)=>{try{return await transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000});}catch(error){if(error.cleanupIncomplete===true||error.code==='CLEANUP_FAILED')recordDiagnostic('warn','service-failed','', 'VOICE_FILE_CLEANUP_FAILED');throw error;}},
     translate:(text,from,to,{signal,record})=>{const input={text,from,to};Object.defineProperty(input,'signal',{value:signal,enumerable:false});return translateFor(input,record);},onState:record=>reportView(record)});
   chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onMessage:onNewMessage,onUnread:onNativeUnread,onCacheState:error=>onTranslationCacheState(error),onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportView});
   registerTelegramModuleIPC({ipcMain,service:telegramModules,recordFor:event=>chatBridge.record(event),getPlatform:record=>accountById(record.id).platform,isClosing:()=>quitting});

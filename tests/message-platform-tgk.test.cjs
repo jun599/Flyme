@@ -11,6 +11,20 @@ function fixture(){
 }
 function deferred(){let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};}
 async function submit(h,input){const prepared=await h.run({action:'prepare',...input});return prepared.prepared?h.run({action:'commit',ownerId:input.ownerId}):prepared;}
+
+test('TGK群来信不使已交接结果失效；取消后的晚结果仍核owner及账号代次',async()=>{
+  for(const changed of ['incoming','owner','session']){
+    const h=fixture(),gate=deferred(),entered=deferred();h.setSendHook(()=>{entered.resolve();return gate.promise;});
+    const pending=submit(h,{ownerId:'123',uid:'menu_-789',text:'Public group text',mediaList:[]});await entered.promise;
+    h.proxy.mirrors.messages['-789_history']={publicIncoming:true};h.peers['-789'].unreadCount=25;h.emit('history_append');h.emit('dialog_unread');
+    await h.run({action:'cancel'});
+    if(changed==='owner')h.root.myId=999;
+    if(changed==='session')h.emit('account_switched');
+    gate.resolve();const result=await pending;
+    assert.equal(result.submitted,changed==='incoming');assert.equal(result.uncertain,changed==='incoming'?undefined:true);
+    assert.equal(h.sent.length,1);assert.equal(h.sent[0].args[0].peerId,-789);
+  }
+});
 test('TGK当前槽位3与唯一self/worker owner互证，只枚举权限确认的已载入普通对象',async()=>{
   const h=fixture();h.forbidden.add('-789');assert.deepEqual(await h.run({action:'binding'}),{ready:true,ownerId:'123',sessionId:'1:0:3'});
   assert.deepEqual((await h.run({action:'targets'})).targets.map(target=>target.uid),['menu_456','menu_-791']);assert.equal(h.sent.length,0);assert.ok(h.calls.every(call=>call.accountNumber===3&&call.channel==='manager'&&call.ack===false));
@@ -35,9 +49,9 @@ test('TGK预检期间取消不晚发送，同owner切换再切回仍拒绝原会
     gate.resolve();const result=await pending;assert.equal(result.submitted,false);assert.equal(h.sent.length,0);assert.equal(result.uncertain,undefined);
   }
 });
-test('TGK原生开始后的拒绝/取消/同页切号都结果未明且绝不回退重发',async()=>{
+test('TGK原生拒绝/切号仍未明，取消本身不否定同身份已交接结果且绝不回退重发',async()=>{
   for(const change of ['reject','cancel','switch']){const h=fixture(),gate=deferred(),entered=deferred();h.setSendHook(()=>{entered.resolve();return gate.promise;});h.setReject(change==='reject');
-    const pending=submit(h,{ownerId:'123',uid:'menu_456',text:'Public text',mediaList:[]});await entered.promise;if(change==='cancel')assert.equal((await h.run({action:'cancel'})).uncertain,true);if(change==='switch')h.emit('account_switched');gate.resolve();assert.equal((await pending).uncertain,true);assert.equal(h.sent.length,1);
+    const pending=submit(h,{ownerId:'123',uid:'menu_456',text:'Public text',mediaList:[]});await entered.promise;if(change==='cancel')assert.equal((await h.run({action:'cancel'})).uncertain,true);if(change==='switch')h.emit('account_switched');gate.resolve();const result=await pending;assert.equal(result.uncertain,change==='cancel'?undefined:true);assert.equal(result.submitted,change==='cancel');assert.equal(h.sent.length,1);
   }
 });
 test('TGK两阶段准备绝不发送；准备后ABA/取消/替换目标使commit失效，重复commit不再调用',async()=>{

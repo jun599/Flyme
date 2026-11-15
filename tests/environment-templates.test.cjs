@@ -57,6 +57,50 @@ test('正常删除不需要源账号仍在配置中，删除后没有目录或ca
   const h=fixture(t),id=h.save(),source=h.manager.tree(h.partition('a')),target=h.manager.tree(h.partition('b'));const result=h.manager.remove({templateId:id});assert.equal(result.status,'complete');assert.equal(result.removed,true);assert.equal(result.partitionsTouched,false);assert.deepEqual(h.manager.list(),[]);assert.equal(fs.existsSync(h.manager.snapshotDir(id)),false);assert.equal(fs.existsSync(h.manager.journalFile),false);assert.deepEqual(h.manager.tree(h.partition('a')),source);assert.deepEqual(h.manager.tree(h.partition('b')),target);
 });
 
+test('删除部分成功后不恢复残缺模板，连续恢复失败后仍可完成且不动账号和备份',t=>{
+  const h=fixture(t),id=h.save(),source=h.manager.tree(h.partition('a'));
+  h.manager.requestApply({templateId:id,accountId:'b'},accounts,versions);const applied=h.run().results[0],target=h.manager.tree(h.partition('b')),backup=h.manager.tree(h.manager.backupDir(applied.backupId));
+  const remove=fs.rmSync;let failures=0;
+  const mocked=t.mock.method(fs,'rmSync',function(directory,...args){
+    if(failures<2&&path.dirname(path.resolve(directory))===path.join(h.manager.root,'staging')){
+      failures++;const manifest=path.join(directory,'manifest.json');if(fs.existsSync(manifest))fs.unlinkSync(manifest);
+      throw Object.assign(Error('public partial removal EBUSY'),{code:'EBUSY'});
+    }
+    return Reflect.apply(remove,this,[directory,...args]);
+  });
+  assert.throws(()=>h.manager.remove({templateId:id}),/partial removal/);
+  const journal=JSON.parse(fs.readFileSync(h.manager.journalFile));assert.equal(journal.phase,'catalog-removed');
+  assert.equal(fs.existsSync(h.manager.snapshotDir(id)),false);assert.equal(fs.existsSync(h.manager.stageDir(journal.operation.id)),true);assert.deepEqual(h.manager.list(),[]);
+  const firstRestart=new EnvironmentTemplates({dataDir:h.dataDir});assert.throws(()=>firstRestart.runPending({accounts,versions,coldBoundary:true}),/partial removal/);assert.equal(failures,2);
+  mocked.mock.restore();
+  const recovered=new EnvironmentTemplates({dataDir:h.dataDir}),result=recovered.runPending({accounts,versions,coldBoundary:true}).results[0];
+  assert.equal(result.removed,true);assert.equal(result.recovered,true);assert.equal(result.partitionsTouched,false);assert.equal(fs.existsSync(recovered.journalFile),false);assert.equal(fs.existsSync(recovered.stageDir(journal.operation.id)),false);
+  assert.equal(new EnvironmentTemplates({dataDir:h.dataDir}).runPending({accounts,versions,coldBoundary:true}).processed,0);
+  assert.deepEqual(recovered.tree(h.partition('a')),source);assert.deepEqual(recovered.tree(h.partition('b')),target);assert.deepEqual(recovered.tree(recovered.backupDir(applied.backupId)),backup);
+  assert.equal(fs.readFileSync(path.join(h.dataDir,'state.json'),'utf8'),'NEVER_COPY_PROGRAM_KEY');
+});
+
+test('旧版已搬回snapshot且清单丢失的catalog-removed残留可在冷启动继续清理',t=>{
+  const h=fixture(t),id=h.save(),source=h.manager.tree(h.partition('a')),target=h.manager.tree(h.partition('b'));
+  h.manager=new EnvironmentTemplates({dataDir:h.dataDir,testFaultHook:point=>point==='journal-catalog-removed'?'interrupt':undefined});
+  assert.throws(()=>h.manager.remove({templateId:id}),/interrupted/);
+  const journal=JSON.parse(fs.readFileSync(h.manager.journalFile)),stage=h.manager.stageDir(journal.operation.id);
+  assert.equal(journal.version,1);assert.equal(journal.phase,'catalog-removed');fs.unlinkSync(path.join(stage,'manifest.json'));fs.renameSync(stage,h.manager.snapshotDir(id));
+  const recovered=new EnvironmentTemplates({dataDir:h.dataDir}),result=recovered.runPending({accounts:[],versions,coldBoundary:true}).results[0];
+  assert.equal(result.removed,true);assert.equal(result.partitionsTouched,false);assert.deepEqual(recovered.list(),[]);assert.equal(fs.existsSync(recovered.snapshotDir(id)),false);assert.equal(fs.existsSync(recovered.journalFile),false);
+  assert.equal(recovered.runPending({accounts,versions,coldBoundary:true}).processed,0);assert.deepEqual(recovered.tree(h.partition('a')),source);assert.deepEqual(recovered.tree(h.partition('b')),target);
+});
+
+test('撤下catalog前失败仍恢复完整模板，旧删除journal不能越过重新出现的catalog引用',t=>{
+  const h=fixture(t),id=h.save(),catalog=h.manager.catalog(),before=h.manager.tree(h.manager.snapshotDir(id)),open=fs.openSync;let failed=false;
+  const mocked=t.mock.method(fs,'openSync',function(file,...args){if(!failed&&String(file).startsWith(h.manager.catalogFile+'.tmp-')){failed=true;throw Object.assign(Error('public catalog EIO'),{code:'EIO'});}return Reflect.apply(open,this,[file,...args]);});
+  assert.throws(()=>h.manager.remove({templateId:id}),/catalog EIO/);mocked.mock.restore();assert.deepEqual(h.manager.catalog(),catalog);assert.deepEqual(h.manager.tree(h.manager.snapshotDir(id)),before);
+  const journal=JSON.parse(fs.readFileSync(h.manager.journalFile));assert.equal(journal.phase,'removing');
+  journal.phase='catalog-removed';fs.writeFileSync(h.manager.journalFile,JSON.stringify(journal));
+  const recovered=new EnvironmentTemplates({dataDir:h.dataDir});assert.throws(()=>recovered.runPending({accounts,versions,coldBoundary:true}),/recovery-template-conflict/);assert.deepEqual(recovered.tree(recovered.snapshotDir(id)),before);
+  journal.phase='removing';fs.writeFileSync(h.manager.journalFile,JSON.stringify(journal));assert.equal(recovered.runPending({accounts,versions,coldBoundary:true}).results[0].removed,true);
+});
+
 test('保存snapshot/catalog后结果写入失败，回滚索引和快照且保留原源，重启不出现失效模板',t=>{
   const h=fixture(t),before=h.manager.tree(h.partition('a'));h.manager.requestSave({accountId:'a',name:'Result write failure'},accounts,versions);
   const open=fs.openSync;let injected=false;t.mock.method(fs,'openSync',function(file,...args){if(!injected&&String(file).startsWith(h.manager.resultFile+'.tmp-')){injected=true;throw Object.assign(Error('public one-shot result EIO'),{code:'EIO'});}return Reflect.apply(open,this,[file,...args]);});

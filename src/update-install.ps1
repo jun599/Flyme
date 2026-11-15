@@ -37,6 +37,37 @@ function Show-FlymeUpdateError($Message) {
   Add-Type -AssemblyName System.Windows.Forms
   [void][Windows.Forms.MessageBox]::Show(('更新未完成：'+$Message+"`r`n请保留原安装目录；可重新下载安装包修复。"),'Flyme 更新失败')
 }
+function Watch-FlymeUpdate($PlanFile) {
+  $process=$null;$plan=$null;$stopped=$false
+  try {
+    $plan=[IO.File]::ReadAllText($PlanFile)|ConvertFrom-Json
+    $job=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PlanFile))
+    $cancel=Join-Path $job 'cancel.json';$commit=Join-Path $job 'commit.json'
+    if(Test-Path -LiteralPath $cancel){$stopped=$true;return}
+    $process=Start-Process -FilePath $env:FLYME_UPDATE_PS -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$env:FLYME_UPDATE_CODE) -WorkingDirectory $job -WindowStyle Hidden -PassThru
+    $null=$process.Handle
+    Write-FlymeUpdateJson (Join-Path $job 'helper.json') @{pid=$process.Id;startTicks=$process.StartTime.ToUniversalTime().Ticks.ToString();token=$plan.token}
+    while(-not $process.WaitForExit(80)) {
+      # The normal handoff is irreversible here. Never cancel a committed job.
+      if(Test-Path -LiteralPath $commit){return}
+      if(Test-Path -LiteralPath $cancel){
+        $request=[IO.File]::ReadAllText($cancel)|ConvertFrom-Json
+        if($request.token -ne $plan.token){throw '更新取消身份不匹配'}
+        if(-not $process.HasExited){$process.Kill()}
+        if(-not $process.WaitForExit(5000)){throw '更新辅助进程仍未退出'}
+        $stopped=$true;return
+      }
+    }
+    $stopped=$true
+  } catch {
+    if($null -eq $process){$stopped=$true}
+    if($null -ne $plan -and -not (Test-Path -LiteralPath $plan.ready)){Write-FlymeUpdateJson $plan.ready @{ok=$false;message=$_.Exception.Message}}
+    throw
+  } finally {
+    if($stopped -and $null -ne $plan){Write-FlymeUpdateJson (Join-Path $job 'stopped.json') @{token=$plan.token;helperStopped=$true}}
+    if($null -ne $process){$process.Dispose()}
+  }
+}
 function Invoke-FlymeUpdate($PlanFile) {
   $plan=$null;$parent=$null;$exited=$false
   try {
@@ -54,7 +85,7 @@ function Invoke-FlymeUpdate($PlanFile) {
     $exited=$true
     $commitFile=Join-Path $job 'commit.json'
     # A normal close/restart while the worker was preparing cancels this update.
-    if(-not (Test-Path -LiteralPath $commitFile)){return}
+    if((Test-Path -LiteralPath (Join-Path $job 'cancel.json')) -or -not (Test-Path -LiteralPath $commitFile)){return}
     $commit=[IO.File]::ReadAllText($commitFile)|ConvertFrom-Json
     if($commit.version -ne $plan.version -or $commit.sha256 -ne $plan.sha256){throw '更新提交身份不匹配'}
     $null=Read-FlymeInstallation $plan.directory $plan.oldVersion
@@ -67,6 +98,7 @@ function Invoke-FlymeUpdate($PlanFile) {
       Set-Location -LiteralPath $cache
       [IO.Directory]::SetCurrentDirectory($cache)
       Remove-Item -LiteralPath $plan.installer,$PlanFile,$plan.ready,$commitFile
+      $identity=Join-Path $job 'helper.json';if(Test-Path -LiteralPath $identity){Remove-Item -LiteralPath $identity}
       [IO.Directory]::Delete($job)
     } catch {$message+='；更新缓存未能清理：'+$_.Exception.Message}
     Write-FlymeUpdateJson $plan.result @{phase='updated';version=$plan.version;message=$message}
