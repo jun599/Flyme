@@ -101,6 +101,17 @@ function holdWriter(store,{after=false}={}){
   store.navigationWriter.replace=async(...args)=>{if(++calls===1){if(after)await original(...args);entered.resolve();await release.promise;if(after)return;}return original(...args);};
   return{entered:entered.promise,release:release.resolve};
 }
+test('opening a different account while a native hide is pending supersedes the older selection',async()=>{
+  const {store,ids:[a,b]}=fixture(),entered=deferred(),release=deferred();
+  const stale=store.selectNavigationAsync('selectAccount',{id:a},()=>{entered.resolve();return release.promise;});
+  await entered.promise;
+  store.mutate('openAccount',{id:b});
+  release.resolve();
+  await assert.rejects(stale,error=>error.code==='NAVIGATION_STATE_CHANGED');
+  assert.equal(store.state.selectedId,b);
+  assert.equal(new Store(store.file).state.selectedId,b);
+  await store.closeNavigation();
+});
 test('worker navigation serializes captured requests and leaves full files untouched',async()=>{
   const {store,ids:[a,b,tg]}=fixture(),configuration=disk(store.file),backup=disk(store.file+'.bak'),hold=holdWriter(store);
   const first=store.selectNavigationAsync('selectAccount',{id:a});await hold.entered;

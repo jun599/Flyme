@@ -7,7 +7,7 @@ const source=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
 const code=source.slice(source.indexOf('async function messagePlatform('),source.indexOf('function diagnosticErrorCode('));
 function harness({bindings=[{ready:true,ownerId:'123@c.us'}],isOff=false}={}){
   const account={id:'a',platform:'whatsapp',isOff,translation:{outgoing:false,incoming:false,prohibitChinese:false}},record={starting:false,navigationRevision:1,view:{webContents:{isDestroyed:()=>false,isLoading:()=>false}}},calls=[],policies=new Map(),policyReads=[],timings=[];
-  const scope={readOnlyInspection:false,quitting:false,accountById:()=>account,views:new Map([['a',record]]),nativeSubmits:new NativeSubmitGuard(),runMessagePlatform:()=>{},store:{effectiveTranslation:(id,peer)=>{policyReads.push({id,peer});return policies.get(peer)||account.translation;}},prohibitsChinese,Date,JSON,require:name=>name==='node:crypto'?require('node:crypto'):{setTimeout:async(_ms,_value,{signal})=>{signal?.throwIfAborted();}},recordDiagnostic:()=>{},diagnosticErrorCode:()=> 'PUBLIC_TEST_FAILURE',getView:async()=>record};
+  const scope={readOnlyInspection:false,quitting:false,accountById:()=>account,views:new Map([['a',record]]),nativeSubmits:new NativeSubmitGuard(),runMessagePlatform:()=>{},runTelegramAMessage:function publicTelegramA(){},store:{effectiveTranslation:(id,peer)=>{policyReads.push({id,peer});return policies.get(peer)||account.translation;}},prohibitsChinese,Date,JSON,require:name=>name==='node:crypto'?require('node:crypto'):{setTimeout:async(_ms,_value,{signal})=>{signal?.throwIfAborted();}},recordDiagnostic:()=>{},diagnosticErrorCode:()=> 'PUBLIC_TEST_FAILURE',getView:async()=>record};
   Object.assign(scope,{performance,messageJobMetrics:{record:value=>timings.push(value)}});
   record.view.webContents.executeJavaScript=async()=>{calls.push('native');return bindings[Math.min(calls.length-1,bindings.length-1)];};
   vm.runInNewContext(code+'\nthis.binding=messageJobBinding;this.platform=messagePlatform;',scope);
@@ -25,19 +25,19 @@ test('冷启动owner先出现也继续等待真实发送接口，不把未就绪
   const h=harness({bindings:[{ready:false,ownerId:'123@c.us'},{ready:true,ownerId:'123@c.us'}]});
   const result=await h.scope.binding('a');assert.equal(result.ready,true);assert.equal(result.ownerId,'123@c.us');assert.equal(h.calls.length,2);assert.equal(h.timings.length,1);assert.equal(h.timings[0].phase,'binding');assert.ok(Number.isFinite(h.timings[0].durationMs)&&h.timings[0].durationMs>=0);
 });
-test('暂停账号和仍在真实原生提交中的账号均不重建网页或读绑定',async()=>{
+test('暂停账号不重建网页；同账号另一群原生提交不阻止读取绑定',async()=>{
   const h=harness({isOff:true});let opens=0;h.scope.getView=async()=>{opens++;return h.record;};h.scope.views.clear();
   assert.equal((await h.scope.binding('a')).ready,false);assert.equal(opens,0);assert.equal(h.calls.length,0);
-  h.account.isOff=false;h.scope.views.set('a',h.record);let settle;const task=h.scope.nativeSubmits.run('a',h.record,()=>new Promise(resolve=>settle=resolve));
-  assert.equal((await h.scope.binding('a')).ready,false);assert.equal(h.calls.length,0);settle();await task;
+  h.account.isOff=false;h.scope.views.set('a',h.record);let settle;const task=h.scope.nativeSubmits.run('a','456@g.us',h.record,()=>new Promise(resolve=>settle=resolve));
+  assert.equal((await h.scope.binding('a')).ready,true);assert.equal(h.calls.length,1);settle();await task;
 });
 test('宿主原生调用守卫跨外层超时保留且导航后结果只能未明，不能重发',async()=>{
-  for(const platform of ['whatsapp','telegram-k']){
+  for(const platform of ['whatsapp','telegram-k','telegram-z']){
     let settle,commits=0;const h=telegramHarness(input=>input.action==='prepare'?prepared(input):input.action==='commit'?(commits++,new Promise(resolve=>settle=resolve)):{submitted:false});h.account.platform=platform;
     const input={...telegramInput(),...(platform==='whatsapp'?{ownerId:'123@c.us',uid:'456@c.us'}:{})};
     const first=h.scope.platform('a','submit',input);while(!settle)await Promise.resolve();assert.equal(h.scope.nativeSubmits.pending('a'),true);
-    const duplicate=await h.scope.platform('a','submit',{...input,attemptId:'public-other-attempt'});assert.equal(duplicate.code,'native-submit-pending');assert.equal(duplicate.submitted,false);assert.equal(commits,1);
-    h.record.navigationRevision++;settle({submitted:true});const result=await first;assert.equal(result.uncertain,true);assert.equal(result.code,'page-changed');assert.equal(h.scope.nativeSubmits.pending('a'),false);
+    const duplicate=h.scope.platform('a','submit',{...input,attemptId:'public-other-attempt'});await new Promise(resolve=>setImmediate(resolve));assert.equal(commits,1);
+    h.record.navigationRevision++;settle({ready:true,submitted:true,ownerId:input.ownerId,targetUid:input.uid,messageId:'public-local'});const result=await first;assert.equal(result.uncertain,true);assert.equal(result.code,'page-changed');assert.equal((await duplicate).submitted,false);assert.equal(commits,1);assert.equal(h.scope.nativeSubmits.pending('a'),false);
   }
 });
 
@@ -45,13 +45,13 @@ function telegramHarness(handler,mediaHandler){
   const h=harness();h.account.platform='telegram-k';h.requests=[];
   h.scope.runTaskMediaPlatform=function publicNativeMediaFixture(){};
   h.record.view.webContents.executeJavaScript=program=>{
-    const mediaPrefix='('+h.scope.runTaskMediaPlatform.toString()+')(',media=program.startsWith(mediaPrefix),prefix=media?mediaPrefix:'('+h.scope.runMessagePlatform.toString()+')(';assert.equal(program.startsWith(prefix),true);assert.equal(program.endsWith(')'),true);
+    const mediaPrefix='('+h.scope.runTaskMediaPlatform.toString()+')(',media=program.startsWith(mediaPrefix),runner=h.account.platform==='telegram-z'?h.scope.runTelegramAMessage:h.scope.runMessagePlatform,prefix=media?mediaPrefix:'('+runner.toString()+')(';assert.equal(program.startsWith(prefix),true);assert.equal(program.endsWith(')'),true);
     const input=JSON.parse(program.slice(prefix.length,-1));h.requests.push(input);return Promise.resolve().then(()=>(media?mediaHandler:handler)(input,h));
   };
   return h;
 }
-const prepared=input=>({ready:true,prepared:true,submitted:false,ownerId:input.ownerId,operationId:input.operationId});
-const telegramInput=signal=>({ownerId:'123',uid:'menu_456',text:'Public two-phase fixture',mediaList:[],attemptId:'public-attempt-12345678',signal});
+const prepared=input=>({ready:true,prepared:true,submitted:false,ownerId:input.ownerId,operationId:input.operationId,sessionId:'public-session-1',targetUid:input.uid});
+const telegramInput=signal=>({ownerId:'123',uid:'menu_456',text:'Public two-phase fixture',mediaList:[],attemptId:'public-attempt-12345678',signal,recordTextSubmission:async()=>true});
 
 test('TG预检从不占用原生提交锁；只有同一已准备操作可进入一次commit',async()=>{
   let releasePrepare,releaseCommit;
@@ -123,7 +123,7 @@ test('异步最后提交门落盘期间不提交；期间换页或开启禁中�
 });
 
 test('禁中文任务按实际目标有效策略拦截，不依赖outgoing或当前前台会话',async()=>{
-  for(const [platform,uid,peer]of [['whatsapp','456@c.us','456@c.us'],['telegram-k','menu_456','456'],['telegram-k','menu_-456','-456']]){
+  for(const [platform,uid,peer]of [['whatsapp','456@c.us','456@c.us'],['telegram-k','menu_456','456'],['telegram-k','menu_-456','-456'],['telegram-z','menu_-10012345678901234567','-10012345678901234567']]){
     const h=telegramHarness(input=>input.action==='prepare'?prepared(input):{ready:true,submitted:true});h.account.platform=platform;h.policies.set(peer,{prohibitChinese:true,outgoing:false,to:'en',outgoingTo:'ja'});h.policies.set('some-foreground-peer',{prohibitChinese:false});
     const result=await h.scope.platform('a','submit',{...telegramInput(),uid,text:'公开中文任务',ownerId:platform==='whatsapp'?'123@c.us':'123'});assert.equal(result.submitted,false,platform);assert.equal(result.state,'not-submitted');assert.equal(result.code,'chinese-prohibited');assert.equal(result.uncertain,undefined);assert.equal(h.requests.length,0);assert.deepEqual(h.policyReads.at(-1),{id:'a',peer});
   }
@@ -160,4 +160,21 @@ test('旧自动翻译己方消息存储不再改变有效自发消息策略，�
   const begin=source.indexOf('getSettings:()=>{const s=store.state.settings;return {readOnlyInspection'),end=source.indexOf(',getVoiceSettings:',begin);assert.ok(begin>=0&&end>begin);
   const settings={pauseTransFromSelf:false,historyTranslation:false,confirmSend:true},scope={store:{state:{settings}},readOnlyInspection:false,metadataInspection:false,startupLocale:'zh-CN'};
   const actual=vm.runInNewContext('('+source.slice(begin+'getSettings:'.length,end)+')()',scope);assert.equal(actual.pauseTransFromSelf,true);assert.equal(settings.pauseTransFromSelf,false);
+});
+
+test('Telegram A 使用独立runner并保留长字符串目标、当前会话及提交锁',async()=>{
+  let release;const h=telegramHarness(input=>input.action==='prepare'?prepared(input):input.action==='commit'?new Promise(resolve=>release=resolve):{submitted:false});h.account.platform='telegram-z';
+  const uid='menu_-10012345678901234567',work=h.scope.platform('a','submit',{...telegramInput(),uid});
+  while(!release)await Promise.resolve();assert.equal(h.scope.nativeSubmits.pending('a',uid),true);assert.equal(h.requests[0].uid,uid);assert.equal(h.requests[0].platform,'telegram-z');
+  release({ready:true,submitted:true,state:'submitted',ownerId:'123',targetUid:uid,messageId:'public-local'});assert.equal((await work).submitted,true);assert.equal(h.scope.nativeSubmits.pending('a',uid),false);
+});
+
+test('Telegram A 本地文字提交先落盘，drain前不释放同群锁；失败也等待原生清理',async t=>{
+  for(const persist of ['success','throw','wrong-target'])await t.test(persist,async()=>{
+    let drain;const events=[],h=telegramHarness(input=>input.action==='prepare'?prepared(input):input.action==='commit'?{ready:true,submitted:true,ownerId:'123',targetUid:persist==='wrong-target'?'menu_-999':'menu_-456',messageId:'public-local'}:input.action==='drain'?new Promise(resolve=>{events.push('drain');drain=resolve;}):{submitted:false});h.account.platform='telegram-z';
+    const work=h.scope.platform('a','submit',{...telegramInput(),uid:'menu_-456',recordTextSubmission:async receipt=>{events.push('persist');assert.equal(receipt.messageId,'public-local');if(persist==='throw')throw Error('Public durable write failure');return true;}});
+    const observed=work.then(value=>({value}),error=>({error}));while(!drain)await Promise.resolve();
+    assert.deepEqual(events,persist==='wrong-target'?['drain']:['persist','drain']);assert.equal(h.scope.nativeSubmits.pending('a','menu_-456'),true);drain({ready:true,drained:true});const result=await observed;
+    if(persist==='success')assert.equal(result.value.submitted,true);else assert.ok(result.error);assert.equal(h.scope.nativeSubmits.pending('a','menu_-456'),false);
+  });
 });

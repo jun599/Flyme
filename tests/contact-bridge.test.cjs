@@ -14,8 +14,21 @@ function harness() {
   const base={pageToken:'page-token-a',revision:1,ownerId:'10001@c.us',peerId:'20001@lid'},context={...base,aliases:['20001@lid','30001@c.us'],visiblePeerIds:['20001@lid','20002@lid'],visibleAliases:{'20001@lid':['20001@lid','30001@c.us'],'20002@lid':['20002@lid']},profile:{phone:'+30001',nickName:'平台名'}};
   const emit=(name,payload,sender=event)=>ipcMain.emit('free:contacts:'+name,sender,payload);
   const ready=()=>{emit('ready',base);emit('context',context);};ready();
-  return{calls,event,contents,record,views,base,context,emit,ready,invoke:(payload={},sender=event)=>handlers.get('free:contacts:invoke')(sender,{...base,action:'read-current',...payload}),setPlatform:value=>platform=value,setReadOnly:value=>readOnly=value,select:value=>selectedId=value};
+  return{bridge,calls,event,contents,record,views,base,context,emit,ready,invoke:(payload={},sender=event)=>handlers.get('free:contacts:invoke')(sender,{...base,action:'read-current',...payload}),setPlatform:value=>platform=value,setReadOnly:value=>readOnly=value,select:value=>selectedId=value};
 }
+test('取消导航恢复联系人新授权；旧token、旧challenge和跨frame仍不能写入',()=>{
+  const h=harness(),sent=[];h.contents.isLoading=()=>false;h.contents.send=(channel,payload)=>sent.push({channel,payload});
+  h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});assert.throws(()=>h.invoke());
+  h.contents.emit('did-stop-loading');assert.equal(sent.length,1);const request=sent[0];assert.equal(request.channel,'free:contacts:resume');assert.equal(request.payload.pageToken,h.base.pageToken);
+  h.contents.emit('did-stop-loading');assert.equal(sent.length,1);
+  h.emit('ready',{pageToken:h.base.pageToken});assert.equal(h.bridge.registrations.get(h.record).pageToken,'');
+  h.emit('ready',{pageToken:'public-renewed-contacts',resumeChallenge:'wrong-challenge'});h.emit('context',{...h.context,pageToken:'public-renewed-contacts'});assert.throws(()=>h.invoke({pageToken:'public-renewed-contacts'}));
+  h.emit('ready',{pageToken:'public-renewed-contacts',resumeChallenge:request.payload.challenge});h.emit('context',{...h.context,pageToken:'public-renewed-contacts',revision:2});
+  h.emit('ready',{pageToken:h.base.pageToken});assert.equal(h.bridge.registrations.get(h.record).pageToken,'public-renewed-contacts');
+  assert.throws(()=>h.invoke());h.invoke({pageToken:'public-renewed-contacts',revision:2,action:'save-field',field:'remarks',value:'public note'});assert.equal(h.calls.at(-1).value,'public note');
+  h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});h.emit('ready',{pageToken:'public-late-contacts',resumeChallenge:request.payload.challenge});assert.equal(h.bridge.registrations.get(h.record).pageToken,'');
+  h.contents.mainFrame={url:'https://web.whatsapp.com/'};h.contents.emit('did-stop-loading');assert.equal(sent.length,1);
+});
 test('联系人能力只访问已报告owner/currentpeer，额外scope字段不能改写保存对象',()=>{
   const h=harness();h.invoke({action:'save-field',field:'remarks',value:'本地备注',scope:{ownerId:'99999@c.us',peerId:'99999@c.us'}});
   const call=h.calls.at(-1);assert.equal(call.action,'save');assert.deepEqual(call.scope,{app:'whatsapp',ownerId:'10001@c.us',peerId:'20001@lid',aliases:['20001@lid','30001@c.us']});

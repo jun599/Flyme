@@ -32,10 +32,10 @@ function harness() {
   const propsFor=peerId=>{const [user,server]=peerId.split('@');return{chat:{__x_id:{user,server,_serialized:peerId}}};};
   const mainHost=new Node('main-host'),mainParent=new Node('main-parent'),main=new Node('main'),header=new Node('header');header.__reactProps$public=propsFor('20001@lid');main.append(header);mainParent.append(main);mainHost.append(mainParent);body.append(mainHost);
   document={body,activeElement:null,listeners:[],createElement:tag=>new Node(tag),createElementNS:(namespace,tag)=>{const node=new Node(tag);node.namespaceURI=namespace;return node;},addEventListener:Node.prototype.addEventListener,querySelector:selector=>selector==='#main'?main:selector==='#main > header'?header:find(body,selector.slice(1)),querySelectorAll:selector=>selector==='#pane-side [aria-selected]'?rows:selector==='#main > header'?[header]:[],contains(node){for(let at=node;at;at=at.parentNode)if(at===body)return true;return false;}};
-  const spies={requests:[],received:[],errors:[],sideClosed:0};
+  const spies={requests:[],received:[],sent:[],errors:[],sideClosed:0};
   let resolve,reject;const request=new Promise((yes,no)=>{resolve=yes;reject=no;});
   class Storage{getItem(){return JSON.stringify(owner);}}
-  const sandbox={document,Storage,localStorage:new Storage(),window:{addEventListener(){}},ResizeObserver:class{observe(){}unobserve(){}},getComputedStyle:node=>({paddingBottom:node.style.getPropertyValue('padding-bottom')||'0px',font:'16px sans-serif'}),crypto:{randomUUID:()=> 'contact-preload-unit-token'},require:name=>{assert.equal(name,'electron');return{ipcRenderer:{on:(channel,fn)=>callbacks.set(channel,fn),send(){}},contextBridge:{executeInMainWorld:({func})=>func()}};},setTimeout,clearTimeout,setInterval,clearInterval,spies,request};
+  const sandbox={document,Storage,localStorage:new Storage(),window:{addEventListener(){}},ResizeObserver:class{observe(){}unobserve(){}},getComputedStyle:node=>({paddingBottom:node.style.getPropertyValue('padding-bottom')||'0px',font:'16px sans-serif'}),crypto:{randomUUID:()=> 'contact-preload-unit-token'},require:name=>{assert.equal(name,'electron');return{ipcRenderer:{on:(channel,fn)=>callbacks.set(channel,fn),send:(channel,payload)=>spies.sent.push({channel,payload})},contextBridge:{executeInMainWorld:({func})=>func()}};},setTimeout,clearTimeout,setInterval,clearInterval,spies,request};
   vm.createContext(sandbox);vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/whatsapp-contacts-preload.cjs'),'utf8'),sandbox);
   vm.runInContext(`active=true; snapshot={ownerId:'10001@c.us',current:{peerId:'20001@lid'}};
     invoke=(...args)=>{spies.requests.push(args);return args[0]==='read-visible'?Promise.resolve({}):request;};
@@ -51,7 +51,7 @@ function harness() {
   function dispatch(node,type,isTrusted=true){if(type==='input'&&isTrusted)node.focus();for(const listener of node.listeners)if(listener.type===type)listener.callback({isTrusted,target:node,stopPropagation(){}});}
   const click=(node,isTrusted=true)=>dispatch(node,'click',isTrusted);
   function bind(peerId='20001@lid'){const container=new Node('div'),native=new Node('span');native.textContent='平台用户昵称';native.closest=()=>null;container.__reactProps$public=propsFor(peerId);container.setAttribute('aria-selected',rows.length===0&&peerId==='20001@lid'?'true':'false');container.querySelector=()=>native;container.append(native);body.append(container);rows.push(container);sandbox.fixtureContainer=container;sandbox.fixturePeerId=peerId;vm.runInContext('snapshot=readContactMetadata();signature=JSON.stringify(snapshot);bindName(fixtureContainer,fixturePeerId)',sandbox);return{input:vm.runInContext('bindings.get(fixtureContainer).input',sandbox),native,container,reuse:nextPeer=>{container.__reactProps$public=propsFor(nextPeer);}};}
-  return{document,spies,resolve,reject,key,click,dispatch,bind,owner:value=>{owner=value;},run:code=>vm.runInContext(code,sandbox),presentation:active=>callbacks.get('free:chat:presentation')({}, {active}),config:(locale,platform='whatsapp',readOnlyInspection=false)=>callbacks.get('free:chat:config')({}, {platform,settings:{locale,readOnlyInspection}}),open(record){sandbox.record=record;vm.runInContext('openFollow(record)',sandbox);return{input:document.querySelector('.lw-contact-record-value'),confirm:document.querySelector('.app-custom-modal-confirm-btn')};},hasModal:()=>vm.runInContext('modal!==null',sandbox)};
+  return{resume:payload=>callbacks.get('free:contacts:resume')({},payload),document,spies,resolve,reject,key,click,dispatch,bind,owner:value=>{owner=value;},run:code=>vm.runInContext(code,sandbox),presentation:active=>callbacks.get('free:chat:presentation')({}, {active}),config:(locale,platform='whatsapp',readOnlyInspection=false)=>callbacks.get('free:chat:config')({}, {platform,settings:{locale,readOnlyInspection}}),open(record){sandbox.record=record;vm.runInContext('openFollow(record)',sandbox);return{input:document.querySelector('.lw-contact-record-value'),confirm:document.querySelector('.app-custom-modal-confirm-btn')};},hasModal:()=>vm.runInContext('modal!==null',sandbox)};
 }
 const flush=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
 
@@ -403,4 +403,13 @@ test('前后台通知先于配置也成立，后台仅初始化身份；关闭�
   h.presentation(false);h.config('zh-CN');assert.equal(h.run('active'),true);assert.equal(h.spies.intervals.size,0);assert.equal(h.spies.observers.length,0);assert.equal(h.spies.layouts,0);assert.ok(h.spies.scans>0);
   h.presentation(true);assert.equal(h.spies.intervals.size,1);assert.equal(h.spies.observers.at(-1).connected,true);
   h.run('closed=true;stop()');const scans=h.spies.scans;h.presentation(false);h.presentation(true);assert.equal(h.spies.scans,scans);assert.equal(h.spies.intervals.size,0);assert.equal(h.spies.observers.at(-1).connected,false);
+});
+
+test('联系人恢复ready在途连续取消仍接受最新challenge，不清编辑框、不重复相同challenge',()=>{
+  const h=harness(),{input}=h.bind();input.value='public unfinished note';
+  h.run(`resumeSerial=0;crypto.randomUUID=()=> 'contacts-renewed-'+(++resumeSerial);scan=()=>{};`);
+  h.resume({pageToken:'contact-preload-unit-token',challenge:'public-first-challenge'});
+  h.resume({pageToken:'contact-preload-unit-token',challenge:'public-second-challenge'});
+  const ready=h.spies.sent.filter(value=>value.channel==='free:contacts:ready');assert.equal(ready.length,2);assert.notEqual(ready[0].payload.pageToken,ready[1].payload.pageToken);assert.equal(ready[1].payload.resumeChallenge,'public-second-challenge');assert.equal(input.value,'public unfinished note');
+  h.resume({pageToken:'contact-preload-unit-token',challenge:'public-second-challenge'});assert.equal(h.spies.sent.filter(value=>value.channel==='free:contacts:ready').length,2);
 });

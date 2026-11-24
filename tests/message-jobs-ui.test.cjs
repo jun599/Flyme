@@ -578,12 +578,12 @@ test('按钮合同：waiting不重复继续，暂停态不再暂停，结束/停
 test('按钮合同：历史未明不阻塞其他任务，活动提交须排队，只有未明或提交中的本任务不能盲重发',async t=>{
   for(const kind of ['other-uncertain','other-active','own-uncertain','own-sending','own-uncertain-active','other-account'])await t.test(kind,async()=>{
     const own=kind.startsWith('own-'),sending=kind==='own-sending',job=savedJob({status:'paused',members:[{uid:'public-own-member',status:own?(sending?'sending':'uncertain'):'waiting',submitted:own?null:false}]}),blocking=savedJob({id:'public-blocker',title:'Public unresolved blocker',accountId:kind==='other-account'?'C':'B',status:kind==='other-active'?'waitSending':'blocked',members:[{uid:'public-blocker-member',status:kind==='other-active'?'sending':'uncertain',submitted:null}]}),snapshot=jobSnapshot([job,...(own?[]:[blocking])]);
-    if(['other-active','own-sending','own-uncertain-active'].includes(kind))snapshot.runtime.activeAccountIds=['B'];if(kind==='other-account')snapshot.runtime.activeAccountIds=['C'];
+    if(['other-active','own-sending','own-uncertain-active'].includes(kind)){snapshot.runtime.activeAccountIds=['B'];snapshot.runtime.pendingJobIds=[own?job.id:blocking.id];snapshot.runtime.pendingMembers=[{jobId:own?job.id:blocking.id,uid:own?job.members[0].uid:blocking.members[0].uid}];}if(kind==='other-account')snapshot.runtime.activeAccountIds=['C'];
     const ui=harness({invoke:async(action,input)=>{if(action==='messageTargets')return targets();if(action==='messageJobAction'){assert.equal(input.id,job.id);assert.equal(input.command,'start');job.status='waiting';return job;}return snapshot;}});await ui.open('A',{accounts:[account('A'),account('B'),account('C')]});
-    if(own){assert.equal(allowedAction(ui,'start')||allowedAction(ui,'resume'),false,'a task with its own unresolved or in-flight member must not restart');assert.match(actionFeedback(ui),sending?/提交|等待|尚未结束/:/未明|核对|确认提交/);if(snapshot.runtime.activeAccountIds.length){assert.equal(allowedAction(ui,'remove'),false);ui.expand(job.id);for(const select of ui.current.resolutions)assert.equal(select.disabled,true,'active native submission cannot be overridden by result confirmation');}assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);return;}
+    if(own){assert.equal(allowedAction(ui,'start')||allowedAction(ui,'resume'),false,'a task with its own unresolved or in-flight member must not restart');assert.match(actionFeedback(ui),sending?/提交|等待|尚未结束/:/未明|核对|确认提交|尚未结束/);if(snapshot.runtime.activeAccountIds.length){assert.equal(allowedAction(ui,'remove'),false);ui.expand(job.id);for(const select of ui.current.resolutions)assert.equal(select.disabled,true,'active native submission cannot be overridden by result confirmation');}assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);return;}
     assert.ok(allowedAction(ui,'start'),'another task can block dispatch without cancelling this task’s authorization to queue');const button=ui.action('start');
     if(kind==='other-account'||kind==='other-uncertain'){assert.equal(button.textContent,'开始','settled unknown results and other accounts do not hold this account’s execution lock');assert.doesNotMatch(actionFeedback(ui),/Public unresolved blocker|未明|核对/);}
-    else{assert.match(button.textContent,/加入等待队列/,'the control must honestly say this authorizes queueing, not immediate sending');assert.match(actionFeedback(ui),/同账号/);assert.match(actionFeedback(ui),/执行|提交|处理|正在/);}
+    else{assert.equal(button.textContent,'开始','another target no longer holds an account-wide lock');assert.doesNotMatch(actionFeedback(ui),/同账号.*等待/);}
     await button.onclick();const actions=ui.calls.filter(call=>call.action==='messageJobAction');assert.equal(actions.length,1);assert.equal(actions[0].input.command,'start');assert.equal(actions[0].input.id,job.id);assert.equal(job.status,'waiting');assert.equal(ui.action('start'),undefined);assert.equal(ui.action('resume'),undefined);assert.match(actionFeedback(ui),/等待|排队/,'waiting is an authorized scheduler state, not a native send result');
     if(kind==='other-uncertain'){assert.doesNotMatch(actionFeedback(ui),/Public unresolved blocker|未明|核对/);assert.equal(blocking.members[0].status,'uncertain','starting another task cannot resolve or resend the unknown target');}if(kind==='other-active')assert.match(actionFeedback(ui),/同账号.*提交|排队|等待/);
   });
@@ -637,8 +637,8 @@ test('同命令标签变化保留全部按钮、鼠标目标和删除确认，�
   const blocker=savedJob({id:'public-label-blocker',title:'Public label blocker',status:'blocked',members:[{uid:'public-old-uncertain',status:'uncertain',submitted:null}]}),candidate=savedJob({id:'public-label-candidate',status:'paused',members:[{uid:'public-already-complete',status:'complete',submitted:true},{uid:'public-new-waiting',status:'waiting',submitted:false}]});let snapshot=jobSnapshot([blocker,candidate]);
   const ui=harness({invoke:async(action,input)=>{if(action==='messageTargets')return targets();if(action==='messageJobAction'){assert.equal(input.command,'remove');assert.equal(input.id,candidate.id);snapshot={...snapshot,jobs:snapshot.jobs.filter(job=>job.id!==candidate.id)};return {removed:true,id:candidate.id};}return snapshot;}});await ui.open('A',{accounts:[account('A'),account('B')]});
   const row=ui.row(candidate.id),actions=row.querySelector('.message-job-actions'),buttons=new Map(ui.current.actions.filter(button=>button.dataset.jobId===candidate.id).map(button=>[button.dataset.jobCommand,button])),pressed=buttons.get('remove');assert.equal(buttons.get('start').textContent,'开始');await pressed.onclick();assert.equal(pressed.dataset.confirmed,'1');assert.match(pressed.textContent,/再次点击确认删除/);assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);
-  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[candidate.accountId];ui.progress(snapshot);assert.equal(buttons.get('start').textContent,'加入等待队列');assert.equal(pressed.disabled,true);assert.equal(pressed.dataset.confirmed,'1');
-  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[];snapshot.jobs[0].status='paused';snapshot.jobs[0].members[0]={...snapshot.jobs[0].members[0],status:'complete',submitted:true};ui.progress(snapshot);
+  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[candidate.accountId];snapshot.runtime.pendingJobIds=[candidate.id];ui.progress(snapshot);assert.equal(buttons.get('start').textContent,'开始其余对象');assert.equal(pressed.disabled,true);assert.equal(pressed.dataset.confirmed,'1');
+  snapshot=structuredClone(snapshot);snapshot.runtime.activeAccountIds=[];snapshot.runtime.pendingJobIds=[];snapshot.jobs[0].status='paused';snapshot.jobs[0].members[0]={...snapshot.jobs[0].members[0],status:'complete',submitted:true};ui.progress(snapshot);
   const current=new Map(ui.current.actions.filter(button=>button.dataset.jobId===candidate.id).map(button=>[button.dataset.jobCommand,button]));assert.deepEqual([...current.keys()],[...buttons.keys()],'the legal commands are unchanged; only the start label changed');assert.equal(ui.row(candidate.id),row);assert.equal(row.querySelector('.message-job-actions'),actions);assert.ok([...buttons].every(([command,button])=>current.get(command)===button),'label-only changes must keep every existing command node, including a pressed mouse target');assert.equal(current.get('remove'),pressed);assert.equal(pressed.dataset.confirmed,'1');assert.match(pressed.textContent,/再次点击确认删除/,'a label refresh must preserve the outstanding deletion confirmation');assert.equal(current.get('start').textContent,'开始');await pressed.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction'&&call.input.command==='remove').length,1,'the second explicit click completes the existing confirmation without a third click');
 });
 
@@ -652,26 +652,25 @@ test('本任务未明优先于同账号其他blocker，数组顺序不能让不�
 test('结果未明与未提交对象并存时可显式继续其余对象，未明项不被确认或重试',async t=>{
   for(const status of ['paused','blocked'])for(const pending of ['none','own','other'])await t.test(status+'-'+pending,async()=>{
     const job=savedJob({status,members:[{uid:'public-unknown',status:'uncertain',submitted:null,reasonCode:'execution-timeout',executionPhase:'native-submit'},{uid:'public-waiting',status:'waiting',submitted:false}]}),snapshot=jobSnapshot([job]);
-    if(pending!=='none'){snapshot.runtime.activeAccountIds=[job.accountId];snapshot.runtime.pendingJobIds=[pending==='own'?job.id:'public-other-task'];}
+    if(pending!=='none'){snapshot.runtime.activeAccountIds=[job.accountId];snapshot.runtime.pendingJobIds=[pending==='own'?job.id:'public-other-task'];snapshot.runtime.pendingMembers=[{jobId:pending==='own'?job.id:'public-other-task',uid:'public-unknown'}];}
     const ui=harness({invoke:async(action,input)=>action==='messageTargets'?targets():action==='getMessageJobs'?snapshot:input.command==='start'||input.command==='resume'?{...job,status:'waiting'}:{ok:true}});await ui.open('A');
-    const button=ui.action(status==='paused'?'start':'resume',job.id);assert.ok(button);assert.equal(button.disabled,pending==='own');assert.match(button.textContent,pending==='own'?/原提交尚未结束/:pending==='other'?/加入等待队列/:/其余对象/);
-    assert.match(actionFeedback(ui),pending==='own'?/本任务原提交尚未结束/:pending==='other'?/原生提交尚未结束/:/未明的对象会跳过/);ui.expand(job.id);assert.match(ui.row(job.id).textContent,/等待原站回执：本阶段等待超时/);assert.doesNotMatch(ui.row(job.id).textContent,/execution-timeout/);
-    assert.equal(ui.current.retries.length,0);assert.equal(ui.current.resolutions[0].disabled,pending!=='none');assert.ok(allowedAction(ui,'stop',job.id));if(status==='blocked')assert.ok(allowedAction(ui,'pause',job.id));
-    if(pending==='own'){assert.doesNotMatch(actionFeedback(ui),/可加入等待队列/);await button.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);return;}
+    const button=ui.action(status==='paused'?'start':'resume',job.id);assert.ok(button);assert.equal(button.disabled,false);assert.match(button.textContent,/其余对象/);
+    assert.match(actionFeedback(ui),pending==='own'?/本任务部分对象原提交尚未结束/:/未明的对象会跳过/);ui.expand(job.id);assert.match(ui.row(job.id).textContent,/等待原站回执：本阶段等待超时/);assert.doesNotMatch(ui.row(job.id).textContent,/execution-timeout/);
+    assert.equal(ui.current.retries.length,0);assert.equal(ui.current.resolutions[0].disabled,pending==='own');assert.ok(allowedAction(ui,'stop',job.id));if(status==='blocked')assert.ok(allowedAction(ui,'pause',job.id));
+    if(pending==='own')assert.match(actionFeedback(ui),/可以继续其余/);
     await button.onclick();const actions=ui.calls.filter(call=>call.action==='messageJobAction');assert.equal(actions.length,1);assert.equal(actions[0].input.command,status==='paused'?'start':'resume');assert.equal(job.members[0].status,'uncertain');
   });
 });
 
-test('同账号忙碌状态不变时，原调用归属变化也更新按钮，未绘制的锁进度不能被旧按钮越过',async()=>{
+test('并行任务只锁本成员核对和本任务删除；迟到runtime变化不重建操作按钮',async()=>{
   const job=savedJob({status:'blocked',members:[{uid:'public-unknown',status:'uncertain',submitted:null},{uid:'public-waiting',status:'waiting',submitted:false}]}),snapshot=jobSnapshot([job]);
   snapshot.runtime.activeAccountIds=[job.accountId];snapshot.runtime.pendingJobIds=['public-other-task'];
-  const ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A');
-  const row=ui.row(job.id),button=ui.action('resume',job.id);assert.equal(button.textContent,'加入等待队列');assert.equal(button.disabled,false);
-  const progress=(revision,pendingJobIds)=>({subscriptionId:ui.subscriptionId,revision,jobs:[],removed:[],runtime:{halted:false,activeAccountIds:[job.accountId],pendingJobIds}});
-  ui.progress(progress(1,[job.id]));assert.equal(ui.row(job.id),row);assert.equal(ui.action('resume',job.id),button);assert.equal(button.textContent,'原提交尚未结束');assert.equal(button.disabled,true);assert.doesNotMatch(actionFeedback(ui),/可加入等待队列/);assert.ok(allowedAction(ui,'pause',job.id));assert.ok(allowedAction(ui,'stop',job.id));
-  ui.progress(progress(2,['public-other-task']));assert.equal(button.textContent,'加入等待队列');assert.equal(button.disabled,false);
-  ui.progress(progress(3,[job.id]),{paint:false});assert.equal(button.disabled,false,'the previous painted button is still visible before the next frame');
-  await button.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0,'latest runtime ownership must be checked before mutation');assert.match(ui.current.nodes.get('#modal-error').textContent,/本任务原提交尚未结束/);assert.equal(button.disabled,true);
+  const ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A');ui.expand(job.id);
+  const row=ui.row(job.id),button=ui.action('resume',job.id),remove=ui.action('remove',job.id);assert.equal(button.textContent,'继续其余对象');assert.equal(button.disabled,false);assert.equal(remove.disabled,false);assert.equal(ui.current.resolutions[0].disabled,false);
+  const progress=(revision,pending)=>({subscriptionId:ui.subscriptionId,revision,jobs:[],removed:[],runtime:{halted:false,activeAccountIds:[job.accountId],pendingJobIds:pending?[job.id]:['public-other-task'],pendingMembers:pending?[{jobId:job.id,uid:'public-unknown'}]:[]}});
+  ui.progress(progress(1,true));assert.equal(ui.row(job.id),row);assert.equal(ui.action('resume',job.id),button);assert.equal(button.disabled,false,'waiting targets remain explicitly resumable');assert.equal(remove.disabled,true);assert.equal(ui.current.resolutions[0].disabled,true);assert.ok(allowedAction(ui,'pause',job.id));assert.ok(allowedAction(ui,'stop',job.id));
+  ui.progress(progress(2,false));assert.equal(remove.disabled,false);assert.equal(ui.current.resolutions[0].disabled,false);
+  await remove.onclick();assert.equal(remove.dataset.confirmed,'1');ui.progress(progress(3,true),{paint:false});await remove.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0,'unpainted runtime facts must still prevent deleting in-flight records');
 });
 
 test('部分附件已提交且剩余明确未提交，只提供续发剩余附件，保留原逐项回执',async()=>{
@@ -685,7 +684,7 @@ test('部分附件已提交且剩余明确未提交，只提供续发剩余附�
 
 test('部分附件含未明回执或原调用尚未结束时，不提供剩余附件重试；旧按钮也不能越过新锁',async()=>{
   const mediaList=[mediaItem('first'),mediaItem('second')],member={uid:'public-partial',status:'fail',submitted:null,mediaResults:[{index:0,assetId:mediaList[0].assetId,status:'submitted',messageId:'public-native-ack'}]},job=savedJob({status:'complete',mediaList,members:[member]}),snapshot=jobSnapshot([job]),ui=harness({invoke:async action=>action==='messageTargets'?targets():snapshot});await ui.open('A');ui.expand(job.id);const old=ui.current.retries[0];assert.ok(old);
-  const locked=structuredClone(snapshot);locked.runtime.activeAccountIds=[job.accountId];ui.progress(locked);assert.equal(ui.current.retries.length,0);await old.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);assert.match(ui.current.nodes.get('#modal-error').textContent,/仅明确未提交/);
+  const locked=structuredClone(snapshot);locked.runtime.activeAccountIds=[job.accountId];locked.runtime.pendingJobIds=[job.id];locked.runtime.pendingMembers=[{jobId:job.id,uid:member.uid}];ui.progress(locked);assert.equal(ui.current.retries.length,0);await old.onclick();assert.equal(ui.calls.filter(call=>call.action==='messageJobAction').length,0);assert.match(ui.current.nodes.get('#modal-error').textContent,/仅明确未提交/);
   const unknown=structuredClone(snapshot);unknown.jobs[0].members[0].mediaResults.push({index:1,assetId:mediaList[1].assetId,status:'uncertain'});ui.progress(unknown);assert.equal(ui.current.retries.length,0);assert.match(ui.row(job.id).textContent,/second\.png · 提交结果未明/);
 });
 
@@ -724,7 +723,7 @@ test('未变化的大任务不重新扫描成员，原生执行锁变化仍刷�
   const large=savedJob({id:'public-cached-large',accountId:'C',status:'waiting'}),blocker=savedJob({id:'public-cached-blocker',accountId:'B',status:'blocked',members:[{uid:'public-uncertain',status:'uncertain'}]}),candidate=savedJob({id:'public-cached-candidate',accountId:'B',status:'paused'}),ui=harness({invoke:async action=>action==='messageTargets'?targets():jobSnapshot([large,blocker,candidate])});
   await ui.open('A');let reads=0;
   const measured={...large,members:Array.from({length:1000},(_,index)=>({uid:'public-counted-'+index,get status(){reads++;return 'waiting';}}))};
-  ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:1,jobs:[measured],removed:[],runtime:{halted:false,activeAccountIds:['B']}});ui.paint();const measuredReads=reads,button=ui.action('start',candidate.id);assert.match(button.textContent,/加入等待队列/);
+  ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:1,jobs:[measured],removed:[],runtime:{halted:false,activeAccountIds:['B'],pendingJobIds:[candidate.id]}});ui.paint();const measuredReads=reads,button=ui.action('start',candidate.id);assert.match(button.textContent,/开始其余对象/);
   ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:2,jobs:[{...blocker,status:'paused',members:[{uid:'public-uncertain',status:'complete',submitted:true}]}],removed:[],runtime:{halted:false,activeAccountIds:[]}});ui.paint();
   assert.equal(reads,measuredReads,'unchanged task members are neither rescanned nor rendered');assert.equal(ui.action('start',candidate.id),button);assert.equal(button.textContent,'开始');
 });
@@ -753,4 +752,10 @@ test('恢复保存直接使用命令最新完整结果，普通进度不替换�
   ui.subscriptions[0]({subscriptionId:ui.subscriptionId,revision:2,jobs:[{...job,title:'Public halted progress'}],removed:[],runtime:{halted:true,activeAccountIds:[]}});ui.paint();
   assert.equal(storage.querySelector('button'),retry);assert.equal(ui.document.activeElement,retry);assert.equal(retry.isConnected,true);
   await retry.onclick();assert.equal(storage.querySelector('button'),null);assert.match(storage.textContent,/存储已恢复/);assert.equal(ui.calls.filter(call=>call.action==='getMessageJobs').length,1,'successful storage recovery already returns the latest full snapshot');assert.equal(ui.action('start').disabled,false);
+});
+
+test('已知文字提交的未明记录禁止标成未提交，不显示可重发入口',async()=>{
+  const original=savedJob({platform:'telegram-z',status:'blocked',mediaList:[],members:[{uid:'menu_-1009007199254740993',status:'uncertain',submitted:null,textReceipt:{messageId:'public-local-text'}}]}),snapshot=jobSnapshot([original]);
+  const ui=harness({invoke:async(action,input)=>action==='messageTargets'?originalTargets(input.accountId):action==='getMessageJobs'?snapshot:{ok:true}});await ui.open('A',{account:{...account('A'),platform:'telegram-z'},accounts:[{...account('A'),platform:'telegram-z'},{...account('B'),platform:'telegram-z'}]});ui.expand(original.id);
+  const markup=ui.current.nodes.get('#message-jobs-list').innerHTML;assert.match(markup,/已有文字确认提交/);assert.match(markup,/<option value="not-submitted" disabled>/);assert.equal(ui.current.retries.length,0);
 });

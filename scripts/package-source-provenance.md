@@ -1,8 +1,10 @@
 # 源码及第三方来源
 
-Flyme 业务源码是依据 Free 2.4.48 静态分析、用户截图与当前平台接口独立编写的 Electron/HTML/CSS/JavaScript 实现，不是恢复出的原厂源码，不宣称完整等价或全部从零原创。程序不加载原厂混淆主进程、原生模块或系统清理 worker。当前要求范围为 WhatsApp 普通版/纯净版、Telegram K/Z 和公共本地功能。
+Flyme 业务源码依据 Free 2.4.48 静态分析、用户截图与当前平台接口编写。Windows 客户端支持 WhatsApp 普通版/纯净版、Telegram K/Z、Signal 与公共本地功能。
 
-- `src/`：本项目编写的客户端、持久化、账号 session 隔离、有限网页桥接、翻译与 AI 服务。平台图标、提示音、部分字典与内嵌图片来自原包静态素材，部分表单和样式参考原包规则；这些素材并非本项目原创。
+- 随包的 Signal 子客户端基于 Signal Desktop 8.35.0，固定提交 `cb584b71326470abb8865bee5dd8c1b4631cbf9c`，采用 AGPL-3.0-only。Flyme 增加了账号隔离、受管窗口及本地翻译对照。随本版安装程序提供的 `Flyme-0.1.49-Signal-source.zip` 含对应源码、本地修改和构建脚本。[上游源码](https://github.com/signalapp/Signal-Desktop/tree/cb584b71326470abb8865bee5dd8c1b4631cbf9c)
+
+- `src/`：本项目编写的客户端、持久化、账号 session 隔离、有限网页桥接、翻译与 AI 服务。平台图标、部分字典与内嵌图片来自原包静态素材，部分表单和样式参考原包规则；这些素材并非本项目原创。
 - Telegram K 文字和媒体任务：依据已有原包静态调用及 [morethanwords/tweb 固定提交 b494470fa4ebbd7bb64fa9378f202944dc8158fd](https://github.com/morethanwords/tweb/tree/b494470fa4ebbd7bb64fa9378f202944dc8158fd) 原生 owner、账号槽位、目标解析、权限/费用、上传与提交合同编写。只调用有限方法；不批准 Telegram Stars 付费，不确定结果不自动重发。
 - Telegram Z 接口识别：借鉴 Free 从当前 `InputText-*` 脚本定位原生接口的方式，在独立 Worker 中用 AST 分析官网声明模块的 getter、选择器和观察者结构，复用官网自身的 ESM 实例；不再使用固定构建 hash 或导出别名表。对象、来信、附言及语音共享识别结果；账号/会话/消息、文档大小、MIME 与完整 Blob 校验保留。不改写网站脚本，不随包复制 Telegram 客户端或源码映射；结构不匹配明确报告，不承诺未来接口任意变化仍兼容。
 - WhatsApp 消息、号码解析和媒体任务依赖有限原生模块合同，网页变化可能使其拒绝。0.1.9 的会话识别同时支持主列表与外侧归档 grid，仍要求唯一可见选中行与标题的原生 JID 一致；不会用联系人显示名称或单独标题构造发送身份。提交 ACK、平台本地列表同步与接收方送达是不同状态。原生接口的认证代次、取消及逐项持久化守卫为本项目实现。

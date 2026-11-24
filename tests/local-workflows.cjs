@@ -262,7 +262,7 @@ async function main() {
 
   phase='settings-and-credentials';
   await page.getByTestId('nav-settings').click();
-  await page.locator('#setting-layout').selectOption('vertical');await page.locator('#setting-message-sound').uncheck();await page.locator('#setting-message-notice').selectOption('off');
+  await page.locator('#setting-layout').selectOption('vertical');await page.locator('#setting-message-sound').uncheck();await page.locator('#setting-message-notice').uncheck();
   await page.locator('#setting-translation-provider').selectOption('custom');await page.locator('#setting-translation-endpoint').fill(endpoint+'/v1');await setServiceModel('translation','fixture-translation');await page.locator('#setting-translation-key').fill('local-fixture-key');
   await page.locator('#setting-ai-provider').selectOption('custom');await page.locator('#setting-ai-endpoint').fill(endpoint+'/v1');await setServiceModel('ai','fixture-ai');await page.locator('#setting-ai-key').fill('local-fixture-key');await saveSettings();
   let saved=await state();assert.equal(saved.settings.layout,'vertical');assert.equal(saved.settings.translation.hasApiKey,true);assert.equal(saved.settings.ai.hasApiKey,true);

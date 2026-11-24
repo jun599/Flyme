@@ -233,7 +233,8 @@ function readContactMetadata() {
 let active=false,allowed=false,observer=null,timer=null,scanTimer=null,style=null,button=null,panel=null,modal=null,popup=null,tagMenu=null,toast=null;
 let presentationActive=true,refreshVisible=false;
 let snapshot=null,revision=0,signature='',currentData=null,closed=false,loading=0;
-const pageToken=crypto.randomUUID(),cache=new Map(),bindings=new Map();
+let pageToken=crypto.randomUUID(),resumePageToken='',resumeChallenge='';
+const cache=new Map(),bindings=new Map();
 const labels={followedMember:'账号',phone:'号码',nickName:'昵称',remarks:'备注',sex:'性别',national:'国家',mail:'邮箱',label:'标签'};
 const originalNameSelector='[data-testid="cell-frame-title"] span[title], [data-testid="conversation-info-header-chat-title"], span[dir="auto"][title]';
 const namespace='data-free-contacts';
@@ -250,8 +251,8 @@ function showMessage(message,error=false) {
 }
 function invoke(action,payload={},expected=contextKey()) {
   scan();if(!active||!snapshot?.ownerId||contextKey()!==expected) return Promise.reject(new Error('联系人或登录账号已变化，操作已取消'));
-  const atRevision=revision,ownerId=snapshot.ownerId,peerId=snapshot.current?.peerId||'';
-  return ipcRenderer.invoke('free:contacts:invoke',{pageToken,revision:atRevision,ownerId,peerId,action,...payload}).then(value=>{if(!active||contextKey()!==expected)throw new Error('联系人或登录账号已变化，界面结果已失效');return value;});
+  const atRevision=revision,atToken=pageToken,ownerId=snapshot.ownerId,peerId=snapshot.current?.peerId||'';
+  return ipcRenderer.invoke('free:contacts:invoke',{pageToken,revision:atRevision,ownerId,peerId,action,...payload}).then(value=>{if(!active||pageToken!==atToken||contextKey()!==expected)throw new Error('联系人或登录账号已变化，界面结果已失效');return value;});
 }
 function reportError(error) {if(active)showMessage(error?.message||'本地联系人操作未完成',true);}
 function receive(value,key=contextKey()) {
@@ -522,6 +523,12 @@ function start() {
   if(active||!allowed||window.top!==window||location.origin!=='https://web.whatsapp.com')return;
   active=true;ipcRenderer.send('free:contacts:ready',{pageToken});style=owned(element('style'));style.textContent=CSS;document.head.append(style);if(presentationActive)resumeMaintenance();else scan();
 }
+ipcRenderer.on('free:contacts:resume',(_event,payload)=>{
+  if(closed||!active||!payload||Object.keys(payload).length!==2||(payload.pageToken!==pageToken&&payload.pageToken!==resumePageToken)||payload.challenge===resumeChallenge||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;
+  resumePageToken=payload.pageToken;resumeChallenge=payload.challenge;
+  pageToken=crypto.randomUUID();revision++;loading++;signature='';
+  ipcRenderer.send('free:contacts:ready',{pageToken,resumeChallenge:payload.challenge});scan();
+});
 ipcRenderer.on('free:chat:config',(_event,payload)=>{allowed=payload?.platform==='whatsapp'&&payload.settings?.readOnlyInspection===false&&['zh-CN','en-US','vi'].includes(payload.settings?.locale);if(allowed){if(guestLabelLocale===null)guestLabelLocale=payload.settings.locale;if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();}else stop();});
 // Host-only presentation state. Switching accounts preserves DOM and drafts;
 // returning to this view revalidates identities before restoring decoration.

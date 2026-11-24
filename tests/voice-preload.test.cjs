@@ -108,6 +108,125 @@ function uiFixture(t,platform='whatsapp',overrides={}) {
   return {...h,sent,invoked,emit,config,timers,tick,click,remountVoice,controls:(row=h.row)=>{const wrapper=row.children[0];return {wrapper,button:wrapper?.children[0],cancel:wrapper?.children[1],output:wrapper?.children[2]};}};
 }
 
+test('TGK已展示手动按钮在新语音元数据恢复后自动处理一次，历史与己方仍不上传',async t=>{
+  const h=uiFixture(t,'telegram-k');let metadata=[];
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};
+  await h.tick();
+  const fresh=h.addVoice(),old=h.addVoice({timestamp:Math.floor(Date.now()/1000)-1000}),self=h.addVoice({self:true});
+  await h.tick();const control=h.controls(fresh.row);assert.ok(control.button);assert.equal(h.invoked.length,0);
+  metadata=[h.message,fresh.message,old.message,self.message].map(message=>({messageId:String(message.mid),self:message.pFlags.out===true,timestamp:message.date}));
+  for(let i=0;i<8;i++)await h.tick();
+  assert.equal(h.controls(fresh.row).wrapper,control.wrapper);assert.match(control.output.textContent,/公开译文/);
+  assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+  assert.equal(h.controls(old.row).output.textContent,'');assert.equal(h.controls(self.row).output.textContent,'');
+  for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+});
+
+test('TGK暂缺元数据时已经手动处理的语音恢复后不重复上传，切会话仍释放旧候选',async t=>{
+  const h=uiFixture(t,'telegram-k');let metadata=[];
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};await h.tick();
+  const fresh=h.addVoice();await h.tick();const running=h.click(h.controls(fresh.row).button);for(let i=0;i<6;i++)await h.tick();await running;
+  metadata=[{messageId:String(fresh.message.mid),self:false,timestamp:fresh.message.date}];
+  for(let i=0;i<6;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+  const delayed=h.addVoice();await h.tick();h.emit('free:chat:config',{...h.config,conversationKey:'telegram-k:99999',configRevision:2});
+  metadata.push({messageId:String(delayed.message.mid),self:false,timestamp:delayed.message.date});for(let i=0;i<6;i++)await h.tick();
+  assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);assert.equal(h.controls(delayed.row).button,undefined);
+});
+
+test('取消导航的chat令牌旋转与两阶段config保留语音结果和历史边界，暂缺新语音只恢复一次',async t=>{
+  for(const nonceFirst of [false,true])await t.test(String(nonceFirst),async t=>{
+    const h=uiFixture(t,'telegram-k');let frontier=42,metadata=[];
+    h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?frontier:null,messages:metadata})};
+    const original={...h.config,pageToken:'public-chat-before'};h.emit('free:chat:config',original);await h.tick();
+    const done=h.addVoice();metadata=[{messageId:String(done.message.mid),self:false,timestamp:done.message.date}];frontier=done.message.mid;
+    for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+    const doneControl=h.controls(done.row),late=h.addVoice();frontier=late.message.mid;await h.tick();const lateControl=h.controls(late.row);
+    h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-challenge'});
+    const nonce={challenge:'public-voice-resumed-challenge'};if(nonceFirst)h.emit('free:voice:challenge',nonce);
+    const resumed={...original,pageToken:'public-chat-after',configRevision:3};
+    h.emit('free:chat:config',{...resumed,configRevision:2,conversationKey:'',conversationType:'unknown'});
+    await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+    h.emit('free:chat:config',resumed);if(!nonceFirst)h.emit('free:voice:challenge',nonce);
+    assert.equal(h.controls(done.row).wrapper,doneControl.wrapper);assert.match(doneControl.output.textContent,/公开译文/);assert.equal(h.controls(late.row).wrapper,lateControl.wrapper);
+    metadata.push({messageId:String(late.message.mid),self:false,timestamp:late.message.date});
+    for(let i=0;i<12;i++)await h.tick();const uploads=h.invoked.filter(value=>value.name==='free:voice:transcribe');
+    assert.equal(uploads.length,2);assert.equal(uploads[1].payload.challenge,nonce.challenge);assert.equal(uploads[1].payload.configRevision,3);
+    assert.equal(h.window[Symbol.for('free.rebuild.voice.v1')].telegramFrontier,42);
+  });
+});
+
+test('双WA同文档恢复等到fresh语音nonce才处理新消息，已取消HTTP迟到结果不复活或自动重试',async t=>{
+  for(const platform of ['whatsapp','whatsapp-pure'])await t.test(platform,async t=>{
+    let finishOld;const h=uiFixture(t,platform,{invoke:()=>new Promise(resolve=>{finishOld=resolve;})});
+    const original={...h.config,pageToken:'public-chat-before'};h.emit('free:chat:config',original);
+    const first=h.addVoice();for(let i=0;i<6;i++)await h.tick();assert.equal(typeof finishOld,'function');
+    const oldOutput=h.controls(first.row).output;
+    h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-challenge'});
+    const resumed={...original,pageToken:'public-chat-after',configRevision:3};h.emit('free:chat:config',{...resumed,configRevision:2,conversationKey:'',conversationType:'unknown'});h.emit('free:chat:config',resumed);
+    finishOld({transcript:'Old late result',text:'Must not reappear'});h.addVoice();for(let i=0;i<6;i++)await h.tick();
+    assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);assert.equal(oldOutput.textContent,'已取消');
+    h.emit('free:voice:challenge',{challenge:'public-fresh-voice-nonce'});for(let i=0;i<6;i++)await h.tick();
+    const uploads=h.invoked.filter(value=>value.name==='free:voice:transcribe');assert.equal(uploads.length,2);assert.equal(uploads[1].payload.challenge,'public-fresh-voice-nonce');
+    assert.equal(h.controls(first.row).output,oldOutput);assert.equal(oldOutput.textContent,'已取消');
+    finishOld({transcript:'New result',text:'New translation'});for(let i=0;i<6;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,2);
+  });
+});
+
+test('恢复会话或翻译策略改变仍清理旧语音状态，错误resume令牌不暂停当前有效会话',async t=>{
+  for(const change of ['peer','policy'])await t.test(change,async t=>{
+    const h=uiFixture(t);const original={...h.config,pageToken:'public-chat-before'};h.emit('free:chat:config',original);
+    h.emit('free:chat:resume',{pageToken:'wrong-old-page-token',challenge:'public-chat-resume-challenge'});
+    const first=h.addVoice();for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+    const wrapper=h.controls(first.row).wrapper;
+    h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-challenge'});h.emit('free:voice:challenge',{challenge:'public-fresh-voice-nonce'});
+    const next={...original,pageToken:'public-chat-after',configRevision:3,...(change==='peer'?{conversationKey:'whatsapp:99999@lid'}:{translation:{...original.translation,to:'en'}})};
+    h.emit('free:chat:config',next);for(let i=0;i<6;i++)await h.tick();assert.equal(wrapper.isConnected,false);assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+  });
+});
+
+test('连续取消导航的同源新challenge保留语音去重，最后chat配置与nonce才恢复，重复challenge无效',async t=>{
+  const h=uiFixture(t),original={...h.config,pageToken:'public-chat-before'};h.emit('free:chat:config',original);
+  const done=h.addVoice();for(let i=0;i<8;i++)await h.tick();const control=h.controls(done.row);
+  h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-first'});
+  h.emit('free:voice:challenge',{challenge:'public-voice-resume-first'});
+  h.emit('free:chat:config',{...original,pageToken:'public-chat-middle',configRevision:2,conversationKey:'',conversationType:'unknown'});
+  h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-last'});
+  const final={...original,pageToken:'public-chat-final',configRevision:4};h.emit('free:chat:config',{...final,configRevision:3,conversationKey:'',conversationType:'unknown'});h.emit('free:chat:config',final);
+  h.addVoice();for(let i=0;i<6;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);
+  h.emit('free:voice:challenge',{challenge:'public-voice-resume-last'});for(let i=0;i<8;i++)await h.tick();
+  assert.equal(h.controls(done.row).wrapper,control.wrapper);assert.match(control.output.textContent,/公开译文/);
+  const uploads=h.invoked.filter(value=>value.name==='free:voice:transcribe');assert.equal(uploads.length,2);assert.equal(uploads[1].payload.challenge,'public-voice-resume-last');assert.equal(uploads[1].payload.configRevision,4);
+  h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-last'});h.addVoice();for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,3);
+  h.emit('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-after-completed'});
+  const after={...final,pageToken:'public-chat-after-final',configRevision:6};h.emit('free:chat:config',after);h.emit('free:voice:challenge',{challenge:'public-voice-after-completed'});
+  assert.equal(h.controls(done.row).wrapper,control.wrapper);
+});
+
+test('main真实stop监听在先注册VoiceBridge之前暂停guest，恢复后新语音可处理且已完成结果保留',async t=>{
+  const {EventEmitter}=require('node:events'),{VoiceBridge}=require('../src/voice-bridge.cjs');
+  const h=uiFixture(t),original={...h.config,pageToken:'public-chat-before'},order=[];
+  h.emit('free:chat:config',original);
+  const ipcMain=new EventEmitter();ipcMain.handle=()=>{};
+  const contents=new EventEmitter();contents.mainFrame={url:'https://web.whatsapp.com/'};contents.isDestroyed=()=>false;contents.isLoadingMainFrame=()=>false;
+  contents.send=(name,payload)=>{order.push(name);h.emit(name,payload);};
+  const record={id:'public-account',view:{webContents:contents}},views=new Map([[record.id,record]]);
+  const bridge=new VoiceBridge({ipcMain,views,getAccount:()=>({id:record.id,platform:'whatsapp'}),getSelectedId:()=>record.id,getConfig:()=>({enabled:true}),getTranslation:()=>original.translation});
+  t.after(()=>bridge.close());bridge.register(record);contents.emit('dom-ready');
+  const main=fs.readFileSync(require.resolve('../src/main.cjs'),'utf8');
+  const registration=main.split('\n').find(line=>line.includes("'did-stop-loading'")&&line.includes('chatBridge?.resumeNavigation(record)'));
+  assert.ok(registration,'execute the production main listener registration');
+  const chatBridge={resumeNavigation(){
+    contents.send('free:chat:resume',{pageToken:original.pageToken,challenge:'public-chat-resume-challenge'});
+    setImmediate(()=>{const restored={...original,pageToken:'public-chat-restored',configRevision:3};h.emit('free:chat:config',{...restored,configRevision:2,conversationKey:'',conversationType:'unknown'});h.emit('free:chat:config',restored);});
+  }};
+  vm.runInNewContext(registration,{contents,chatBridge,record});
+  const done=h.addVoice();for(let i=0;i<8;i++)await h.tick();assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,1);const control=h.controls(done.row);
+  order.length=0;contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});contents.emit('did-stop-loading');await new Promise(setImmediate);
+  h.addVoice();for(let i=0;i<8;i++)await h.tick();
+  assert.equal(h.invoked.filter(value=>value.name==='free:voice:transcribe').length,2,'recovery must not wait forever for an already-issued voice nonce');
+  assert.deepEqual(order,['free:chat:resume','free:voice:challenge']);assert.equal(h.controls(done.row).wrapper,control.wrapper);assert.match(control.output.textContent,/公开译文/);
+});
+
 test('隔离preload只有可信逐消息点击可触发native→HTTP桥，contextOnly true→false纯字号/颜色变更保留完成节点',async t=>{
   const h=uiFixture(t);h.emit('free:chat:config',{...h.config,contextOnly:true});const control=h.controls();assert.ok(control.button);assert.equal(h.calls.length,0);assert.equal(h.invoked.length,0);
   await h.click(control.button,false);assert.equal(h.invoked.length,0);assert.equal(h.calls.length,0);

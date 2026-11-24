@@ -7,7 +7,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
-const base = path.join(root, 'output/switch-message-performance/run-yVJwA9/native-staged-send');
+const base = path.join(root, 'output/native-staged-send');
 const preparationFile = path.join(base, 'prepared.json');
 const platforms = ['whatsapp', 'whatsapp-pure', 'telegram-k', 'telegram-z'];
 const scope = 'Actual production main/Bridge/preload/renderer with authored WA/TG documents and a loopback OpenAI-format service. No original Free, real profile, remote service or real platform send.';
@@ -18,7 +18,7 @@ function sourceFiles(directory) {
     return entry.isDirectory() ? sourceFiles(file) : [path.relative(root, file).replaceAll('\\', '/')];
   });
 }
-const tracked = [...sourceFiles(path.join(root, 'src')), 'package.json', 'runtime/electron.exe', 'runtime/resources/app/index.cjs', 'runtime/resources/app/package.json', 'tests/native-staged-send.cjs', 'tests/fixtures/native-staged-send.cjs', 'tests/fixtures/wa-current.html', 'tests/fixtures/chat-page.html'].sort();
+const tracked = [...sourceFiles(path.join(root, 'src')), 'package.json', 'runtime/electron.exe', 'runtime/resources/app/index.cjs', 'runtime/resources/app/package.json', 'tests/native-staged-send.cjs', 'tests/fixtures/native-staged-send.cjs', 'tests/fixtures/wa-current.html', 'tests/fixtures/chat-page.html', 'tests/fixtures/telegram-context-native.mjs'].sort();
 const identities = () => Object.fromEntries(tracked.map(file => [file, hash(fs.readFileSync(path.join(root, file)))]));
 fs.mkdirSync(base, { recursive: true });
 if (!process.argv.includes('--run')) {
@@ -31,6 +31,7 @@ const prepared = JSON.parse(fs.readFileSync(preparationFile, 'utf8'));
 assert.deepEqual(identities(), prepared.sourceBefore, 'Sources changed after preparation; prepare again before any UI launch');
 assert.deepEqual(prepared.platforms, platforms);
 const fixtureHTML = require('./fixtures/native-staged-send.cjs');
+const nativeModuleFixture = fs.readFileSync(path.join(__dirname,'fixtures/telegram-context-native.mjs'),'utf8');
 let pw;
 try { pw = require('playwright'); }
 catch { pw = require(process.env.FREE_PLAYWRIGHT_PATH || 'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'); }
@@ -70,6 +71,11 @@ const snapshot = () => guest.evaluate(() => nativeStageFixture.snapshot());
 const editor = () => guest.locator('[contenteditable="true"]').first();
 const sendButton = () => guest.locator('#main footer button[aria-label="发送"], .chat-input .btn-send.send, .middle-column-footer .send.Button').first();
 async function trigger(kind) { if (kind === 'enter') await editor().press('Enter'); else await sendButton().click(); }
+async function editReadyDraft(text) {
+  await editor().focus(); await editor().press('Control+A'); await guest.keyboard.insertText(text);
+  assert.equal((await snapshot()).draft, text);
+  assert.equal(await guest.locator('[data-free-composer-status]').textContent(), '译文已填入，再按 Enter 发送', 'Trusted edit must retain the ready draft transaction');
+}
 async function noModal() {
   assert.equal(await desktop.getByTestId('chat-confirm-dialog').count(), 0, 'No send confirmation dialog');
   assert.equal(await desktop.locator('#modal').evaluate(node => node.open), false, 'No active modal');
@@ -82,6 +88,8 @@ async function ready(original) {
   assert.equal(event.automatic, false);
   await until(async () => (await snapshot()).draft === event.text, 'actual native translated draft');
   await noModal();
+  assert.equal(await guest.locator('[data-free-composer-status]').textContent(), '译文已填入，再按 Enter 发送');
+  assert.doesNotMatch(await desktop.locator('#toast').textContent(), /正在翻译，原文已保留|译文已填入原网页，再按 Enter 发送/);
   return event;
 }
 function release() { const pending = held; held = []; for (const respond of pending) respond(); }
@@ -92,6 +100,16 @@ async function heldStart(original) {
   await editor().fill(original);
   await trigger('enter');
   await until(() => report.requests.length === before + 1, 'one held loopback request');
+  const status = guest.locator('[data-free-composer-status]');
+  await status.waitFor({state:'visible'});
+  assert.equal(await status.textContent(), '正在翻译，原文已保留…');
+  assert.equal((await snapshot()).draft, original);
+  const bounds = await guest.evaluate(() => {
+    const status = document.querySelector('[data-free-composer-status]'), editor = document.querySelector('[contenteditable="true"]');
+    const a = status.getBoundingClientRect(), b = editor.getBoundingClientRect();
+    return {outside:a.bottom <= b.top || a.top >= b.bottom,insideEditor:editor.contains(status),pointerEvents:getComputedStyle(status).pointerEvents,editorFocused:document.activeElement===editor};
+  });
+  assert.deepEqual(bounds,{outside:true,insideEditor:false,pointerEvents:'none',editorFocused:true});
   return before;
 }
 async function focusGuest(accountId, platform) {
@@ -234,25 +252,30 @@ async function releaseNativeFault(restore = false) {
       const modal = document.querySelector('#modal');
       new MutationObserver(() => { if (modal.open) window.__nativeStageModals.push({ testId: modal.dataset.testid || '', at: performance.now() }); }).observe(modal, { attributes: true, childList: true, subtree: true });
     });
-    await app.context().route('**/*', route => {
-      const request = route.request(), url = new URL(request.url());
-      if (['file:', 'data:', 'blob:', 'about:'].includes(url.protocol)) return route.continue();
-      if (request.resourceType() === 'document' && request.method() === 'GET' && ['https://web.whatsapp.com', 'https://web.telegram.org'].includes(url.origin)) {
-        const platform = url.origin === 'https://web.whatsapp.com' ? 'whatsapp' : url.searchParams.get('platform');
-        assert.ok(platforms.includes(platform));
-        return route.fulfill({ status: 200, contentType: 'text/html;charset=utf-8', body: fixtureHTML(platform) });
-      }
-      report.blocked.push({ origin: url.origin, type: request.resourceType() });
-      return route.abort('blockedbyclient');
-    });
     await desktop.evaluate(endpoint => free.invoke('saveSettings', { confirmSend: true, clientCloseType: 2, doubleInput: false, historyTranslation: false, messageSound: false, messageNotice: 'off', tgChinese: false, translation: { provider: 'openai', endpoint, model: 'public-native-stage', apiKey: 'public-isolated-native-test' } }), 'http://127.0.0.1:' + server.address().port + '/v1');
     const accounts = [];
     for (const platform of platforms) {
       mode = 'normal';
       const beforePages = new Set(app.context().pages());
-      const url = platform.startsWith('whatsapp') ? 'https://web.whatsapp.com/' : 'https://web.telegram.org/' + (platform === 'telegram-k' ? 'k' : 'z') + '?platform=' + platform;
-      await desktop.evaluate(({ platform, url }) => free.invoke('saveAccount', { platform, url, name: 'Public native ' + platform, translation: { incoming: false, outgoing: true, to: 'zh', outgoingTo: 'en', prohibitChinese: true, group: false } }), { platform, url });
+      const url = platform.startsWith('whatsapp') ? 'https://web.whatsapp.com/' : 'https://web.telegram.org/' + (platform === 'telegram-k' ? 'k' : 'a') + '/?platform=' + platform;
+      await desktop.evaluate(({ platform, url }) => free.invoke('saveAccount', { platform, url, isOff:true, name: 'Public native ' + platform, translation: { incoming: false, outgoing: true, to: 'zh', outgoingTo: 'en', prohibitChinese: true, group: false } }), { platform, url });
       const accountId = (await state()).selectedId;
+      // Install the same explicit per-session protocol used by the existing
+      // TG caption acceptance before any account document is opened.
+      await app.evaluate(({session},{id,url,html,module}) => {
+        const ses=session.fromPartition('persist:free-rebuild-'+id),documentURL=new URL(url);
+        const requests=globalThis.__publicNativeStageProtocol ||= [];
+        ses.protocol.handle('https',request => {
+          try {
+          const target=new URL(request.url); requests.push({origin:target.origin,path:target.pathname});
+          if(target.origin===documentURL.origin&&target.pathname===documentURL.pathname)return new Response(html,{headers:{'content-type':'text/html;charset=utf-8'}});
+          if(target.origin==='https://web.telegram.org'&&target.pathname==='/a/assets/index-NeLJdjHU.js')return new Response('export {};',{headers:{'content-type':'text/javascript'}});
+          if(target.origin==='https://web.telegram.org'&&target.pathname==='/a/assets/InputText-uDC29-rO.js')return new Response(module,{headers:{'content-type':'text/javascript'}});
+          return new Response('Public test route denied',{status:404});
+          } catch(error) {requests.push({error:String(error.stack)});throw error;}
+        });
+      },{id:accountId,url,html:fixtureHTML(platform),module:nativeModuleFixture});
+      await desktop.evaluate(id=>free.invoke('resumeAccount',{id}),accountId);
       accounts.push({ id: accountId, platform });
       await desktop.getByTestId('nav-workspace').click();
       guest = await until(() => app.context().pages().find(value => !beforePages.has(value) && !value.isClosed()), 'new production guest');
@@ -270,7 +293,7 @@ async function releaseNativeFault(restore = false) {
         assert.equal(report.requests.length, before + 1);
         assert.deepEqual((await snapshot()).sent, start.sent);
         const expected = kind === 'click' ? 'User edited public ' + platform + ' translation' : event.text;
-        if (kind === 'click') await editor().fill(expected);
+        if (kind === 'click') await editReadyDraft(expected);
         await trigger(kind);
         await until(async () => (await snapshot()).sent.length === start.sent.length + 1, 'second gesture submits once');
         await wait(100);
@@ -310,6 +333,30 @@ async function releaseNativeFault(restore = false) {
       assert.equal((await snapshot()).draft, 'Changed public draft while translating');
       assert.equal((await snapshot()).sent.length, sent);
       pass(platform + '-source-edit-invalidates-held-translation-and-late-service-response-cannot-overwrite');
+      const rejectedOriginal = '公开 ' + platform + ' 原生编辑拒绝';
+      const rejectedStart = await snapshot(), rejectedOffset = (await events()).length;
+      await editor().fill(rejectedOriginal);
+      await guest.evaluate(() => {
+        const editor = document.querySelector('[contenteditable="true"]');
+        window.publicRejectedStageInputs = 0;
+        const reject = event => {
+          if (event.target !== editor || !event.isTrusted || event.inputType !== 'insertText') return;
+          document.removeEventListener('beforeinput', reject, true);
+          window.publicRejectedStageInputs++; event.preventDefault();
+        };
+        document.addEventListener('beforeinput', reject, true);
+      });
+      await trigger('enter');
+      const failure = await until(async () => (await events()).slice(rejectedOffset).find(value => value.original === rejectedOriginal && value.stage === 'error'), 'native editor failure must reach host');
+      assert.match(failure.error, /网页输入框未接受译文/);
+      assert.equal(await guest.evaluate(() => window.publicRejectedStageInputs), 1);
+      assert.equal((await snapshot()).draft, rejectedOriginal); assert.deepEqual((await snapshot()).sent, rejectedStart.sent);
+      await until(() => guest.locator('[data-free-composer-status]').count().then(count => count === 0), 'failed stage clears loading');
+      assert.equal((await events()).slice(rejectedOffset).some(value => value.original === rejectedOriginal && ['cancelled','cancel-failed'].includes(value.stage)), false, 'internal edit failure must not cancel away the error');
+      await trigger('enter'); await ready(rejectedOriginal);
+      assert.deepEqual((await snapshot()).sent, rejectedStart.sent, 'retry only fills the draft');
+      await editReadyDraft('Public next draft after rejected edit'); await guest.locator('header').click(); await cancellation(rejectedOriginal);
+      pass(platform + '-native-beforeinput-rejection-preserves-original-reports-error-and-explicit-retry-fills-without-send');
     }
 
     // Remaining protocol transitions use the final TG Z guest; the four real
@@ -317,7 +364,7 @@ async function releaseNativeFault(restore = false) {
     mode = 'normal';
     let original = '公开 编辑译文后取消', start = await snapshot();
     await editor().fill(original); await trigger('enter'); await ready(original);
-    await editor().fill('Public user edited translation retained');
+    await editReadyDraft('Public user edited translation retained');
     await guest.locator('header').click(); await cancellation(original);
     assert.equal((await snapshot()).draft, 'Public user edited translation retained');
     assert.deepEqual((await snapshot()).sent, start.sent);
@@ -325,8 +372,9 @@ async function releaseNativeFault(restore = false) {
 
     original = '公开 第二步原生发送失败';
     await editor().fill(original); await trigger('enter'); await ready(original);
-    await editor().fill('Public edited draft retained on native failure');
+    await editReadyDraft('Public edited draft retained on native failure');
     await sendButton().waitFor();
+    report.nativeSendFailureBeforeRemoval = { snapshot:await snapshot(), events:(await events()).filter(value=>value.original===original) };
     await guest.evaluate(() => nativeStageFixture.removeSend());
     const failureApi = report.requests.length;
     await trigger('enter');
@@ -344,7 +392,7 @@ async function releaseNativeFault(restore = false) {
     await until(async () => /汉字/.test(await desktop.locator('#chat-status').textContent()), 'second-step Han guard');
     assert.equal((await snapshot()).draft, '公开仍含汉字');
     assert.deepEqual((await snapshot()).sent, start.sent);
-    await editor().fill('Public repaired English'); await trigger('enter');
+    await editReadyDraft('Public repaired English'); await trigger('enter');
     await until(async () => (await snapshot()).sent.length === start.sent.length + 1, 'trusted repair submits current text');
     assert.equal(report.requests.length, hanApi);
     pass('second-step-Han-guard-and-edited-recovery-without-extra-API');
@@ -437,6 +485,21 @@ async function releaseNativeFault(restore = false) {
     assert.equal((await snapshot()).draft, original, 'Returning to the prior account retains its own original draft');
     assert.deepEqual((await snapshot()).sent, start.sent);
     pass('returning-to-previous-account-after-held-request-cancellation-retains-its-own-draft');
+    await installNativeFault('stageTimeoutFault', finalGuest.id, 'Hold one real native insertText past the unchanged production 8-second command deadline.');
+    original = '公开 回填超时原文保留'; mode = 'normal'; start = await snapshot();
+    const timeoutOffset = (await events()).length;
+    await editor().fill(original); await trigger('enter');
+    await until(() => app.evaluate(() => globalThis.__nativeStageFault.delayedCalls === 1), 'native edit held for timeout');
+    assert.equal(await guest.locator('[data-free-composer-status]').textContent(), '翻译完成，正在填入输入框…');
+    const timeoutFailure = await until(async () => (await events()).slice(timeoutOffset).find(value => value.original === original && value.stage === 'error'), 'production stage timeout', 12000);
+    assert.match(timeoutFailure.error, /网页没有确认操作结果/);
+    await releaseNativeFault();
+    await until(() => app.evaluate(() => globalThis.__nativeStageFault.settledCalls >= 1), 'late native edit settled after timeout');
+    await until(() => guest.locator('[data-free-composer-status]').count().then(count => count === 0), 'timeout loading removed');
+    await cancellation(original);
+    assert.equal((await snapshot()).draft, original); assert.deepEqual((await snapshot()).sent, start.sent);
+    await releaseNativeFault(true);
+    pass('production-eight-second-stage-timeout-is-reported-and-late-native-edit-cannot-write-or-send');
     await installNativeFault('nativeWriteFault', finalGuest.id, 'One delayed real insertText on the final isolated TG Z guest; no fake result.');
     original = '公开 原生回填挂起期间编辑'; mode = 'normal';
     start = await snapshot();
@@ -504,6 +567,11 @@ async function releaseNativeFault(restore = false) {
     report.passed = true;
   } catch (error) {
     report.error = error.stack;
+    report.publicEventsAtFailure = await events().catch(() => []);
+    report.publicSnapshotAtFailure = await snapshot().catch(() => null);
+    report.publicProtocolRequests = await app.evaluate(() => globalThis.__publicNativeStageProtocol || []).catch(() => []);
+    report.publicHostStatus = await desktop.evaluate(() => currentView.chatStatus).catch(() => null);
+    if (guest && !guest.isClosed()) report.publicFixtureAtFailure = await guest.evaluate(() => ({url:location.href,title:document.title,fixturePresent:!!window.fixture,nativeStagePresent:!!window.nativeStageFixture,body:document.body?.textContent?.slice(0,400)})).catch(() => null);
     process.exitCode = 1;
   } finally {
     release();

@@ -15,18 +15,59 @@ test('星标原生reader按每条remote读取，拒绝非星标/缺方向/错误
 test('重复标识对应冲突来源时拒绝整批星标元数据，不把DOM名称当身份',()=>{
   const h=readerHarness([row('REUSED','15550000001@lid'),row('REUSED','15550000002@lid')]);assert.deepEqual(h.read(),[]);
 });
+test('普通历史不触发收藏布局查询；收藏候选仍每次读取原生标记和可见性',()=>{
+  let layouts=0;const rows=Array.from({length:240},(_,index)=>row('HISTORY-'+index,'15550000001@lid',false));
+  for(const item of rows)item.getClientRects=()=>{layouts++;return[{}];};
+  const h=readerHarness(rows);assert.deepEqual(h.read(),[]);assert.equal(layouts,0);
+  rows[12].model.__x_star=true;assert.equal(h.read().length,1);assert.equal(layouts,1);
+  rows[12].getClientRects=()=>{layouts++;return[];};assert.deepEqual(h.read(),[]);assert.equal(layouts,2);
+  rows[12].model.__x_star=false;assert.deepEqual(h.read(),[]);assert.equal(layouts,2);
+});
 function starredGuest(){
   const a=row('STAR-A','15550000001@lid');let text='Public starred message';
-  const element={isConnected:true,getClientRects:()=>[{}],closest:selector=>selector.includes('[data-id]')?a:null,contains:()=>false,compareDocumentPosition:()=>0,cloneNode:()=>({textContent:text,querySelectorAll:()=>[]})};
-  a.querySelectorAll=()=>[element];
+  const element={nodeType:1,isConnected:true,getClientRects:()=>[{}],closest:selector=>selector.includes('[data-id]')?a:null,contains:()=>false,compareDocumentPosition:()=>0,cloneNode:()=>({textContent:text,querySelectorAll:()=>[]})};
+  Object.assign(a,{nodeType:1,matches:selector=>selector==='[data-id][data-testid]',closest:selector=>selector.includes('[data-id]')?a:null,contains:other=>other===element});
+  a.querySelectorAll=selector=>selector==='[data-id][data-testid]'?[]:[element];
   const page=vm.createContext({document:{querySelectorAll:selector=>selector==='[data-id][data-testid]'?[a]:[]},location:{origin:'https://web.whatsapp.com'}});
   const requests=[],pending=[],sent=[],shown=[],ipcCallbacks=new Map();
   const document={readyState:'loading',addEventListener(){},querySelectorAll:selector=>selector==='[data-id][data-testid]'?[a]:[]};
   const ipcRenderer={on:(name,fn)=>ipcCallbacks.set(name,fn),send:(channel,payload)=>sent.push({channel,payload}),invoke:(channel,payload)=>{requests.push({channel,payload});return new Promise((resolve,reject)=>pending.push(Object.assign(resolve,{reject})));}};
   const ctx=vm.createContext({document,Node:{DOCUMENT_POSITION_FOLLOWING:4},window:{addEventListener(){}},location:{href:'https://web.whatsapp.com/',origin:'https://web.whatsapp.com'},crypto:{randomUUID:()=> 'starred-guest-page'},setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},console,require:name=>{assert.equal(name,'electron');return{ipcRenderer,contextBridge:{executeInMainWorld({func}){return vm.runInContext('('+func.toString()+')()',page);}}};},shown});
   vm.runInContext(source,ctx);vm.runInContext("config={platform:'whatsapp',settings:{readOnlyInspection:false,historyTranslation:false},translation:{incoming:true,outgoing:true},conversationKey:'',configRevision:1};adapterName='whatsapp';adapter=adapters.whatsapp;status=()=>{};renderDoubleInput=()=>{};publishWhatsAppUnread=()=>{};checkPending=()=>{};showTranslation=(element,record)=>{if(record.fixtureRendered===record.result&&record.node?.isConnected)return;record.fixtureRendered=record.result;record.node={isConnected:true,remove(){this.isConnected=false;}};shown.push(record.result);};",ctx);
-  return{a,element,requests,pending,sent,shown,run:code=>vm.runInContext(code,ctx),scan:()=>vm.runInContext('scan()',ctx)};
+  ctx.fixtureRow=a;ctx.fixtureElement=element;
+  return{a,element,requests,pending,sent,shown,setText:value=>{text=value;},run:code=>vm.runInContext(code,ctx),scan:(incremental=false)=>vm.runInContext('scan('+incremental+')',ctx)};
 }
+
+test('稳定收藏不使空dirty扫描全读正文，收藏行改文仍通过作用域读取',()=>{
+  const h=starredGuest();h.scan();
+  h.run('const originalBody=whatsappMessageContent;let bodyReads=0;whatsappMessageContent=element=>{bodyReads++;return originalBody(element);};');
+  h.scan(true);assert.equal(h.run('bodyReads'),0);assert.equal(h.requests.length,1);
+  h.setText('Changed public starred body');h.run('dirtyMessageScopes.add(fixtureRow)');h.scan(true);
+  assert.equal(h.run('bodyReads'),1);assert.equal(h.requests.length,2);assert.equal(h.requests[1].payload.text,'Changed public starred body');
+});
+
+test('无DOM事件的增星取消星仍重新发现；先由独立身份读取发现变化也不能丢掉扫描标记',async()=>{
+  const h=starredGuest();h.a.model.__x_star=false;h.scan();assert.equal(h.requests.length,0);
+  h.a.model.__x_star=true;h.run('refreshContext()');h.scan(true);
+  assert.equal(h.requests.length,1);assert.equal(h.run('scannedMessageElements.length'),1);
+  h.a.model.__x_star=false;h.scan(true);assert.equal(h.run('scannedMessageElements.length'),0);assert.equal(h.run('whatsappStarredDirections.size'),0);
+  h.pending[0]({text:'Unstarred stale result'});await new Promise(setImmediate);h.scan(true);assert.deepEqual(h.shown,[]);assert.equal(h.requests.length,1);
+  h.a.model.__x_star=true;h.scan(true);assert.equal(h.run('scannedMessageElements.length'),1);assert.equal(h.requests.length,2,'Explicitly starring again re-evaluates the newly eligible message');
+  h.scan(true);assert.equal(h.requests.length,2,'The new eligibility is requested once');
+});
+
+test('增量扫描也重新验证原生收藏来源和方向，同一DOM短id不能显示旧结果',async()=>{
+  for(const change of ['remote','direction']){
+    const h=starredGuest();h.scan();
+    if(change==='remote')h.a.model.__x_id.remote._serialized='15550000002@lid';else h.a.model.__x_id.fromMe=true;
+    h.pending[0]({text:'Late stale identity'});await new Promise(setImmediate);h.scan(true);
+    assert.deepEqual(h.shown,[]);assert.equal(h.requests.length,2);
+    assert.equal(h.requests[1].payload.sourceConversationId,change==='remote'?'15550000002@lid':'15550000001@lid');
+    assert.equal(h.requests[1].payload.direction,change==='direction'?'self':'incoming');
+    h.pending[1]({text:'Revalidated identity'});await new Promise(setImmediate);h.scan(true);
+    assert.deepEqual(h.shown,['Revalidated identity']);
+  }
+});
 
 test('无聊天输入框的星标页使用生产scan/pump发来源只读请求；移除行后的迟到结果不显示',async()=>{
   const {element,requests,pending,sent,shown,scan}=starredGuest();scan();

@@ -12,6 +12,20 @@ function fixture(){
 }
 const deferred=()=>{let resolve;const promise=new Promise(value=>resolve=value);return{promise,resolve};};
 
+test('Telegram A媒体草稿按同平台账号分配，原生长负chatId按字符串绑定当前attempt',async()=>{
+  const h=fixture();h.accounts.set('za',{id:'za',platform:'telegram-z'});h.accounts.set('zb',{id:'zb',platform:'telegram-z'});
+  const draft=h.bridge.open({accountId:'za'});await h.bridge.add({draftId:draft.draftId});
+  const refs=h.bridge.prepare({mediaDraftId:draft.draftId},{accountId:'zb'}).mediaList;
+  assert.throws(()=>h.bridge.prepare({mediaDraftId:draft.draftId},{accountId:'t'}),/不匹配/);
+  const member={uid:'menu_-10012345678901234567',attemptId:'public-telegram-a-attempt',status:'sending'},job={id:'public-a-job',accountId:'zb',platform:'telegram-z',ownerId:'123',status:'waitSending',members:[member],mediaList:refs};h.jobs.push(job);
+  const input={jobId:job.id,accountId:job.accountId,ownerId:job.ownerId,uid:member.uid,attemptId:member.attemptId,mediaList:refs,mediaResults:[]};
+  const iterator=h.bridge.submissionChunks(input),first=await iterator.next();assert.equal(first.value.kind,'start');assert.equal(first.value.index,0);
+  const body=await iterator.next();assert.equal(body.value.kind,'chunk');assert.deepEqual(body.value.chunk,PNG);
+  assert.equal((await iterator.next()).value.kind,'finish');assert.equal((await iterator.next()).done,true);
+  const stale=h.bridge.submissionChunks(input);await stale.next();member.attemptId='public-new-attempt';await assert.rejects(stale.next(),/意图已变化/);
+  assert.deepEqual(fs.readFileSync(h.source),PNG);
+});
+
 test('媒体导入仅使用原生选择器路径；DTO只有活动草稿预览，没有原始路径或字节',async()=>{
   const h=fixture(),draft=h.bridge.open({accountId:'a',path:'Z:/must-not-open.png'}),next=await h.bridge.add({draftId:draft.draftId,path:'Z:/must-not-open.png'}),item=next.mediaList[0];
   assert.equal(item.available,true);assert.equal(item.previewable,true);assert.notEqual(item.id,item.assetId);assert.match(item.previewUrl,new RegExp('^free-task-media://preview/'+draft.draftId+'/'));

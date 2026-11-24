@@ -1,6 +1,6 @@
 # Flyme
 
-Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.42**。支持 WhatsApp 普通版／纯净版、Telegram K／Z，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
+Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.51**。支持 WhatsApp 普通版／纯净版、Telegram K、Telegram A（原 Z）和 Signal，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
 
 保留独立账号 session、自动翻译、原生输入框两步发送、独立翻译工具、消息级翻译／重试、联系人备注和本地群发任务。不搭建本软件配套后台，不包含原厂激活、计费、云同步或云更新。项目依据静态行为和功能规格重建，不是恢复出的原厂源码，也不宣称完整等价。
 
@@ -33,7 +33,7 @@ npm run test:voice-settings
 
 默认 `npm test` 保留三语 206 键、固定聊天 UI 文案及交互功能断言，使用已审查的纯文案 fixture；不需要原安装包或分析目录。
 
-`npm run test:original-evidence` 单独核对桌面字典源文件、聊天字面量源文件的 SHA-256，以及提示音与原包 WAV 的逐字节一致性。这三项是本地来源检查，不属于默认功能套件；仓库不附原包 JS、BIN、媒体或证据目录。
+`npm run test:original-evidence` 可核对桌面字典和聊天字面量的来源文件 SHA-256。运行这两项检查需要本地原包证据。
 
 需自行提供已有的本地证据，目录下包含相应的 `app/dist/` 文件。默认查找仓库的 `evidence/`，也可显式指定：
 
@@ -42,9 +42,11 @@ $env:FREE_ORIGINAL_EVIDENCE_DIR = 'C:\local-original-evidence'
 npm run test:original-evidence
 ```
 
-证据缺失或哈希不符会明确失败，检查不会下载或执行原包。`test:fixes` 的音频检查仍验证实际播放和非零信号；原包字节身份由上述可选命令另行核对。
+证据缺失或哈希不符时，检查会报告失败。
 
 ## Windows 打包
+
+先按 [Signal 构建说明](integrations/signal/SOURCE.md) 准备定制客户端和窗口助手，完成运行时登记，再将 `FREE_SIGNAL_DISTRIBUTION` 设置为配套的 `win-unpacked` 目录。
 
 ```powershell
 npm run package -- release/Flyme-portable
@@ -55,6 +57,8 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 安装器构建还需要 NSIS 免安装编译器，可用 `FREE_NSIS_MAKENSIS` 指定其路径。生成器拒绝覆盖已有输出目录。打包仅包含运行所需源码、依赖和发行文件，不能包含真实账号数据、登录态、密钥或原包分析材料。
 
 ## 本次更新
+
+0.1.51 修复 WhatsApp 禁发汉字。配置就绪前发送操作保留草稿，常规和备用输入框均在回车或点击发送时检查待发正文。
 
 0.1.42 同步已构建安装包的 101 份业务源码，包含密集群未读统计、消息扫描及后台维护优化，清缓存修复，以及草稿校验职责调整。页面维护和无关工具操作不再误取消发送确认；设置导航与普通弹窗不等待旧取消回执。实际发送和回填继续校验账号、会话及草稿，禁止中文逻辑保留。源码通过 2750 项单元、32 项桌面及 28 项聊天隔离检查，打包另通过版本、依赖、项目外载荷和安装文件安全检查；未宣称真实平台和长期账号负载均已验收。详见[0.1.42 交付说明](docs/installer-0.1.42-status.md)、[草稿职责检查表](docs/draft-validation-audit-20261115.md)、[密集群优化及限制](docs/dense-groups-optimization-20261115.md)。
 
@@ -90,7 +94,7 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 源码范围
 
-`src/` 为101份业务源码，与本地0.1.42交付版本一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
+`src/` 为111份业务源码，与 0.1.51 安装载荷逐文件一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
 
 真实 data、登录目录、密钥、原安装包和分析捕获、构建产物、本机现场诊断脚本及真实服务器部署配置不在本仓库。部分历史文档中的 output/release/evidence 链接仅是本地证据索引，对应材料不随源码上传。
 

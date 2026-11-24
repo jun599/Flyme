@@ -1,10 +1,10 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require.resolve('../src/chat-preload.cjs'),'utf8');
-const begin=source.indexOf('function readWhatsAppIdentityInMainWorld()'),end=source.indexOf('\nfunction whatsappModelIdentity()',begin);
+const begin=source.indexOf('function readWhatsAppIdentityInMainWorld('),end=source.indexOf('\nfunction whatsappModelIdentity(',begin);
 assert.ok(begin>=0&&end>begin);
 const reader=source.slice(begin,end),plain=value=>JSON.parse(JSON.stringify(value));
-const policyBegin=source.indexOf('function whatsappMessageSourceId('),policyEnd=source.indexOf('\nfunction detectContext()',policyBegin),policyReader=source.slice(policyBegin,policyEnd);
+const policyBegin=source.indexOf('function whatsappMessageSourceId('),policyEnd=source.indexOf('\nfunction detectContext(',policyBegin),policyReader=source.slice(policyBegin,policyEnd);
 assert.ok(policyBegin>0&&policyEnd>policyBegin);
 const sourceId=(metadata,conversationTypes={},bound)=>vm.runInNewContext(policyReader+'\nwhatsappMessageSourceId(metadata,bound)',{metadata,bound,config:{conversationTypes}});
 
@@ -60,13 +60,99 @@ function fixture({archived=false,model=chat(),selected=true}={}){
   if(selected)(archived?archive:pane).append(row);
   const all=()=>{const values=[];function walk(node){values.push(node);for(const child of node.children)walk(child);}walk(body);return values;};
   const document={querySelectorAll:selector=>all().filter(node=>matches(node,selector))};
-  return {body,pane,archive,main,header,messages,row,model,document,read:()=>plain(vm.runInNewContext(reader+'\nreadWhatsAppIdentityInMainWorld()',{document}))};
+  return {body,pane,archive,main,header,messages,row,model,document,read:(contextOnly=false)=>plain(vm.runInNewContext(reader+'\nreadWhatsAppIdentityInMainWorld(contextOnly)',{document,contextOnly}))};
 }
 function matched(h,id='12345@lid',type='private'){
   const result=h.read();assert.equal(result.state,'matched');assert.equal(result.id,id);assert.equal(result.type,type);
   assert.deepEqual(result.collection,{state:'ready',noEarlier:true,ids:[]});return result;
 }
 function refused(h){const result=h.read();assert.notEqual(result.state,'matched');assert.equal(result.id,undefined);return result;}
+
+function bindComposer(h,model=h.model){
+  const editor=h.document.querySelectorAll('#main footer [contenteditable="true"]')[0];bind(editor,model);return editor;
+}
+test('归档侧栏移出grid、卸载或隐藏时，当前标题与编辑器原生身份一致仍可发送',()=>{
+  for(const mode of ['outside-grid','unmounted','hidden']){
+    const h=fixture({archived:true});bindComposer(h);
+    if(mode==='outside-grid')delete h.archive.attributes.role;
+    if(mode==='unmounted'){h.archive.children=[];h.row.parentElement=null;}
+    if(mode==='hidden')h.archive.attributes.hidden='';
+    matched(h);assert.equal(h.read(true).id,'12345@lid',mode);
+  }
+});
+test('编辑器原生对象与标题冲突不能被一致的侧栏掩盖；恢复只使用当前对象',()=>{
+  const h=fixture({archived:true});bindComposer(h,chat('99999'));
+  assert.equal(h.read(true).state,'conflict');refused(h);
+  bindComposer(h);matched(h);
+  const next=chat('67890');bind(h.header,next);bind(h.row,next);
+  assert.equal(h.read(true).state,'conflict');bindComposer(h,next);matched(h,'67890@lid');
+});
+test('只有标题或只有编辑器、两个可见编辑器均不能建立发送目标',()=>{
+  const h=fixture({selected:false});refused(h);bindComposer(h);matched(h);
+  bind(h.header,null);refused(h);
+  bind(h.header,h.model);const editor=bindComposer(h),second=editor.parentElement.append(element('div',{contenteditable:'true',role:'textbox'}));bind(second,h.model);refused(h);
+});
+test('同一原生聊天行嵌套selected归一化，嵌套冲突与独立列表选中仍拒绝',()=>{
+  const h=fixture({archived:true}),cell=h.row.append(element('div',{'aria-selected':'true',role:'gridcell'}));bind(cell,h.model);matched(h);
+  bind(cell,chat('99999'));assert.equal(h.read(true).state,'conflict');
+  bind(cell,h.model);const other=h.pane.append(element('div',{'aria-selected':'true',role:'row'}));bind(other,h.model);refused(h);
+});
+function committedPair(node,currentModel,oldModel){
+  delete node.__reactProps$public;
+  const root={tag:3,return:null},oldRoot={tag:3,return:null},state={current:root};
+  root.stateNode=oldRoot.stateNode=state;root.alternate=oldRoot;oldRoot.alternate=root;
+  const current={tag:5,stateNode:node,memoizedProps:{chat:currentModel},return:root},old={tag:5,stateNode:node,memoizedProps:{chat:oldModel},return:oldRoot};
+  current.alternate=old;old.alternate=current;root.child=current;oldRoot.child=old;
+  Object.defineProperty(node,'__reactFiber$public',{value:old,configurable:true});return {root,oldRoot,current,old,state};
+}
+test('DOM fiber指向旧alternate时只读已提交分支，不挑选恰好匹配的对象',()=>{
+  const h=fixture({archived:true}),pair=committedPair(h.header,h.model,chat('99999'));
+  matched(h);assert.equal(h.read(true).id,'12345@lid');
+  pair.state.current=pair.oldRoot;assert.equal(h.read(true).state,'conflict');
+  // Root points to neither branch: an unmounted/corrupt tree cannot authorize.
+  pair.state.current={};refused(h);
+});
+test('侧栏缺失时编辑器也必须读取已提交fiber，旧分支相同不构成授权',()=>{
+  const h=fixture({selected:false}),editor=bindComposer(h),pair=committedPair(editor,h.model,chat('99999'));
+  matched(h);pair.state.current=pair.oldRoot;assert.equal(h.read(true).state,'conflict');
+});
+test('当前footer可编辑框不依赖role文案；损坏原生编辑器绑定不能退回侧栏授权',()=>{
+  const h=fixture({selected:false}),editor=bindComposer(h);delete editor.attributes.role;matched(h);
+  const ordinary=fixture(),broken=chat();broken.__x_id._serialized='invalid';bindComposer(ordinary,broken);refused(ordinary);
+});
+test('归档编辑器最近的显式绑定无效时，匹配标题的已提交祖先不能授权，缺省绑定仍可继承',()=>{
+  for(const direct of [true,false])for(const selected of [true,false]){
+    const h=fixture({archived:true,selected}),editor=bindComposer(h);
+    const root={tag:3};root.stateNode={current:root};
+    const parent={return:root,memoizedProps:{chat:h.model}},leaf={return:parent,memoizedProps:{}};
+    root.child=parent;parent.child=leaf;
+    Object.defineProperty(editor,'__reactFiber$public',{value:leaf});
+    const props=direct?editor.__reactProps$public:leaf.memoizedProps;
+    if(!direct)delete editor.__reactProps$public;
+    const broken=chat();broken.__x_id._serialized='invalid';
+    for(const invalid of [broken,null,undefined]){
+      props.chat=invalid;
+      assert.equal(h.read(true).state,'incomplete');
+      assert.equal(h.read().state,'incomplete');
+    }
+    delete props.chat;
+    matched(h);
+    props.chat=h.model;matched(h);
+  }
+});
+test('React共享child的return指针在旧父分支时沿已提交成员关系读取',()=>{
+  const h=fixture(),node=h.header;delete node.__reactProps$public;
+  const root={tag:3,return:null},oldRoot={tag:3,return:null},state={current:root};root.stateNode=oldRoot.stateNode=state;root.alternate=oldRoot;oldRoot.alternate=root;
+  const parent={memoizedProps:{chat:h.model},return:root},oldParent={memoizedProps:{chat:chat('99999')},return:oldRoot};parent.alternate=oldParent;oldParent.alternate=parent;root.child=parent;oldRoot.child=oldParent;
+  const child={memoizedProps:{},return:oldParent};parent.child=oldParent.child=child;
+  Object.defineProperty(node,'__reactFiber$public',{value:child});matched(h);
+  state.current=oldRoot;assert.equal(h.read(true).state,'conflict');
+});
+test('失效或循环的React树不能授权，且有界退出',()=>{
+  const h=fixture({selected:false}),editor=bindComposer(h);delete editor.__reactProps$public;
+  const leaf={memoizedProps:{chat:h.model}},parent={};leaf.return=parent;parent.child=leaf;parent.return=parent;parent.alternate=parent;
+  Object.defineProperty(editor,'__reactFiber$public',{value:leaf});refused(h);
+});
 
 test('普通列表与归档外侧grid中的同一会话具有相同稳定身份，空聊天也可识别',()=>{
   const ordinary=fixture(),archived=fixture({archived:true});
@@ -133,6 +219,15 @@ function nativeMessage(h,{id='PUBLIC-MESSAGE',domId=id,peer=h.model.__x_id,prope
   Object.defineProperty(row,'__reactProps$public',{configurable:true,value:{[property]:model}});
   return {row,model,key};
 }
+
+test('归档无侧栏时标题和编辑器的已证PN/LID别名都保留消息来源与集合',()=>{
+  for(const headerPhone of [true,false]){
+    const pn=chat('15550000000','c.us'),lid=chat('12345','lid');lid.__x_contact={phoneNumber:pn.__x_id};
+    const h=fixture({selected:false,model:headerPhone?pn:lid});bindComposer(h,headerPhone?lid:pn);
+    const incoming=nativeMessage(h,{peer:headerPhone?lid.__x_id:pn.__x_id});h.model.msgs._models.push(incoming.model);
+    const value=h.read();assert.equal(value.state,'matched');assert.equal(value.messages.length,1);assert.equal(value.messages[0].nativeRemoteId,incoming.key.remote._serialized);assert.equal(value.collection.state,'ready');
+  }
+});
 
 test('侧栏选中项尚未挂载不拖住已知原生来信，发送身份仍未确认',()=>{
   const h=fixture({selected:false});nativeMessage(h);const value=refused(h);
@@ -208,4 +303,36 @@ test('释放中的header或集合getter只暂停发送与未读，不清空正�
     }else Object.defineProperty(h.model,'msgs',{get(){throw Error('public disposed collection');}});
     const value=h.read();assert.equal(value.messages.length,1,where);assert.equal(value.messages[0].nativeRemoteId,'12345@lid');
   }
+});
+
+test('发送身份轻读每次核对原生header及selected，重复边界不枚举完整消息集合',()=>{
+  const h=fixture();let reads=0;
+  for(let index=0;index<1000;index++){
+    const key={id:'PUBLIC-'+index,fromMe:false,remote:h.model.__x_id};
+    h.model.msgs._models.push({get id(){reads++;return key;}});
+  }
+  for(let index=0;index<8;index++)assert.deepEqual(h.read(true),{state:'matched',id:'12345@lid',type:'private'});
+  assert.equal(reads,0,'draft/prepare/commit identity checks must not traverse historical models');
+  const complete=h.read();assert.equal(complete.collection.state,'ready');assert.equal(complete.collection.ids.length,1000);assert.equal(reads,1000,'the message scan still verifies every collection entry');
+  const other=chat('99999');bind(h.header,other);assert.equal(h.read(true).state,'conflict');
+  bind(h.row,other);assert.equal(h.read(true).id,'99999@lid');assert.equal(reads,1000,'fresh peer changes do not need a historical rescan');
+});
+
+test('身份轻读保留alias冲突和现代消息检查，不从陈旧DOM回退授权',()=>{
+  const h=fixture(),phone=chat('15550000000','c.us').__x_id,selected=chat('15550000000','c.us');
+  h.model.__x_contact={phoneNumber:phone};bind(h.row,selected);assert.equal(h.read(true).state,'matched');
+  delete h.model.__x_contact;assert.equal(h.read(true).state,'conflict','native alias removal is observed on the next boundary');
+  const absent=fixture({selected:false});bind(absent.header,null);nativeMessage(absent);absent.main.attributes['data-id']='false_12345@lid_PUBLIC-MESSAGE';
+  assert.equal(absent.read(true).state,'incomplete','native row evidence cannot be mistaken for an absent modern adapter');
+});
+
+test('完整消息扫描发现等长度中间替换、归属冲突及加载状态变化，不依赖首尾或数量缓存',()=>{
+  const h=fixture(),entries=['FIRST','MIDDLE','LAST'].map(id=>nativeMessage(h,{id}));
+  h.model.msgs._models.push(...entries.map(value=>value.model));assert.deepEqual(h.read().collection.ids.map(value=>value.id),['FIRST','MIDDLE','LAST']);
+  const replacement=nativeMessage(h,{id:'REPLACED',timestamp:12345});h.model.msgs._models[1]=replacement.model;
+  Object.defineProperty(replacement.row,'__reactProps$public',{value:{msgKey:replacement.key}});
+  let result=h.read();assert.deepEqual(result.collection.ids.map(value=>value.id),['FIRST','REPLACED','LAST']);assert.equal(result.messages.find(value=>value.nativeMessageId==='REPLACED').timestamp,12345);
+  replacement.key.remote=chat('99999').__x_id;result=h.read();assert.equal(result.collection.state,'unavailable');assert.ok(!result.messages.some(value=>value.nativeMessageId==='REPLACED'));
+  replacement.key.remote=h.model.__x_id;h.model.msgs.msgLoadState.__x_isLoadingRecentMsgs=true;assert.equal(h.read().collection.state,'loading');
+  h.model.msgs.msgLoadState.__x_isLoadingRecentMsgs=false;assert.equal(h.read().collection.state,'ready');
 });

@@ -99,13 +99,13 @@ test('Telegram元数据检查仅接收固定计数/错误枚举，普通只读�
   }
 });
 
-test('未读UI按平台口径说明Telegram计数，保留WA消息条数和本地观察说明',()=>{
+test('未读UI按平台口径说明Telegram及WA计数，缺失状态不回退本地观察数',()=>{
   const ui=fs.readFileSync(require.resolve('../src/renderer/app.js'),'utf8'),start=ui.indexOf('function displayUnreadCount('),end=ui.indexOf('function updateNewMessageCount(',start);
   const state={runtime:{nativeUnread:{tg:{source:'telegram-native',state:'ready',count:3},wa:{source:'whatsapp-native',state:'ready',count:4},missing:{source:'telegram-native',state:'unavailable'}},newMessages:{missing:2}}};
   const scope={state};vm.runInNewContext(ui.slice(start,end),scope);
   assert.equal(scope.unreadDescription('tg',3),'Telegram 未读计数 3');assert.equal(scope.displayUnreadCount('tg'),3);
   assert.equal(scope.unreadDescription('wa',4),'WhatsApp 未读消息 4 条');assert.equal(scope.displayUnreadCount('wa'),4);
-  assert.equal(scope.unreadDescription('missing',2),'本地观察到的 2 条新消息，非平台官方未读');assert.equal(scope.displayUnreadCount('missing'),2);
+  assert.match(scope.unreadDescription('missing',null),/未读同步暂不可用/);assert.equal(scope.displayUnreadCount('missing'),null);
 });
 test('guest汇总独立于当前会话和翻译配置，检查模式不读取native模型，重复汇总不重复IPC',()=>{
   let nativeReads=0,now=10000;const sent=[];

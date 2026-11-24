@@ -11,10 +11,10 @@ const { ipcRenderer, contextBridge } = require('electron');
 (function startWhatsAppEnhancements() {
   if (process.isMainFrame === false || window.top !== window) return;
 
-  const pageToken = crypto.randomUUID();
+  let pageToken = crypto.randomUUID(), chatPageToken = '';
   const dividerCss = '.hg-drag-cloumn{position:absolute;top:0;bottom:0;width:6px;z-index:99999;right:0;cursor:col-resize;transition:all .3s;border-radius:100%;}.hg-drag-cloumn:hover{background:#1fa855;}.hg-drag-cloumn:hover::after{content:"";position:absolute;left:2px;top:0;width:2px;height:100%;background-color:#fff;}';
   let enabled = false, stopped = false, readOnlyInspection = true, lastStatus = '', timer = null;
-  let presentationActive = true;
+  let presentationActive = true, nextNativeCheckAt=0;
   let pinState = { pinHook: 'waiting', listHook: 'waiting', reasonCodes: ['configuration-pending'] };
   let dividerState = 'waiting', dividerReasons = [], divider = null, style = null, dragging = false;
   const changedStyles = new Map();
@@ -116,13 +116,27 @@ const { ipcRenderer, contextBridge } = require('electron');
 
   function reconcile() {
     if (!enabled || stopped) return;
-    pinState = updateNativeHooks(true);
+    const now=performance.now();
+    if(now>=nextNativeCheckAt){
+      pinState=updateNativeHooks(true);
+      nextNativeCheckAt=now+(pinState.pinHook==='ready'&&pinState.listHook==='ready'?1000:200);
+    }
     if (presentationActive) reconcileDivider();
     publish();
   }
 
   ipcRenderer.on('free:chat:config', (_event, payload) => {
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    if (stopped || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    if (payload.platform === 'whatsapp' && typeof payload.pageToken === 'string' && /^[\w-]{8,100}$/.test(payload.pageToken)) {
+      // Navigation can revoke our startup token before even the first chat
+      // config arrives. Each new chat token restores only this authorization;
+      // existing native hooks and layout remain intact.
+      if (chatPageToken !== payload.pageToken) {
+        pageToken = crypto.randomUUID(); lastStatus = '';
+        ipcRenderer.send('free:wa:enhancements-ready', { pageToken });
+      }
+      chatPageToken = payload.pageToken;
+    }
     const next = payload.platform === 'whatsapp' && payload.settings?.readOnlyInspection === false;
     readOnlyInspection = payload.settings?.readOnlyInspection !== false;
     if (!next) {
@@ -132,15 +146,15 @@ const { ipcRenderer, contextBridge } = require('electron');
       dividerState = 'waiting'; dividerReasons = [];
       publish(); return;
     }
-    if (enabled) return;
-    enabled = true; reconcile(); timer = setInterval(reconcile, 200);
+    if (enabled) { publish(); return; }
+    enabled = true;nextNativeCheckAt=0;reconcile(); timer = setInterval(reconcile, 200);
   });
 
   ipcRenderer.on('free:chat:presentation', (_event, payload) => {
     if (stopped || typeof payload?.active !== 'boolean' || presentationActive === payload.active) return;
     presentationActive = payload.active;
     if (!presentationActive) endDrag();
-    else if (enabled) { reconcileDivider(); publish(); }
+    else if (enabled) { nextNativeCheckAt=0;reconcile(); }
   });
 
   window.addEventListener('pagehide', () => {
@@ -158,8 +172,8 @@ function reconcileWhatsAppNativePins(enabled) {
   const result = (state, reason) => ({ pinHook: state, listHook: state, reasonCodes: reason ? [reason] : [] });
   let state = window[stateKey];
   if (state && state.owner !== 'free-rebuild-native-pins-v1') return result('unavailable', 'native-hook-state-conflict');
-  if (!enabled) {
-    if (!state) return result('waiting', 'read-only-inspection');
+  const removeHooks=()=>{
+    if(!state)return;
     state.enabled = false;
     for (const patch of state.patches) {
       if (Object.getOwnPropertyDescriptor(patch.holder, patch.key)?.value === patch.wrapper) Object.defineProperty(patch.holder, patch.key, patch.original);
@@ -168,38 +182,48 @@ function reconcileWhatsAppNativePins(enabled) {
       try { if (chat.pin === pin.applied) chat.pin = pin.original; } catch { /* A disposed website model needs no restoration. */ }
     }
     delete window[stateKey];
+    state=null;
+  };
+  if (!enabled) {
+    removeHooks();
     return result('waiting', 'read-only-inspection');
   }
-  if (state) return state.enabled ? result(state.error ? 'unavailable' : 'ready', state.error) : result('unavailable', state.error || 'native-hook-unavailable');
 
   const loader = typeof window.require === 'function' ? window.require : typeof window.importFn === 'function' ? window.importFn : null;
-  if (!loader) return result('waiting', 'native-modules-pending');
+  if (!loader) {removeHooks();return result('waiting', 'native-modules-pending');}
   let bridge, collection, flatList;
   try {
     bridge = loader('WAWebChatPinBridge');
     collection = loader('WAWebChatCollection')?.ChatCollection;
     flatList = loader('WAWebFlatList.react');
-  } catch { return result('waiting', 'native-modules-pending'); }
+  } catch {removeHooks();return result('waiting', 'native-modules-pending');}
+  if(state){
+    const intact=state.bridge===bridge&&state.collection===collection&&state.flatList===flatList&&Object.getOwnPropertyDescriptor(flatList,state.listExportKey)?.value===state.listExportValue&&state.patches.every(patch=>Object.getOwnPropertyDescriptor(patch.holder,patch.key)?.value===patch.wrapper);
+    if(intact)return state.enabled?result(state.error?'unavailable':'ready',state.error):result('unavailable',state.error||'native-hook-unavailable');
+    // A bounded health check may find a replaced module/export. Only restore
+    // methods still owned by this installation, then revalidate the whole pair.
+    removeHooks();
+  }
   if (typeof bridge?.getPinLimit !== 'function' || typeof bridge?.setPin !== 'function' || typeof collection?.get !== 'function') return result('unavailable', 'native-pin-api-shape-unconfirmed');
 
   // The original injects immediately before `var ... = props.ref` in this
   // particular list component. Accept only that demonstrable props path; never
   // substitute DOM reordering or a different native list component.
   const candidates = [];
-  const addCandidate = (holder, key) => {
+  const addCandidate = (holder, key, exportKey=key) => {
     const descriptor = holder && Object.getOwnPropertyDescriptor(holder, key);
     if (!descriptor || !descriptor.writable || typeof descriptor.value !== 'function') return;
     let text;
     try { text = Function.prototype.toString.call(descriptor.value); } catch { return; }
     const parameter = /^function\s*\w*\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]/.exec(text)?.[1];
     const ref = /var\s+[A-Za-z_$][\w$]*\s*=\s*([A-Za-z_$][\w$]*)\.ref\b/.exec(text)?.[1];
-    if (parameter && ref === parameter) candidates.push({ holder, key, original: descriptor });
+    if (parameter && ref === parameter) candidates.push({ holder, key, exportKey, original: descriptor });
   };
   if (flatList && typeof flatList === 'object') {
     for (const key of Object.getOwnPropertyNames(flatList)) {
       const value = Object.getOwnPropertyDescriptor(flatList, key)?.value;
       if (typeof value === 'function') addCandidate(flatList, key);
-      else if (value && typeof value === 'object' && Object.getOwnPropertyDescriptor(value, '$$typeof')?.value === Symbol.for('react.memo')) addCandidate(value, 'type');
+      else if (value && typeof value === 'object' && Object.getOwnPropertyDescriptor(value, '$$typeof')?.value === Symbol.for('react.memo')) addCandidate(value, 'type',key);
     }
   }
   if (candidates.length !== 1) return result('unavailable', candidates.length ? 'native-list-shape-ambiguous' : 'native-list-shape-unconfirmed');
@@ -211,7 +235,7 @@ function reconcileWhatsAppNativePins(enabled) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.entries(parsed).some(([key, value]) => !key || !Number.isFinite(value) || value <= 0)) return result('unavailable', 'native-pin-storage-invalid');
     pins = Object.assign(Object.create(null), parsed);
   } catch { return result('unavailable', 'native-pin-storage-unavailable'); }
-  state = { owner: 'free-rebuild-native-pins-v1', enabled: true, pins, patches: [], changedPins: new Map(), error: '' };
+  state = { owner: 'free-rebuild-native-pins-v1', enabled: true, pins, patches: [], changedPins: new Map(), error: '',bridge,collection,flatList };
 
   const restorePin = (chat, prior) => {
     try { if (chat.pin === prior.applied) chat.pin = prior.original; }
@@ -270,6 +294,7 @@ function reconcileWhatsAppNativePins(enabled) {
     return pin || existed ? Promise.resolve() : Reflect.apply(pinDescriptor.value, this, args);
   };
   const limitWrapper = () => Infinity;
+  state.listExportKey=list.exportKey;state.listExportValue=list.holder===flatList?listWrapper:list.holder;
   const patches = [
     { ...list, wrapper: listWrapper },
     { holder: bridge, key: 'getPinLimit', original: limitDescriptor, wrapper: limitWrapper },

@@ -28,8 +28,8 @@ function harness(){
     setAudioMuted(){} setUserAgent(){} setWindowOpenHandler(){} setZoomFactor(){}
     loadURL(url){this.url=url;loads.push({id:this.accountId,url});return Promise.resolve();}
   }
-  const scope={ViewPermissions:require('../src/permissions.cjs').ViewPermissions,quitting:false,performance,messageJobMetrics:{record(){}},shown:true,bounds:null,currentView:null,nativeModalDepth:0,activationTicket:0,dismissMessageNotice(){},
-    views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),newMessages:new Map(),translationAttempts:new Map(),
+  const scope={ViewPermissions:require('../src/permissions.cjs').ViewPermissions,quitting:false,performance,messageJobMetrics:{record(){}},shown:true,bounds:null,currentView:null,nativeModalDepth:0,activationTicket:0,signalClients:null,dismissMessageNotice(){},
+    views:new Map(),viewPromises:new Map(),viewOperations:new Map(),viewErrorScopes:new WeakMap(),reportedViewErrors:new WeakSet(),viewOperationSerial:0,viewCreationErrors:new Map(),nativeUnread:new Map(),translationAttempts:new Map(),
     store:{state:{selectedId:A,accounts,settings:{spellcheck:false}},public(){return structuredClone(this.state);},effectiveTranslation:()=>({})},
     session:{fromPartition(partition){const id=partition.replace('persist:free-rebuild-','');if(!sessions.has(id)){const ses=new EventEmitter();ses.accountId=id;ses.setPermissionCheckHandler=()=>{};ses.setPermissionRequestHandler=()=>{};sessions.set(id,ses);}return sessions.get(id);}},
     WebContentsView:class{constructor({webPreferences}){const id=webPreferences.session.accountId;if(scope.constructorFailure)throw scope.constructorFailure;this.webContents=new Contents(id);records.push(this);}setBounds(){}},
@@ -37,12 +37,13 @@ function harness(){
     configureProxy:(_ses,account)=>proxies.get(account.id)?.shift()?.promise||Promise.resolve(account.proxy),
     proxyRouter:{release:ses=>releases.get(ses.accountId)?.shift()?.promise||Promise.resolve()},
     nativeSubmits:{releaseView(){},pending:()=>false},chatBridge:{drop(){},beginNavigation(){}},contactBridge:null,contactExportBridge:null,activityBridge:null,voiceBridge:null,mediaLocalSync:null,telegramLocalization:null,backgroundViews:{reset(){},visit(){}},
-    path,__dirname:'public-source',PLATFORMS,assertAccountPlatformAvailable,DEMO:'file:///public-demo',allowNavigation:()=>true,clearForegroundMessages(){},resolveAccountStatus,
-    process:{versions:{node:'fixture'}},app:{getVersion:()=> 'fixture'},dataDir:'public-isolated-fixture',readOnlyInspection:false,tray:null,appUpdate:null,notificationFailure:null,translationCacheWarning:'',windowPresentation:{},loginStartupStatus:{},diagnostics:{directory:'public-isolated-fixture',healthy:true},
+    path,__dirname:'public-source',PLATFORMS,assertAccountPlatformAvailable,DEMO:'file:///public-demo',allowNavigation:()=>true,requestNativeUnread(){},clearTaskMediaCache(){},resolveAccountStatus,
+    process:{versions:{node:'fixture'}},app:{getVersion:()=> 'fixture'},dataDir:'public-isolated-fixture',readOnlyInspection:false,tray:null,appUpdate:null,notificationFailure:null,translationCacheWarning:'',windowPresentation:{},loginStartupStatus:{},diagnostics:{directory:'public-isolated-fixture',healthy:true,observeWhatsApp(){}},
     recordDiagnostic:(level,event,id,code,owner)=>diagnostics.push({level,event,id,code,...owner}),require,
   };
   const code=section('function accountState(','function schedulePlatformBackground(')+section('function schedulePlatformBackground(','function state(')+section('function state(','async function captureCurrentView(')+section('async function createView(','function beginShutdown(')+section('async function messageJobBinding(','function applyTheme(')+
-    '\nconst actions={'+section('  showView:async input=>{','  copyText:')+'};\nglobalThis.api={getView,activate,destroyView,showError,reportBackgroundError,messageJobBinding,state,orderedBackgroundAccounts,...actions};';
+    section('async function refreshAccountView(','const actions={')+'\nconst actions={'+section('  showView:async input=>{','  copyText:')+'};\nglobalThis.api={getView,activate,destroyView,showError,reportBackgroundError,messageJobBinding,state,orderedBackgroundAccounts,...actions};';
+  scope.selectionRevision=0;
   vm.runInNewContext(code,scope);
   return{scope,events,guestEvents,diagnostics,loads,records,accounts,attached,api:scope.api,
     proxy:id=>queue(proxies,id,deferred()),release:id=>queue(releases,id,deferred()),
@@ -50,6 +51,33 @@ function harness(){
     states:()=>events.filter(event=>event.channel==='free:state').map(event=>event.payload),
   };
 }
+
+test('没有背景截图的恢复菜单仍按当前账号校验，旧菜单不得隐藏后来账号',async()=>{
+  const h=harness();await h.api.activate(A);const a=h.scope.currentView;
+  await assert.rejects(h.api.showView({visible:false,menuAccountId:B}),/账号已变化/);assert.equal(h.scope.currentView,a);
+  await h.api.showView({visible:false,menuAccountId:A});assert.equal(h.scope.currentView,null);
+  h.scope.shown=true;h.scope.store.state.selectedId=B;await h.api.activate(B);const b=h.scope.currentView;
+  await assert.rejects(h.api.showView({visible:false,menuAccountId:A}),/账号已变化/);assert.equal(h.scope.currentView,b);
+});
+
+test('Signal 窗口组件已故障且子进程已退出时，仍能从 WhatsApp 切到 Telegram',async()=>{
+  const {SignalClients}=require('../src/signal-client.cjs');
+  const h=harness();
+  h.accounts[0].platform='whatsapp';h.accounts[1].platform='telegram-z';
+  for(const account of h.accounts)h.scope.session.fromPartition('persist:free-rebuild-'+account.id).registerPreloadScript=({id})=>id;
+  await h.api.activate(A);
+  const first=h.scope.currentView;
+  Object.assign(h.scope,{signalClients:new SignalClients({}),signalViewReports:new Map(),signalReportedSelection:A});
+  h.scope.signalClients.presenterError=Error('public native component failed');
+  assert.deepEqual(h.scope.signalClients.openAccountIds(),[]);
+  h.scope.store.state.selectedId=B;
+  await h.api.activate(B);
+  assert.equal(h.scope.currentView.id,B);
+  assert.equal(h.scope.views.get(A),first);
+  assert.equal(h.attached.has(first.view.webContents.id),false);
+  assert.equal(h.attached.has(h.scope.currentView.view.webContents.id),true);
+  assert.equal(h.errors().length,0);
+});
 
 test('共享后台/前台A迟到失败只更新有效A，B保持健康，多重catch只报告一次',async()=>{
   const h=harness(),proxy=h.proxy(A),controller=new AbortController(),creationScope={signal:controller.signal,isCurrent:()=>!controller.signal.aborted};
@@ -286,7 +314,7 @@ test('公共open/resume在旧平台拒绝前不取消B草稿确认、不改磁�
   const store=new Store(file),before=fs.readFileSync(file),initialState=store.state,calls=[];
   const marker=path.join(directory,'browser/Partitions/free-rebuild-legacy-signal/session-marker');fs.mkdirSync(path.dirname(marker),{recursive:true});fs.writeFileSync(marker,'public preserved session');
   const markerBytes=fs.readFileSync(marker);
-  const scope={actions:{},store,assertAccountPlatformAvailable,accountById:id=>{const account=store.state.accounts.find(item=>item.id===id);if(!account)throw Error('账号不存在');return account;},chatBridge:{invalidate:()=>calls.push('invalidate')},backgroundViews:{reset:()=>calls.push('background-reset')},newMessages:{delete:()=>calls.push('clear-messages')},sendState:()=>calls.push('state'),activate:()=>{calls.push('activate');return Promise.resolve();},showError:()=>calls.push('error')};
+  const scope={actions:{},store,assertAccountPlatformAvailable,accountById:id=>{const account=store.state.accounts.find(item=>item.id===id);if(!account)throw Error('账号不存在');return account;},chatBridge:{invalidate:()=>calls.push('invalidate')},backgroundViews:{reset:()=>calls.push('background-reset')},sendState:()=>calls.push('state'),activate:()=>{calls.push('activate');return Promise.resolve();},showError:()=>calls.push('error')};
   const start=source.indexOf("for (const action of ['resumeAccount','openAccount'])"),end=source.indexOf("\napp.on('before-quit'",start);
   assert.ok(start>0&&end>start);vm.runInNewContext(source.slice(start,end),scope);
   for(const id of ['legacy-signal','legacy-line'])for(const action of ['openAccount','resumeAccount']){
@@ -294,12 +322,12 @@ test('公共open/resume在旧平台拒绝前不取消B草稿确认、不改磁�
     assert.equal(store.state,initialState);assert.equal(store.state.selectedId,selected);assert.deepEqual(fs.readFileSync(file),before);assert.deepEqual(fs.readFileSync(marker),markerBytes);assert.deepEqual(calls,[]);
   }
   scope.actions.openAccount({id:selected});
-  assert.deepEqual(calls,['invalidate','background-reset','clear-messages','state','activate']);
+  assert.deepEqual(calls,['invalidate','background-reset','state','activate']);
   assert.deepEqual(fs.readFileSync(marker),markerBytes);
 });
 
 function navigationActions(store){
-  const calls=[],scope={store,quitting:false,currentView:{id:A},actions:{},newMessages:{delete:id=>calls.push(['unread',id])},
+  const calls=[],scope={store,quitting:false,currentView:{id:A},actions:{},signalClients:null,
     accountById:id=>{if(![A,B].includes(id))throw Error('账号不存在');return{id};},
     chatBridge:{invalidate:id=>calls.push(['invalidate',id])},voiceBridge:{cancelManual:id=>calls.push(['voice',id])},
     state:()=>({selectedId:store.state.selectedId}),sendState:()=>{calls.push(['state',store.state.selectedId]);return{selectedId:store.state.selectedId};},
@@ -307,6 +335,25 @@ function navigationActions(store){
   vm.runInNewContext('actions={'+section('  selectAccount:async input=>{','  deleteAccount:')+'};'+section('actions.selectPlatform=async input=>{',"for (const action of ['resumeAccount','openAccount'])"),scope);
   return{scope,calls};
 }
+
+test('Signal 隐藏回执延迟时按点击顺序保存导航并显示最后选择的账号',async t=>{
+  const directory=fs.mkdtempSync(path.join(__dirname,'../output/signal-navigation-')),file=path.join(directory,'state.json');
+  const store=new Store(file,String,{platforms:PLATFORMS.map(p=>p.id==='signal'?{...p,available:true}:p)});
+  t.after(async()=>{await store.closeNavigation();fs.rmSync(directory,{recursive:true,force:true});});
+  const first=store.saveAccount({platform:'whatsapp',name:'WA'}).selectedId,last=store.saveAccount({platform:'telegram-z',name:'TG'}).selectedId;
+  const signal=store.saveAccount({platform:'signal',name:'Signal'}).selectedId;
+  const {scope,calls}=navigationActions(store),hidden=deferred(),entered=deferred();
+  scope.accountById=id=>store.state.accounts.find(account=>account.id===id);
+  scope.signalClients={presentation:signal,setPresentation(){this.presentation=null;entered.resolve();return hidden.promise;}};
+  const wa=scope.actions.selectAccount({id:first});
+  await entered.promise;
+  const telegram=scope.actions.selectAccount({id:last});
+  hidden.resolve();
+  await Promise.all([wa,telegram]);
+  assert.equal(store.state.selectedId,last);
+  assert.equal(new Store(file).state.selectedId,last);
+  assert.deepEqual(calls.filter(([kind])=>kind==='activate').at(-1),['activate',last]);
+});
 
 test('生产账号及平台选择等待异步导航成功，当前账号点击也进入同一队列',async()=>{
   const gate=deferred(),requests=[],store={state:{selectedId:A},selectNavigationAsync:(action,input)=>{requests.push([action,input]);return gate.promise;}};
@@ -329,8 +376,9 @@ test('异步导航失败原样报错且不发布成功或激活；退出时已�
 
 test('退出同时等待导航、文字及语音缓存、任务与代理；任一保存失败留诊断且不提前退出',async()=>{
   for(const fail of['none','navigation','cache']){
-    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),voiceGate=deferred(),events=[],scope={telegramModules:{close:()=>events.push('telegram-discovery-close')},messageJobsShutdownTask:jobsGate.promise,voiceShutdownTask:voiceGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
-    vm.runInNewContext(section("app.on('before-quit',event=>{","app.on('window-all-closed'"),scope);
+    const gate=deferred(),cacheGate=deferred(),jobsGate=deferred(),voiceGate=deferred(),events=[],scope={telegramModules:{close:()=>events.push('telegram-discovery-close')},messageJobsShutdownTask:jobsGate.promise,voiceShutdownTask:voiceGate.promise,proxyShutdownComplete:false,proxyShutdownTask:null,signalClients:null,store:{closeNavigation:()=>{events.push('navigation');return gate.promise;}},chatBridge:{closeCaches:()=>{events.push('cache');return cacheGate.promise;}},proxyRouter:{closeAll:async()=>{events.push('proxy');}},beginShutdown:()=>events.push('shutdown'),diagnosticErrorCode:()=> 'EIO',recordDiagnostic:(_level,event)=>events.push(event),app:{on:(_name,handler)=>scope.handler=handler,quit:()=>events.push('quit')}};
+    const closeSignal=source.includes('async function closeSignalClientsForQuit(')?section('async function closeSignalClientsForQuit(','function recordDiagnostic('):'';
+    vm.runInNewContext(closeSignal+section("app.on('before-quit',event=>{","app.on('window-all-closed'"),scope);
     scope.handler({preventDefault:()=>events.push('prevent')});await settle();assert.equal(events.includes('quit'),false);assert.equal(events.filter(x=>x==='navigation').length,1);
     if(fail==='navigation')gate.reject(Error('public pending navigation failure'));else gate.resolve();await settle();assert.equal(events.includes('quit'),false);
     if(fail==='cache')cacheGate.reject(Error('public pending cache failure'));else cacheGate.resolve();await settle();assert.equal(events.includes('quit'),false);jobsGate.resolve();await settle();assert.equal(events.includes('quit'),false);voiceGate.resolve();await scope.proxyShutdownTask;
@@ -341,11 +389,36 @@ test('退出同时等待导航、文字及语音缓存、任务与代理；任�
 
 test('清除译文缓存必须等待持久化完成才清网页，失败不回报成功',async()=>{
   for(const fail of[false,true]){
-    const gate=deferred(),calls=[],scope={voiceBridge:{clearCache:async()=>calls.push('voice')},chatBridge:{clearCache:()=>{calls.push('cache');return gate.promise;},clearPageTranslations:async()=>{calls.push('pages');return{pendingPageCount:2};}}};
-    const line=source.split('\n').find(line=>line.includes('clearTranslationCache:async'));assert.ok(line);vm.runInNewContext('globalThis.action=({'+line+'}).clearTranslationCache',scope);
+    const gate=deferred(),calls=[],scope={voiceBridge:{clearCache:async()=>calls.push('voice')},chatBridge:{clearCache:()=>{calls.push('cache');return gate.promise;},clearPageTranslations:async()=>{calls.push('pages');return{pendingPageCount:2};}},signalClients:null,clearInactiveSignalCaches:async()=>{},path,dataDir:'isolated-fixture',translationCacheErrors:new Map()};
+    const action=section('  clearTranslationCache:async()=>{','  accountAction:');
+    vm.runInNewContext('globalThis.action=({'+action+'}).clearTranslationCache',scope);
     const result=scope.action();await settle();assert.deepEqual(calls,['voice','cache']);
     if(fail){const error=Error('public cache clear failure');gate.reject(error);await assert.rejects(result,x=>x===error);assert.deepEqual(calls,['voice','cache']);}
     else{gate.resolve();const cleared=await result;assert.equal(cleared.ok,true);assert.equal(cleared.pendingPageCount,2);assert.deepEqual(calls,['voice','cache','pages']);}
   }
 });
 
+
+
+test('未读仅属于当前文档：同文档切换保留，新文档和renderer退出清除旧数值',async()=>{
+  const h=harness();await h.api.activate(A);const record=h.scope.views.get(A),contents=record.view.webContents;
+  const snapshot={source:'whatsapp-native',state:'ready',count:7};
+  h.scope.nativeUnread.set(A,snapshot);
+  contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:true,url:'https://public-fixture.invalid/'+A+'#peer'});
+  assert.equal(h.scope.nativeUnread.get(A),snapshot);
+  contents.emit('did-start-navigation',{isMainFrame:false,isSameDocument:false,url:'https://public-fixture.invalid/frame'});
+  assert.equal(h.scope.nativeUnread.get(A),snapshot,'子frame不能清除账号未读');
+  contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false,url:'https://public-fixture.invalid/'+A});
+  assert.equal(h.scope.nativeUnread.has(A),false);assert.equal(h.events.filter(event=>event.channel==='free:view').at(-1).payload.nativeUnread,null);
+  h.scope.nativeUnread.set(A,snapshot);
+  contents.emit('render-process-gone',{}, {reason:'crashed'});
+  assert.equal(h.scope.nativeUnread.has(A),false);assert.match(h.errors().at(-1).payload.error,/网页进程已退出/);
+});
+
+for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])test(platform+' 崩溃后恢复原网页一次，持续崩溃不会刷新循环',async()=>{
+  const h=harness();h.accounts[0].platform=platform;h.scope.session.fromPartition('persist:free-rebuild-'+A).registerPreloadScript=({id})=>id;
+  await h.api.activate(A);const record=h.scope.views.get(A),contents=record.view.webContents;
+  let reloads=0;contents.reload=()=>{reloads++;};
+  contents.emit('render-process-gone',{}, {reason:'crashed'});assert.equal(reloads,1);assert.equal(h.scope.views.get(A),record);
+  contents.emit('render-process-gone',{}, {reason:'crashed'});assert.equal(reloads,1);assert.match(record.error,/请刷新/);
+});

@@ -15,7 +15,3 @@ test('可选原包来源：聊天固定UI字面量源文件 SHA-256 与提取记
   assert.equal(crypto.createHash('sha256').update(fs.readFileSync(originalFile(evidence.source))).digest('hex'),evidence.sha256);
 });
 
-test('可选原包来源：随包提示音字节与本地原包 WAV 一致',()=>{
-  const wave=fs.readFileSync(path.join(root,'src/renderer/assets/message.wav')),originalWave=fs.readFileSync(originalFile('evidence/app/dist/message.wav'));
-  assert.deepEqual(wave,originalWave);
-});

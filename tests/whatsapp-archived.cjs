@@ -35,16 +35,20 @@ async function begin(account,text,{waitReady=true}={}){
   const offset=(await events()).length,editor=account.guest.locator('#main footer [contenteditable=true]');
   await editor.fill(text);await editor.press('Enter');
   const event=await until(async()=>(await events()).slice(offset).find(value=>value.accountId===account.id&&value.original===text&&value.stage==='translating'),'native translation intent');
-  await until(()=>page.locator('#modal').evaluate(node=>node.open),'confirmation opens');
-  if(waitReady){await until(()=>page.getByTestId('chat-send-confirm').isEnabled(),'confirmation ready');assert.equal(await page.getByTestId('chat-send-original-text').innerText(),text);}
+  if(waitReady){
+    const ready=await until(async()=>(await events()).slice(offset).find(value=>value.requestId===event.requestId&&value.stage==='ready'),'native draft translation ready');
+    assert.equal(ready.stagedNative,true);await until(async()=>await editor.innerText()===ready.text,'translated draft in native composer');
+  }
+  assert.equal(await page.locator('#modal').evaluate(node=>node.open),false);
   return event;
 }
 async function confirm(account,text){
   const before=await sent(account.guest),event=await begin(account,text),reply=requestFor(text).at(-1)?.reply;
-  assert.equal(requestFor(text).length,1);assert.equal(await page.getByTestId('chat-send-text').inputValue(),reply);assert.deepEqual(await sent(account.guest),before);
+  const editor=account.guest.locator('#main footer [contenteditable=true]');
+  assert.equal(requestFor(text).length,1);assert.equal(await editor.innerText(),reply);assert.deepEqual(await sent(account.guest),before);
   await page.screenshot({path:path.join(output,account.platform+'-archived-confirm.png')});
-  await page.getByTestId('chat-send-confirm').click();await until(async()=>(await sent(account.guest)).length===before.length+1,'one native fixture submission');
-  assert.deepEqual(await sent(account.guest),[...before,reply]);await until(()=>page.locator('#modal').evaluate(node=>!node.open));
+  await editor.press('Enter');await until(async()=>(await sent(account.guest)).length===before.length+1,'one native fixture submission');
+  assert.deepEqual(await sent(account.guest),[...before,reply]);assert.equal(await editor.innerText(),'');
   return event;
 }
 async function updateTranslation(account,patch){
@@ -82,12 +86,16 @@ async function incoming(account,text,user='90001',server='lid'){
     pass(platform+': empty archived private chat identified through production host/bridge/preload');
     const arrival=await incoming(account,'Public '+platform+' archived incoming');assert.equal(requestFor(arrival.text).length,1);
     await guest.screenshot({path:path.join(output,platform+'-archived-incoming.png')});pass(platform+': incoming localhost HTTP result appears on the exact archived native message');
-    await confirm(account,'公开'+platform+'归档发送');pass(platform+': Chinese Enter translates through HTTP and explicit host confirmation submits exactly once');
-    const beforeCancel=await sent(guest),cancelText='公开'+platform+'取消发送';await begin(account,cancelText);await page.getByTestId('chat-send-cancel').click();await until(()=>page.locator('#modal').evaluate(node=>!node.open));assert.deepEqual(await sent(guest),beforeCancel);assert.equal(await guest.locator('#main footer [contenteditable=true]').innerText(),cancelText);
-    pass(platform+': cancelling confirmation retains the source draft and submits nothing');
+    await confirm(account,'公开'+platform+'归档发送');pass(platform+': Chinese Enter stages the HTTP translation, a second native Enter submits exactly once');
+    const beforeCancel=await sent(guest),cancelText='公开延迟'+platform+'取消发送',editor=guest.locator('#main footer [contenteditable=true]');
+    const cancelled=await begin(account,cancelText,{waitReady:false});await until(()=>holds.has(cancelText));
+    await guest.locator('#main > header').click();
+    await until(async()=>(await events()).some(value=>value.requestId===cancelled.requestId&&value.stage==='cancelled'),'clicking outside native draft cancels pending translation');
+    release(cancelText);assert.deepEqual(await sent(guest),beforeCancel);assert.equal(await editor.innerText(),cancelText);
+    pass(platform+': cancelling a pending translation retains the source draft and submits nothing');
     const edited='公开'+platform+'更改后的草稿';const changed=await begin(account,'公开'+platform+'编辑前');
-    await guest.locator('#main footer [contenteditable=true]').fill(edited);await until(async()=>(await events()).some(value=>value.requestId===changed.requestId&&value.stage==='cancelled'),'draft edit cancels old confirmation');
-    assert.deepEqual(await sent(guest),beforeCancel);assert.equal(await guest.locator('#main footer [contenteditable=true]').innerText(),edited);pass(platform+': editing native draft invalidates ready confirmation and preserves the newer draft');
+    await editor.fill('');await until(async()=>(await events()).some(value=>value.requestId===changed.requestId&&value.stage==='cancelled'),'discarded draft cancels old confirmation');
+    await editor.fill(edited);assert.deepEqual(await sent(guest),beforeCancel);assert.equal(await editor.innerText(),edited);pass(platform+': discarding the staged translation invalidates its confirmation and preserves the replacement draft');
     const lateText='公开延迟'+platform+'旧会话';const late=await begin(account,lateText,{waitReady:false});await until(()=>holds.has(lateText));await retarget(account,'90002');release(lateText);
     await until(async()=>(await events()).some(value=>value.requestId===late.requestId&&value.stage==='cancelled'));await delay(150);
     assert.equal((await events()).filter(value=>value.requestId===late.requestId&&value.stage==='ready').length,0);assert.deepEqual(await sent(guest),beforeCancel);assert.equal(await guest.locator('.hg-translate-res').count(),0);
@@ -96,7 +104,9 @@ async function incoming(account,text,user='90001',server='lid'){
     assert.equal(await guest.locator('.hg-translate-res').count(),0);await incoming(account,'Public '+platform+' new target incoming','90003');
     pass(platform+': delayed old incoming result is absent from the new same-name target while its own arrival translates');
     const old=await begin(account,'公开'+platform+'旧确认');const oldReply=requestFor('公开'+platform+'旧确认').at(-1).reply;await retarget(account,'90004');
-    await until(()=>page.locator('#modal').evaluate(node=>!node.open));const stale=await page.evaluate(async({requestId,text})=>{try{return await free.invoke('confirmChatSend',{requestId,action:'send',text});}catch(error){return {ok:false,error:error.message};}},{requestId:old.requestId,text:oldReply});
+    const ended=await until(async()=>(await events()).find(value=>value.requestId===old.requestId&&['cancelled','cancel-failed'].includes(value.stage)),'old confirmation invalidated on target change');
+    if(ended.stage==='cancel-failed')assert.match(ended.error,/无法确认原草稿恢复/);
+    const stale=await page.evaluate(async({requestId,text})=>{try{return await free.invoke('confirmChatSend',{requestId,action:'send',text});}catch(error){return {ok:false,error:error.message};}},{requestId:old.requestId,text:oldReply});
     assert.notEqual(stale?.ok,true);assert.deepEqual(await sent(guest),beforeCancel);pass(platform+': stale ready confirmation is removed and bridge rejects its old request after target switch');
     for(const [user,server,type]of [['120000-1','g.us','group'],['90005','newsletter','channel']]){
       await updateTranslation(account,{group:false});await retarget(account,user,server);const blockedText='公开'+platform+type+'关闭';const offset=(await events()).length,before=requests.length,beforeGroup=await sent(guest);

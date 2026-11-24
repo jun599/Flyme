@@ -20,7 +20,6 @@ const testPreload = path.join(process.env.FREE_CHAT_TEST_PROFILE, 'controlled-ch
 fs.writeFileSync(testPreload, `
 'use strict';
 const {ipcRenderer:fixtureIpc}=require('electron');
-Object.defineProperty(window,Symbol.for('free.rebuild.whatsapp.dom-arrival.v1'),{value:arrival=>{fixtureIpc.send('fixture:arrival-candidate',arrival);return true;},configurable:true});
 let fixtureHold=false;const fixtureDeferred=[],fixtureTimeout=globalThis.setTimeout;
 globalThis.setTimeout=(callback,ms,...args)=>{
   if(fixtureHold&&ms===0){fixtureDeferred.push(()=>callback(...args));fixtureIpc.send('fixture:commit-held');return -fixtureDeferred.length;}
@@ -28,7 +27,6 @@ globalThis.setTimeout=(callback,ms,...args)=>{
 };
 fixtureIpc.on('fixture:hold-commit',(_event,hold)=>{fixtureHold=hold;if(!hold)for(const callback of fixtureDeferred.splice(0))fixtureTimeout(callback,0);});
 ` + fs.readFileSync(path.resolve(__dirname, '../../src/chat-preload.cjs'), 'utf8'));
-ipcMain.on('fixture:arrival-candidate',(event,payload)=>events.push({guest:event.sender.id,channel:'arrival-candidate',payload}));
 ipcMain.on('fixture:commit-held', event => events.push({ guest: event.sender.id, channel: 'commit-held', payload: {} }));
 for (const channel of ['ready', 'prepare-send', 'blocked-send', 'command-result', 'status', 'draft-invalidated', 'context', 'new-message']) ipcMain.on('free:chat:' + channel, (event, payload) => events.push({ guest: event.sender.id, channel, payload }));
 ipcMain.handle('free:chat:commit-staged',(event,payload)=>{
@@ -103,6 +101,7 @@ global.chatFixture = {
     guests.set(win.webContents.id, win);
     moduleRecords.set(win.webContents.id,{id:win.webContents.id,platform,view:{webContents:win.webContents},navigationRevision:0});
     if(['telegram-k','telegram-z'].includes(platform))await win.loadURL(`https://web.telegram.org/${platform==='telegram-k'?'k':'a'}/?platform=${platform}`);
+    else if(platform==='whatsapp-guard')await win.loadURL('https://web.whatsapp.com/');
     else await win.loadFile(path.join(__dirname, platform==='whatsapp-modern'?'wa-current.html':'chat-page.html'), { query: { platform } });
     return win.webContents.id;
   }
@@ -112,6 +111,7 @@ app.whenReady().then(() => {
   session.defaultSession.registerPreloadScript({type:'frame',id:'fixture-native-tg-context',filePath:path.resolve(__dirname,'../../src/telegram-context-preload.cjs')});
   session.defaultSession.protocol.handle('https',request=>{
     const url=new URL(request.url);
+    if(url.origin==='https://web.whatsapp.com'&&url.pathname==='/')return new Response(fs.readFileSync(path.join(__dirname,'wa-current.html')),{headers:{'content-type':'text/html'}});
     if(url.origin!=='https://web.telegram.org')return new Response('Fixture blocks external access',{status:404});
     if(['/k/','/a/'].includes(url.pathname)&&['telegram-k','telegram-z'].includes(url.searchParams.get('platform'))){
       let html=fs.readFileSync(path.join(__dirname,'chat-page.html'),'utf8');

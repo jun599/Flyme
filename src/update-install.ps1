@@ -25,12 +25,13 @@ function Read-FlymeInstallation($Target,$Version) {
   return @{version=$installed;manifestSha256=$hash}
 }
 function Start-FlymeApplication($Target) {
-  foreach($name in @('NODE_OPTIONS','NODE_PATH','ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION')){[Environment]::SetEnvironmentVariable($name,$null,'Process')}
+  foreach($name in @('NODE_OPTIONS','NODE_PATH','ELECTRON_RUN_AS_NODE','FREE_REBUILD_DEBUG_PORT','FREE_REBUILD_READONLY_INSPECTION','FREE_REBUILD_METADATA_INSPECTION','FLYME_UPDATE_PLAN','FLYME_UPDATE_CODE','FLYME_UPDATE_PS')){[Environment]::SetEnvironmentVariable($name,$null,'Process')}
   Start-Process -FilePath (Join-Path $Target 'Free-Rebuild.exe') -WorkingDirectory $Target -WindowStyle Normal
 }
 function Install-FlymePackage($Installer,$Target) {
   foreach($name in @('NODE_OPTIONS','NODE_PATH','ELECTRON_RUN_AS_NODE')){[Environment]::SetEnvironmentVariable($name,$null,'Process')}
   $process=Start-Process -FilePath $Installer -ArgumentList ('/S /D='+$Target) -WorkingDirectory ([IO.Path]::GetDirectoryName($Installer)) -WindowStyle Hidden -Wait -PassThru
+  if($process.ExitCode -eq 23){throw '等待当前安装目录内的 Flyme 或 Signal 进程退出超时。请退出旧版窗口及托盘后重试。'}
   if($process.ExitCode -ne 0){throw ('安装未完成（退出码 '+$process.ExitCode+'），请保留原安装目录检查')}
 }
 function Show-FlymeUpdateError($Message) {
@@ -69,7 +70,7 @@ function Watch-FlymeUpdate($PlanFile) {
   }
 }
 function Invoke-FlymeUpdate($PlanFile) {
-  $plan=$null;$parent=$null;$exited=$false
+  $plan=$null;$parent=$null;$startupLock=$null;$exited=$false
   try {
     $plan=[IO.File]::ReadAllText($PlanFile)|ConvertFrom-Json
     if($plan.version -notmatch '^\d+\.\d+\.\d+$' -or $plan.sha256 -notmatch '^[a-f0-9]{64}$' -or $plan.size -lt 2 -or $plan.size -gt 1073741824){throw '更新计划无效'}
@@ -80,6 +81,8 @@ function Invoke-FlymeUpdate($PlanFile) {
     if((Get-Item -LiteralPath $plan.installer).Length -ne $plan.size -or (Get-FlymeFileHash $plan.installer) -ne $plan.sha256){throw '安装包再次校验失败'}
     $parent=[Diagnostics.Process]::GetProcessById([int]$plan.parentPid)
     if(-not [string]::Equals($parent.MainModule.FileName,(Join-Path $plan.directory 'Free-Rebuild.exe'),[StringComparison]::OrdinalIgnoreCase)){throw '退出进程与当前安装不匹配'}
+    $lockFile=Join-Path ([IO.Path]::GetDirectoryName($job)) 'installing.lock'
+    $startupLock=[IO.File]::Open($lockFile,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     Write-FlymeUpdateJson $plan.ready @{ok=$true}
     if(-not $parent.WaitForExit(120000)){throw '等待软件正常退出超时，未启动安装'}
     $exited=$true
@@ -102,14 +105,19 @@ function Invoke-FlymeUpdate($PlanFile) {
       [IO.Directory]::Delete($job)
     } catch {$message+='；更新缓存未能清理：'+$_.Exception.Message}
     Write-FlymeUpdateJson $plan.result @{phase='updated';version=$plan.version;message=$message}
+    $startupLock.Dispose();$startupLock=$null
     Start-FlymeApplication $plan.directory
   } catch {
     $message=$_.Exception.Message
+    if($null -ne $startupLock){$startupLock.Dispose();$startupLock=$null}
     if($null -ne $plan){
       Write-FlymeUpdateJson $plan.result @{phase='error';version=$plan.version;message=('重启更新未完成：'+$message)}
       if(-not (Test-Path -LiteralPath $plan.ready)){Write-FlymeUpdateJson $plan.ready @{ok=$false;message=$message}}
     }
     if($exited){Show-FlymeUpdateError $message}
     exit 1
-  } finally {if($null -ne $parent){$parent.Dispose()}}
+  } finally {
+    if($null -ne $startupLock){$startupLock.Dispose()}
+    if($null -ne $parent){$parent.Dispose()}
+  }
 }

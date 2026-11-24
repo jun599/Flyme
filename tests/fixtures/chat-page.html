@@ -18,7 +18,7 @@ class PublicNativeImManager {
   get chat(){return this.currentChat;}
 }
 window.appImManager=new PublicNativeImManager();
-window.telegramContextFixture={global:{auth:{state:'authorizationStateReady'},chats:{byId:{},lastMessageIds:{all:{}}},users:{byId:{}},messages:{byChatId:{}}},list:{}};
+window.telegramContextFixture={global:{auth:{state:'authorizationStateReady'},currentUserId:'90001',sharedState:{settings:{messageSendKeyCombo:'enter'}},chats:{byId:{},lastMessageIds:{all:{}}},users:{byId:{'90001':{id:'90001',isSelf:true}}},messages:{byChatId:{}}},list:{}};
 function nativeTelegramContext(kind,value){
   window.appImManager.chat.peerId=value||0;
   window.telegramContextFixture.list={chatId:value||'',type:'thread'};
@@ -46,11 +46,16 @@ if(platform==='whatsapp')window.require=name=>{
   throw Error('Unavailable authored native fixture module: '+name);
 };
 const value = () => 'value' in editor() ? editor().value : editor().innerText;
-const sent = [], attempts = [], inputs = [], keys = [];
+const sent = [], attempts = [], inputs = [], keys = [], sendModes = [];
 let holdSend = false, sendOnKeyUp = false, dynamicSend = false;
-function commit() { const text=value(); if (!text.trim()) return; attempts.push(text); if (holdSend) return; sent.push(text); if ('value' in editor()) editor().value='';else editor().textContent='';editor().dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'})); }
+function commit({silent=false}={}) { const text=value(); if (!text.trim()) return; attempts.push(text); if (holdSend) return; sent.push(text);sendModes.push({text,silent}); if ('value' in editor()) editor().value='';else editor().textContent='';editor().dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'})); }
 const bindSend = button => button.addEventListener('click', e=>{ e.preventDefault();commit(); });
 bindSend(document.querySelector('button'));
+if(platform==='telegram-z')document.querySelector('.send.Button').addEventListener('contextmenu',event=>{
+  event.preventDefault();document.querySelector('.CustomSendMenu_items')?.remove();
+  const menu=document.createElement('div');menu.className='CustomSendMenu_items';menu.innerHTML='<button class="MenuItem"><i class="icon-mute"></i>Send without sound</button>';
+  menu.querySelector('button').addEventListener('click',()=>{commit({silent:true});menu.remove();});document.querySelector('.middle-column-footer').append(menu);
+});
 function updateSendControl() {
   if(!dynamicSend || platform!=='whatsapp')return;
   const prior=document.querySelector('footer button');if(!prior)return;
@@ -60,10 +65,11 @@ function updateSendControl() {
 }
 document.querySelector('form')?.addEventListener('submit', e=>e.preventDefault());
 document.addEventListener('input', e=>{inputs.push({type:e.inputType,text:value()});updateSendControl();});
-document.addEventListener('keydown', e=>{keys.push({key:e.key,shift:e.shiftKey,composing:e.isComposing});if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();commit();}});
+document.addEventListener('keydown', e=>{keys.push({key:e.key,shift:e.shiftKey,composing:e.isComposing});const modifiedRequired=platform==='telegram-z'&&(telegramContextFixture.global.sharedState.settings.messageSendKeyCombo==='ctrl-enter'||editor().hasAttribute('data-dropzone'));if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&(!modifiedRequired||e.ctrlKey||e.metaKey)){e.preventDefault();commit();}});
 document.addEventListener('keyup', e=>{if(sendOnKeyUp&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing)commit();});
 window.fixture = {
-  sent, attempts, inputs, keys,
+  sent, attempts, inputs, keys, sendModes,
+  nativeSendSettings(combo,expanded=false){if(!['enter','ctrl-enter'].includes(combo))throw Error('Unknown fixture send key preference');telegramContextFixture.global.sharedState.settings.messageSendKeyCombo=combo;editor().toggleAttribute('data-dropzone',expanded);},
   append(text, options={}) {
     const own=options.own, number=options.id || ++id, row=document.createElement('div');
     if(platform==='whatsapp'){row.className=own?'message-out':'message-in';row.dataset.id=String(number).includes('@')?String(number):`${!!own}_${document.querySelector('section').dataset.id}_${number}`;row.innerHTML='<span class="selectable-text"></span>';}

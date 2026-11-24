@@ -1,22 +1,31 @@
 'use strict';
 
-// Local implementation of the confirmed Free bulk/cron model. Native platform
-// execution is injected; this module never treats a resolved promise as delivery.
+// Local bulk/cron scheduler. Broadcast concurrency follows the user's current
+// requirements; it is not a claim of equivalence to Free's original scheduler.
+// Native execution is injected; a resolved promise alone is never delivery.
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
+const {performance} = require('node:perf_hooks');
 const {AtomicWriter}=require('./atomic-writer.cjs');
 const {findMediaSyncMembers,mediaSyncReceipts}=require('./media-sync-scope.cjs');
-const PLATFORMS = new Set(['whatsapp', 'telegram-k']);
+const PLATFORMS = new Set(['whatsapp', 'telegram-k', 'telegram-z']);
 const MEMBER_STATES = new Set(['waiting', 'sending', 'complete', 'fail', 'uncertain']);
 const JOB_STATES = new Set(['waiting', 'waitSending', 'paused', 'stopped', 'blocked', 'complete', 'outTime']);
 const MAX_BYTES = 64 * 1024 * 1024;
+// Supported native adapters cap prepared operations at 20 per
+// account. Keep excess recipients waiting before allocating a native operation.
+const MAX_ACCOUNT_EXECUTIONS = 20;
 const clone = value => structuredClone(value);
 // Injected in-memory stores can confirm synchronously; the production file
 // writer confirms asynchronously. Both publish only after durable success.
 const afterSave=(value,done)=>value&&typeof value.then==='function'?value.then(done):done(value);
-const scheduledWindowOpen=(job,now)=>job.sendType!=='scheduled'||job.execTime<now&&now<job.outTime;
+const hasDailyWindow=job=>job.sendType==='scheduled'||job.dailySend==='everyDay';
+const windowStart=job=>job.execTime+(job.sendType==='scheduled'?1:0);
+const scheduledWindowOpen=(job,now)=>!hasDailyWindow(job)||windowStart(job)<=now&&now<job.outTime;
 const confirmedMembers=members=>Array.isArray(members)&&members.length>0&&members.every(member=>member?.status==='complete'&&member.submitted===true&&(member.mediaResults===undefined||Array.isArray(member.mediaResults)&&member.mediaResults.every(receipt=>receipt?.status==='submitted'&&!['pending','failed','blocked'].includes(receipt.localUpdateState))));
+const submittedMedia=(job,member)=>job.mediaList.length>0&&job.mediaList.every((ref,index)=>member.mediaResults?.some(receipt=>receipt.index===index&&receipt.assetId===ref.assetId&&receipt.status==='submitted'));
+const submittedTarget=(job,member)=>job.mediaList.length?submittedMedia(job,member):member.textReceipt!==undefined;
 const text = (value, label, max = 200) => {
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\0-\x1f]/.test(value)) throw new Error(`${label}无效`);
   return value;
@@ -34,11 +43,11 @@ function normalizeTargets(values) {
 }
 function targetReferences(value,platform,targets) {
   if(value===undefined)return undefined;
-  if(!['whatsapp','telegram-k'].includes(platform)||!value||typeof value!=='object'||Array.isArray(value)||Object.getPrototypeOf(value)!==Object.prototype)throw new Error('目标号码引用无效');
+  if(!['whatsapp','telegram-k','telegram-z'].includes(platform)||!value||typeof value!=='object'||Array.isArray(value)||Object.getPrototypeOf(value)!==Object.prototype)throw new Error('目标号码引用无效');
   const allowed=new Set(targets),result={};
   for(const key of Reflect.ownKeys(value)){
     const property=Object.getOwnPropertyDescriptor(value,key),phone=property?.value;
-    const validKey=typeof key==='string'&&(platform==='telegram-k'?/^menu_[1-9]\d{0,15}$/.test(key)&&Number.isSafeInteger(Number(key.slice(5))):/^\d{1,100}@(c\.us|lid)$/.test(key));
+    const validKey=typeof key==='string'&&(platform==='telegram-z'?/^menu_[1-9]\d{0,19}$/.test(key):platform==='telegram-k'?/^menu_[1-9]\d{0,15}$/.test(key)&&Number.isSafeInteger(Number(key.slice(5))):/^\d{1,100}@(c\.us|lid)$/.test(key));
     if(!validKey||!allowed.has(key)||!Object.hasOwn(property,'value')||typeof phone!=='string'||!/^\d{1,100}$/.test(phone))throw new Error('目标号码引用无效');
     result[key]=phone;
   }
@@ -53,7 +62,14 @@ function mediaReceipts(value,mediaList) {
     seen.add(item.index);return{index:item.index,assetId:item.assetId,status:item.status,...(item.status==='submitted'?{messageId:item.messageId}:{}),...(item.groupedId?{groupedId:item.groupedId}:{}),...(item.localUpdateState?{localUpdateState:item.localUpdateState,localUpdateId:item.localUpdateId}:{})};
   });
 }
+function textReceipt(value) {
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.getPrototypeOf(value)!==Object.prototype||Reflect.ownKeys(value).length!==1||!Object.hasOwn(value,'messageId'))throw new Error('文字提交回执无效');
+  return{messageId:text(value.messageId,'文字提交回执',512)};
+}
 function reconcileMemberResult(job,member,result,scope) {
+  // Durable per-item acceptance is already the product's submission boundary.
+  // Waiting for native cleanup must not demote that evidence or resend it.
+  if(member.status==='complete'&&member.submitted===true&&submittedTarget(job,member))return;
   let invalid=false;
   try{
     const receipts=mediaReceipts(result?.receipts,job.mediaList);
@@ -162,12 +178,14 @@ function fileStorage(file) {
 }
 function validateState(state) {
   if (!state || state.version!==1 || !Array.isArray(state.jobs) || state.jobs.length>1000) throw new Error('任务存储格式无效，已保留原件');
-  const ids=new Set();
+  const ids=new Set(),queueOrders=new Set();
   for(const job of state.jobs) {
     text(job?.id,'任务ID',128);text(job.accountId,'账号ID',128);text(job.ownerId,'登录账号ID');
     if(ids.has(job.id)||!PLATFORMS.has(job.platform)||!JOB_STATES.has(job.status)||!['broadcast','cron'].includes(job.kind)||!['immediately','scheduled'].includes(job.sendType)||!['once','everyDay'].includes(job.dailySend))throw new Error('任务存储格式无效，已保留原件');ids.add(job.id);
+    if(job.queueOrder!==undefined){if(!Number.isSafeInteger(job.queueOrder)||job.queueOrder<1||queueOrders.has(job.queueOrder))throw new Error('任务调度顺序无效，已保留原件');queueOrders.add(job.queueOrder);}
     if(!Array.isArray(job.members)||!job.members.length||job.members.length>10000||!Array.isArray(job.messageList)||!Array.isArray(job.mediaList)||!Array.isArray(job.membersRecord))throw new Error('任务存储列表无效，已保留原件');
-    const targets=new Set();for(const member of job.members){text(member?.uid,'发送对象');if(targets.has(member.uid)||!MEMBER_STATES.has(member.status)||member.text!==undefined&&(typeof member.text!=='string'||member.text.length>12000))throw new Error('任务成员状态无效，已保留原件');targets.add(member.uid);mediaReceipts(member.mediaResults,job.mediaList);}
+    const targets=new Set();for(const member of job.members){text(member?.uid,'发送对象');if(targets.has(member.uid)||!MEMBER_STATES.has(member.status)||member.text!==undefined&&(typeof member.text!=='string'||member.text.length>12000))throw new Error('任务成员状态无效，已保留原件');targets.add(member.uid);mediaReceipts(member.mediaResults,job.mediaList);if(member.textReceipt!==undefined){textReceipt(member.textReceipt);if(job.mediaList.length||!['complete','uncertain'].includes(member.status)||typeof member.attemptId!=='string'||!member.attemptId)throw new Error('文字提交回执状态无效');}}
+    for(const record of job.membersRecord)for(const member of record?.members||[])if(member.textReceipt!==undefined)textReceipt(member.textReceipt);
     targetReferences(job.targetReferences,job.platform,targets);
     if(job.messageList.some(value=>typeof value!=='string'||value.length>12000)||job.messageList.length>1000||job.mediaList.length>50)throw new Error('任务内容无效，已保留原件');
     number(job.execTime,'执行时间',0,8640000000000000);number(job.outTime,'过期时间',job.execTime+1,8640000000000000);number(job.stepMin,'最小间隔',0,86400);number(job.stepMax,'最大间隔',job.stepMin,86400);number(job.nextRunAt,'下次执行时间',0,8640000000000000);
@@ -176,14 +194,14 @@ function validateState(state) {
 }
 
 class MessageJobs {
-  constructor({file,storage,execute,getBinding,supportsMedia=false,readOnly=false,now=Date.now,random=Math.random,setTimer=setTimeout,clearTimer=clearTimeout,onChange=()=>{},onStateChange=null,intervalMs=5000,executionTimeoutMs=60000}={}) {
+  constructor({file,storage,execute,getBinding,supportsMedia=false,readOnly=false,now=Date.now,random=Math.random,setTimer=setTimeout,clearTimer=clearTimeout,onChange=()=>{},onStateChange=null,onTiming=()=>{},timingNow=()=>performance.now(),intervalMs=5000,executionTimeoutMs=60000}={}) {
     this.storage=storage||fileStorage(file);
     if(typeof this.storage.load!=='function'||typeof this.storage.save!=='function')throw new Error('任务存储接口无效');
-    for(const fn of [now,random,setTimer,clearTimer,onChange])if(typeof fn!=='function')throw new Error('任务运行接口无效');
+    for(const fn of [now,random,setTimer,clearTimer,onChange,onTiming,timingNow])if(typeof fn!=='function')throw new Error('任务运行接口无效');
     if(onStateChange!==null&&typeof onStateChange!=='function')throw new Error('任务运行接口无效');
-    Object.assign(this,{execute,getBinding,supportsMedia,readOnly:readOnly===true,now,random,setTimer,clearTimer,onChange,onStateChange,intervalMs,executionTimeoutMs});
+    Object.assign(this,{execute,getBinding,supportsMedia,readOnly:readOnly===true,now,random,setTimer,clearTimer,onChange,onStateChange,onTiming,timingNow,intervalMs,executionTimeoutMs});
     number(intervalMs,'调度间隔',1,60000);number(executionTimeoutMs,'执行超时',1,3600000);
-    this.state=clone(validateState(this.storage.load()));this.active=new Map();this.lateExecutions=new Map();this.dispatchOrder=[];this.started=false;this.closed=false;this.timer=null;this.halted=false;this.pendingState=null;this.pendingCommit=null;this.persistenceError=null;this.closeTask=null;this.storageError='';this.observerError='';this.schedulerError='';
+    this.state=clone(validateState(this.storage.load()));this.active=new Map();this.lateExecutions=new Map();this.lastDispatchedByAccount=new Map();this.started=false;this.closed=false;this.timer=null;this.halted=false;this.pendingState=null;this.pendingCommit=null;this.persistenceError=null;this.closeTask=null;this.storageError='';this.observerError='';this.schedulerError='';
     const restored=clone(this.state);let changed=false;
     for(const job of restored.jobs) {
       if(job.running){job.running=false;changed=true;}
@@ -191,17 +209,58 @@ class MessageJobs {
       job.progressUids=job.members.filter(member=>member.status==='waiting').map(member=>member.uid);
       if(job.status==='waitSending'){job.status='waiting';changed=true;}
     }
+    // Old files have no authorization sequence. Migrate only already-authorized
+    // waiting work in stable creation order; new start/resume persists its order.
+    let queueOrder=Math.max(0,...restored.jobs.map(job=>job.queueOrder||0));
+    for(const job of [...restored.jobs].reverse().sort((left,right)=>left.createdAt-right.createdAt))if((['waiting','waitSending'].includes(job.status)||job.dailySend==='everyDay'&&['complete','outTime'].includes(job.status))&&job.queueOrder===undefined){
+      if(!Number.isSafeInteger(++queueOrder))throw new Error('任务调度顺序已达到上限');job.queueOrder=queueOrder;changed=true;
+    }
     if(!this.readOnly){const compacted=this.compactHistory(restored);if(changed||compacted!==restored)this.commit(compacted);}
   }
-  pendingAccounts(){return new Set([...this.active.keys(),...[...this.lateExecutions.values()].map(value=>value.accountId)]);}
-  accountBusy(id){return this.active.has(id)||[...this.lateExecutions.values()].some(value=>value.accountId===id);}
-  runtime(){return{started:this.started,closed:this.closed,halted:this.halted,storageError:this.storageError,observerError:this.observerError,schedulerError:this.schedulerError,activeAccountIds:[...this.pendingAccounts()],pendingJobIds:[...new Set([...this.lateExecutions.keys(),...[...this.active.values()].map(scope=>scope.jobId)])]};}
+  *pendingScopes(){yield* this.active.values();for(const {scope} of this.lateExecutions.values())if(!this.active.has(scope.id))yield scope;}
+  pendingAccounts(){return new Set([...this.pendingScopes()].map(scope=>scope.accountId));}
+  accountBusy(id){return [...this.pendingScopes()].some(scope=>scope.accountId===id);}
+  jobBusy(id){return [...this.pendingScopes()].some(scope=>scope.jobId===id);}
+  memberBusy(id,uid){return [...this.pendingScopes()].some(scope=>scope.jobId===id&&scope.uid===uid);}
+  targetBusy(accountId,uid){return [...this.pendingScopes()].some(scope=>scope.accountId===accountId&&scope.uid===uid);}
+  runtime(){const scopes=[...this.pendingScopes()];return{started:this.started,closed:this.closed,halted:this.halted,storageError:this.storageError,observerError:this.observerError,schedulerError:this.schedulerError,activeAccountIds:[...new Set(scopes.map(scope=>scope.accountId))],pendingJobIds:[...new Set(scopes.map(scope=>scope.jobId))],pendingMembers:scopes.map(({jobId,accountId,uid,attemptId})=>({jobId,accountId,uid,attemptId}))};}
+  refreshJobState(job){
+    job.running=job.members.some(member=>member.status==='sending');
+    job.progressUids=job.members.filter(member=>member.status==='waiting').map(member=>member.uid);
+    if(['paused','stopped','outTime','complete'].includes(job.status)||job.status==='blocked'&&job.reasonCode!=='uncertain-submission')return;
+    job.status=job.running?'waitSending':job.progressUids.length?'waiting':job.members.some(member=>member.status==='uncertain')?'blocked':'waiting';
+    job.reasonCode=job.status==='blocked'?'uncertain-submission':'';
+  }
+  dispatchQueue(now){
+    const jobs=new Map(this.state.jobs.map(job=>[job.id,job]));
+    const order=this.state.jobs.filter(job=>job.queueOrder!==undefined).sort((left,right)=>left.queueOrder-right.queueOrder).map(job=>job.id);
+    const waitingOwners=new Map(),accountOrders=new Map();
+    for(const [accountId,id]of this.lastDispatchedByAccount)if(jobs.get(id)?.accountId!==accountId)this.lastDispatchedByAccount.delete(accountId);
+    for(const id of order){
+      const job=jobs.get(id);let queue=accountOrders.get(job.accountId);if(!queue){queue=[];accountOrders.set(job.accountId,queue);}queue.push(id);
+      if(!['waiting','waitSending'].includes(job.status)||!scheduledWindowOpen(job,now))continue;
+      let targets=waitingOwners.get(job.accountId);if(!targets){targets=new Map();waitingOwners.set(job.accountId,targets);}
+      for(const member of job.members)if(member.status==='waiting'&&!targets.has(member.uid))targets.set(member.uid,id);
+    }
+    return {jobs,order,accountOrders,waitingOwners};
+  }
+  dispatchMember(job,waitingOwners){
+    if(!['waiting','waitSending'].includes(job.status))return null;
+    const scopes=[...this.pendingScopes()];
+    // A task reserves one next member until its first identity check and durable
+    // start finish. Cron additionally retains its original task-local sequence.
+    if(scopes.some(scope=>scope.jobId===job.id&&(!scope.dispatched||job.kind==='cron'))||scopes.filter(scope=>scope.accountId===job.accountId).length>=MAX_ACCOUNT_EXECUTIONS)return null;
+    const available=member=>{const first=waitingOwners.get(job.accountId)?.get(member.uid);return(!first||first===job.id)&&!scopes.some(scope=>scope.accountId===job.accountId&&scope.uid===member.uid);};
+    const member=job.members.find(member=>member.status==='waiting'&&(job.kind==='cron'||available(member)));
+    return member&&available(member)?member:null;
+  }
   snapshot(){return {...clone(this.state),runtime:this.runtime()};}
   find(id,state=this.state){const job=state.jobs.find(job=>job.id===id);if(!job)throw new Error('任务不存在');return job;}
   assertWritable(){if(this.readOnly)throw new Error('只读检查期间不改写任务或执行消息');if(this.closed)throw new Error('任务调度器已关闭');if(this.halted)throw new Error('任务持久化失败，已停止执行，请先恢复存储');}
   // Trusted local observers may inspect committed state and request a snapshot
   // only when needed. The original onChange contract remains an isolated copy.
   notify(){try{if(this.onStateChange)this.onStateChange(this);else this.onChange(this.snapshot());}catch{this.observerError='observer-failed';}}
+  timing(phase,durationMs){try{this.onTiming({phase,durationMs});}catch{this.observerError='timing-observer-failed';}}
   async prepare(){await this.storage.prepare?.();await this.flush();}
   async flush(){while(this.pendingCommit)await this.pendingCommit;if(this.halted)throw this.persistenceError||new Error('任务持久化失败，已停止执行');}
   compactHistory(state){
@@ -209,7 +268,7 @@ class MessageJobs {
     const jobs=state.jobs.flatMap(job=>{
       // Only the final, durable confirmation is disposable. A paused/stopped
       // intent, a live executor, and unresolved media display receipts survive.
-      if(job.status==='complete'&&!job.running&&!this.active.has(job.accountId)&&job.dailySend!=='everyDay'&&confirmedMembers(job.members)){changed=true;return[];}
+      if(job.status==='complete'&&!job.running&&!this.jobBusy(job.id)&&job.dailySend!=='everyDay'&&confirmedMembers(job.members)){changed=true;return[];}
       const records=job.membersRecord.filter(record=>!confirmedMembers(record?.members));
       if(records.length===job.membersRecord.length)return[job];
       changed=true;return[{...job,membersRecord:records}];
@@ -225,9 +284,9 @@ class MessageJobs {
   commit(next) {
     if(this.readOnly)throw new Error('只读检查期间不改写任务');
     if(this.pendingCommit)throw new Error('任务持久化尚未结束，不能覆盖未确认状态');
-    next=this.compactHistory(next);
+    const startedAt=this.timingNow();next=this.compactHistory(next);
     let pending;
-    const settled=()=>{if(pending&&this.pendingCommit===pending)this.pendingCommit=null;};
+    const settled=()=>{if(pending&&this.pendingCommit===pending)this.pendingCommit=null;this.timing('state-save',this.timingNow()-startedAt);};
     const failed=error=>{settled();this.pendingState=clone(next);this.recoverSending(this.pendingState);this.halted=true;this.persistenceError=error;this.storageError='persistence-failed';this.clearWake();this.notify();throw error;};
     const saved=()=>{settled();this.state=next;this.notify();};
     let result;try{result=this.storage.save(next);}catch(error){return failed(error);}
@@ -241,32 +300,34 @@ class MessageJobs {
   mutate(action){if(this.pendingCommit)return this.pendingCommit.then(()=>this.mutate(action));this.assertWritable();const next=clone(this.state);const value=action(next);return afterSave(this.commit(next),()=>{this.wake();return clone(value);});}
   create(input){return this.mutate(state=>{if(state.jobs.length>=1000)throw new Error('任务数已达到1000');const job=normalizeJob(input,this.now(),()=>this.randomValue());state.jobs.unshift(job);return job;});}
   createMany(inputs){return this.mutate(state=>{if(!Array.isArray(inputs)||!inputs.length||state.jobs.length+inputs.length>1000)throw new Error('任务列表无效或超过1000项');const jobs=inputs.map(input=>normalizeJob(input,this.now(),()=>this.randomValue()));state.jobs.unshift(...jobs);return jobs;});}
-  update(id,input){return this.mutate(state=>{const old=this.find(id,state);if(this.accountBusy(old.accountId)||old.members.some(member=>['sending','uncertain','complete'].includes(member.status)||member.mediaResults?.some(receipt=>receipt.status==='submitted')))throw new Error('已执行或结果未明的任务不可改写，请复制为新任务');const merged={...old,...input};if(['specifiedDate','hours','minutes','sendType'].some(key=>Object.hasOwn(input,key))&&!Object.hasOwn(input,'execTime')){delete merged.execTime;if(!Object.hasOwn(input,'outTime'))delete merged.outTime;}const job=normalizeJob(merged,this.now(),()=>this.randomValue());Object.assign(job,{id:old.id,createdAt:old.createdAt,membersRecord:clone(old.membersRecord)});state.jobs[state.jobs.indexOf(old)]=job;return job;});}
-  pause(id){this.cancelLateRecovery(id);return afterSave(this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped','outTime'].includes(job.status))throw new Error('当前任务不能暂停');job.status='paused';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
+  update(id,input){return this.mutate(state=>{const old=this.find(id,state);if(this.jobBusy(id)||old.members.some(member=>['sending','uncertain','complete'].includes(member.status)||member.mediaResults?.some(receipt=>receipt.status==='submitted')))throw new Error('已执行或结果未明的任务不可改写，请复制为新任务');const merged={...old,...input};if(['specifiedDate','hours','minutes','sendType'].some(key=>Object.hasOwn(input,key))&&!Object.hasOwn(input,'execTime')){delete merged.execTime;if(!Object.hasOwn(input,'outTime'))delete merged.outTime;}const job=normalizeJob(merged,this.now(),()=>this.randomValue());Object.assign(job,{id:old.id,createdAt:old.createdAt,membersRecord:clone(old.membersRecord)});state.jobs[state.jobs.indexOf(old)]=job;return job;});}
+  pause(id){return afterSave(this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped','outTime'].includes(job.status))throw new Error('当前任务不能暂停');job.status='paused';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
   async accountUnavailable(accountId){
-    for(const [id,execution] of this.lateExecutions)if(execution.accountId===accountId)this.cancelLateRecovery(id);
-    const scope=this.active.get(accountId);if(!scope)return false;
-    scope.recoveryCancelled=true;
-    // Closing a view is an intent to stop this captured execution, not an
-    // assertion that a request already handed to the native site was revoked.
-    // Mark preparation before awaiting disk: its Promise may settle meanwhile.
-    if((scope.nativeCalled??scope.called)!==true)scope.cancelledPreparing=true;
+    const scopes=[...this.pendingScopes()].filter(scope=>scope.accountId===accountId);if(!scopes.length)return false;
+    const retained=scope=>this.active.get(scope.id)===scope||this.lateExecutions.get(scope.id)?.scope===scope;
+    // Mark every preparation before awaiting disk: one operation may settle
+    // while the other recipients are still waiting for durable cancellation.
+    for(const scope of scopes)if((scope.nativeCalled??scope.called)!==true)scope.cancelledPreparing=true;
     const savePause=()=>{
       if(this.pendingCommit)return this.pendingCommit.then(savePause);
-      if(this.closed||this.active.get(accountId)!==scope)return false;
+      if(this.closed||!scopes.some(retained))return false;
       return this.mutate(state=>{
-        if(this.active.get(accountId)!==scope)return false;
-        const job=state.jobs.find(value=>value.id===scope.jobId&&value.accountId===accountId);if(!job||['complete','outTime'].includes(job.status))return false;
-        if(!['stopped','blocked'].includes(job.status)){job.status='paused';job.reasonCode='account-view-unavailable';}
-        if(scope.called!==true){const member=job.members.find(value=>scope.attemptId?value.attemptId===scope.attemptId:value.status==='waiting');if(member?.status==='waiting'){member.submitted=false;member.reasonCode='account-view-unavailable';}}
-        job.updatedAt=this.now();return true;
+        let changed=false;
+        for(const scope of scopes){
+          if(!retained(scope))continue;
+          const job=state.jobs.find(value=>value.id===scope.jobId&&value.accountId===accountId);if(!job||['complete','outTime'].includes(job.status))continue;
+          if(!['stopped','blocked'].includes(job.status)){job.status='paused';job.reasonCode='account-view-unavailable';}
+          if(scope.called!==true){const member=job.members.find(value=>value.uid===scope.uid);if(member?.status==='waiting'){member.submitted=false;member.reasonCode='account-view-unavailable';}}
+          job.updatedAt=this.now();changed=true;
+        }
+        return changed;
       });
     };
     try{return await savePause();}
     finally{
-      // Even a failed write must release the obsolete scope; halted and its
-      // pendingState keep the unsaved intent. Never interrupt a newer scope.
-      if(this.active.get(accountId)===scope&&!scope.controller.signal.aborted){
+      // A failed pause still interrupts these exact captured scopes. It must
+      // neither resume a target nor cancel a replacement scope for that target.
+      for(const scope of scopes)if(retained(scope)&&!scope.controller.signal.aborted){
         scope.interruptionCode='account-view-unavailable';
         if((scope.nativeCalled??scope.called)!==true){scope.cancelledPreparing=true;if(scope.called!==true)scope.nativeCalled=false;}
         scope.controller.abort(new Error('account-view-unavailable'));
@@ -274,16 +335,12 @@ class MessageJobs {
     }
   }
   supportsJobMedia(job){return !job.mediaList.length||this.supportsMedia===true||typeof this.supportsMedia==='function'&&this.supportsMedia(job.platform,clone(job.mediaList))===true;}
-  resume(id){return this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped'].includes(job.status))throw new Error('已结束任务不能继续');if(this.lateExecutions.has(id))throw new Error('原提交尚未结束，请等待原站结果');if(job.members.some(member=>member.status==='uncertain')&&!job.members.some(member=>member.status==='waiting'))throw new Error('有提交结果未明的成员，请先核对结果');if(!this.supportsJobMedia(job))throw new Error('任务附件格式暂不支持发送或缺少本地资产，任务和原文件仍保留；请编辑后移除或替换附件。支持 PNG/JPEG/GIF/WebP 图片和 MP4/MOV/WebM 视频');job.status='waiting';job.reasonCode='';job.nextRunAt=this.now();job.updatedAt=this.now();return job;});}
-  stop(id){this.cancelLateRecovery(id);return afterSave(this.mutate(state=>{const job=this.find(id,state);job.status='stopped';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
-  cancelLateRecovery(id){
-    const execution=this.lateExecutions.get(id);if(execution)execution.scope.recoveryCancelled=true;
-    for(const scope of this.active.values())if(scope.jobId===id)scope.recoveryCancelled=true;
-  }
-  cancelPreparing(job){const scope=this.active.get(job.accountId);if(scope?.jobId===job.id&&(scope.called!==true||scope.phase==='preparing'&&scope.nativeCalled===false)){if(scope.called!==true)scope.nativeCalled=false;scope.cancelledPreparing=true;scope.interruptionCode='cancelled-before-submit';scope.controller.abort(new Error('cancelled-before-submit'));}}
-  remove(id){return this.mutate(state=>{const job=this.find(id,state);if(this.accountBusy(job.accountId))throw new Error('当前提交尚未结束，不能移除结果记录');state.jobs.splice(state.jobs.indexOf(job),1);return {removed:true,id};});}
-  resolveUncertain(id,uid,resolution){return this.mutate(state=>{const job=this.find(id,state),member=job.members.find(member=>member.uid===uid);if(!member||member.status!=='uncertain'||this.accountBusy(job.accountId))throw new Error('当前成员没有可核对的未明结果');if(!['submitted','not-submitted'].includes(resolution))throw new Error('必须明确选择已提交或未提交');if(resolution==='not-submitted'&&member.mediaResults?.some(item=>item.status==='submitted'))throw new Error('已有媒体明确提交，不能把整批标为未提交后重发；请先按逐项回执核对');this.cancelLateRecovery(id);member.status=resolution==='submitted'?'complete':'waiting';member.submitted=resolution==='submitted';member.reasonCode='manually-confirmed';job.status='paused';job.reasonCode='';job.progressUids=job.members.filter(member=>member.status==='waiting').map(member=>member.uid);return job;});}
-  retryFailed(id,uid){return this.mutate(state=>{const job=this.find(id,state),member=job.members.find(member=>member.uid===uid);if(this.accountBusy(job.accountId))throw new Error('当前提交尚未结束，不能重试失败成员');const receipts=member?.mediaResults||[],submitted=receipts.filter(item=>item.status==='submitted').length,unknown=receipts.some(item=>item.status==='uncertain'),retryable=!unknown&&(member?.submitted===false&&submitted===0||submitted>0&&submitted<job.mediaList.length);if(!member||member.status!=='fail'||!retryable)throw new Error('只有明确未提交的失败成员或剩余附件可重试');member.status='waiting';member.reasonCode='';job.status='paused';job.progressUids=job.members.filter(member=>member.status==='waiting').map(member=>member.uid);return job;});}
+  resume(id){return this.mutate(state=>{const job=this.find(id,state);if(['complete','stopped'].includes(job.status))throw new Error('已结束任务不能继续');if(job.members.some(member=>member.status==='uncertain')&&!job.members.some(member=>member.status==='waiting'))throw new Error('有提交结果未明的成员，请先核对结果');if(!job.members.some(member=>member.status==='waiting'))throw new Error('没有待发送成员，无需开始或继续');if(!this.supportsJobMedia(job))throw new Error('任务附件格式暂不支持发送或缺少本地资产，任务和原文件仍保留；请编辑后移除或更换附件。支持 PNG/JPEG/GIF/WebP 图片和 MP4/MOV/WebM 视频');const order=Math.max(0,...state.jobs.map(value=>value.queueOrder||0))+1;if(!Number.isSafeInteger(order))throw new Error('任务调度顺序已达到上限');job.queueOrder=order;job.status='waiting';job.reasonCode='';job.nextRunAt=this.now();job.updatedAt=this.now();this.refreshJobState(job);return job;});}
+  stop(id){return afterSave(this.mutate(state=>{const job=this.find(id,state);job.status='stopped';job.updatedAt=this.now();return job;}),job=>{this.cancelPreparing(job);return job;});}
+  cancelPreparing(job){for(const scope of this.active.values())if(scope.jobId===job.id&&(scope.called!==true||scope.phase==='preparing'&&scope.nativeCalled===false)){if(scope.called!==true)scope.nativeCalled=false;scope.cancelledPreparing=true;scope.interruptionCode='cancelled-before-submit';scope.controller.abort(new Error('cancelled-before-submit'));}}
+  remove(id){return this.mutate(state=>{const job=this.find(id,state);if(this.jobBusy(id))throw new Error('当前提交尚未结束，不能移除结果记录');state.jobs.splice(state.jobs.indexOf(job),1);return {removed:true,id};});}
+  resolveUncertain(id,uid,resolution){return this.mutate(state=>{const job=this.find(id,state),member=job.members.find(member=>member.uid===uid);if(!member||member.status!=='uncertain'||this.memberBusy(id,uid))throw new Error('当前成员没有可核对的未明结果');if(!['submitted','not-submitted'].includes(resolution))throw new Error('必须明确选择已提交或未提交');if(resolution==='not-submitted'&&member.mediaResults?.some(item=>item.status==='submitted'))throw new Error('已有媒体明确提交，不能把整批标为未提交后重发；请先按逐项回执核对');if(resolution==='not-submitted'&&member.textReceipt!==undefined)throw new Error('已有文字明确提交，不能标为未提交后重发');member.status=resolution==='submitted'?'complete':'waiting';member.submitted=resolution==='submitted';member.reasonCode='manually-confirmed';job.status='paused';job.reasonCode='';this.refreshJobState(job);return job;});}
+  retryFailed(id,uid){return this.mutate(state=>{const job=this.find(id,state),member=job.members.find(member=>member.uid===uid);if(this.jobBusy(id))throw new Error('当前提交尚未结束，不能重试失败成员');const receipts=member?.mediaResults||[],submitted=receipts.filter(item=>item.status==='submitted').length,unknown=receipts.some(item=>item.status==='uncertain'),retryable=!unknown&&(member?.submitted===false&&submitted===0||submitted>0&&submitted<job.mediaList.length);if(!member||member.status!=='fail'||!retryable)throw new Error('只有明确未提交的失败成员或剩余附件可重试');member.status='waiting';member.reasonCode='';job.status='paused';this.refreshJobState(job);return job;});}
   updateMediaLocalState(input){
     if(this.pendingCommit)return this.pendingCommit.then(()=>this.updateMediaLocalState(input));
     this.assertWritable();
@@ -311,22 +368,41 @@ class MessageJobs {
     return afterSave(this.commit(next),()=>{this.pendingState=null;this.halted=false;this.persistenceError=null;this.storageError='';this.notify();this.wake();return this.snapshot();});
   }
   recoverSending(state){
-    for(const job of state.jobs)for(const member of job.members)if(member.status==='sending'){
-      const scope=this.active.get(job.accountId),called=scope?.jobId===job.id?(scope.nativeCalled??scope.called)===true:true;
-      member.status=called?'uncertain':'waiting';member.submitted=called?null:false;member.reasonCode=called?'persistence-during-submit':'persistence-before-submit';job.status=called?'blocked':'paused';job.running=false;job.reasonCode=called?'uncertain-submission':'';job.progressUids=job.members.filter(value=>value.status==='waiting').map(value=>value.uid);
+    const scopes=[...this.pendingScopes()];
+    for(const job of state.jobs){
+      let changed=false;
+      const savedJob=this.state.jobs.find(value=>value.id===job.id);
+      for(const member of job.members){
+        const savedMember=savedJob?.members.find(value=>value.uid===member.uid&&value.attemptId===member.attemptId);
+        const unsavedCompletion=member.status==='complete'&&submittedTarget(job,member)&&savedMember?.status==='sending'&&!submittedTarget(savedJob,savedMember);
+        if(member.status!=='sending'&&!unsavedCompletion)continue;
+        const scope=scopes.find(value=>value.jobId===job.id&&value.uid===member.uid&&value.attemptId===member.attemptId),called=scope?(scope.nativeCalled??scope.called)===true:true;
+        member.status=called?'uncertain':'waiting';member.submitted=called?null:false;member.reasonCode=called?'persistence-during-submit':'persistence-before-submit';changed=true;
+      }
+      if(changed){const uncertain=job.members.some(member=>member.status==='uncertain');this.refreshJobState(job);job.status=uncertain?'blocked':'paused';job.reasonCode=uncertain?'uncertain-submission':'';}
     }
   }
   randomValue(){return number(this.random(),'随机数',0,1-Number.EPSILON);}
   clearWake(){if(this.timer!==null){this.clearTimer(this.timer);this.timer=null;}}
   wake(){
     if(!this.started||this.closed||this.halted)return;this.clearWake();const now=this.now();let delay=this.intervalMs;
-    const pending=this.pendingAccounts();
-    for(const job of this.state.jobs)if(job.status==='waiting'&&!pending.has(job.accountId)){const due=Math.max(job.nextRunAt,job.sendType==='scheduled'?job.execTime+1:0);delay=Math.min(delay,Math.max(0,due-now));}
+    const {waitingOwners}=this.dispatchQueue(now);
+    for(const job of this.state.jobs){
+      if(!['waiting','waitSending'].includes(job.status))continue;
+      if(hasDailyWindow(job)){
+        if(now>=job.outTime)continue;
+        // Window boundaries change target priority even while today's target
+        // or native capacity is occupied. Never miss a short authorized window.
+        if(now<windowStart(job)){delay=Math.min(delay,windowStart(job)-now);continue;}
+        delay=Math.min(delay,job.outTime-now);
+      }
+      if(this.dispatchMember(job,waitingOwners))delay=Math.min(delay,Math.max(0,job.nextRunAt-now));
+    }
     this.timer=this.setTimer(()=>{this.timer=null;this.tick().catch(()=>{this.schedulerError='scheduler-error';this.notify();}).finally(()=>this.wake());},delay);this.timer?.unref?.();
   }
   start(id){this.assertWritable();return afterSave(id===undefined?null:this.resume(id),job=>{this.started=true;this.wake();return job||this.snapshot();});}
   dailyRollDue(job,now) {
-    return job.sendType==='scheduled'&&job.dailySend==='everyDay'&&now>job.outTime&&this.active.get(job.accountId)?.jobId!==job.id&&!job.members.some(member=>member.status==='uncertain')&&!['paused','stopped','blocked'].includes(job.status);
+    return job.dailySend==='everyDay'&&now>job.outTime&&!this.jobBusy(job.id)&&!job.members.some(member=>member.status==='uncertain')&&!['paused','stopped','blocked'].includes(job.status);
   }
   rollDaily(job,now) {
     if(!this.dailyRollDue(job,now))return false;
@@ -345,23 +421,27 @@ class MessageJobs {
       for(const job of next.jobs){if(!this.rollDaily(job,now)&&expired(job)){job.status='outTime';job.reasonCode='expired';}}
       await this.commit(next);
     }
-    const work=[],pending=this.pendingAccounts(),jobs=new Map(this.state.jobs.map(job=>[job.id,job])),known=new Set(this.dispatchOrder),selected=new Set();
-    // Existing tasks keep their place; unshifted new tasks join the tail.
-    // Rotating after one target gives each account its own fair dispatch order.
-    this.dispatchOrder=this.dispatchOrder.filter(id=>jobs.has(id));
-    for(const job of this.state.jobs)if(!known.has(job.id))this.dispatchOrder.push(job.id);
-    for(const id of this.dispatchOrder) {
+    // A crash may leave final member results durable before the task's final
+    // status was saved. Finish that bookkeeping without dispatching a member.
+    for(const job of [...this.state.jobs])if(['waiting','waitSending'].includes(job.status)&&!job.members.some(member=>['waiting','sending'].includes(member.status)))await this.finishJob(job.id);
+    const work=[],{jobs,accountOrders,waitingOwners}=this.dispatchQueue(now),scan=[];
+    // Keep target priority in authorization order while rotating each account's
+    // scan start, so another account cannot reset its native-slot fairness.
+    for(const [accountId,order]of accountOrders){const after=order.indexOf(this.lastDispatchedByAccount.get(accountId))+1;scan.push(...order.slice(after),...order.slice(0,after));}
+    for(const id of scan) {
       const job=jobs.get(id);
-      if(job.status!=='waiting'||job.nextRunAt>now||this.active.has(job.accountId)||!scheduledWindowOpen(job,now))continue;
-      if(pending.has(job.accountId))continue;
-      const scope={jobId:job.id,controller:new AbortController(),called:false};this.active.set(job.accountId,scope);
-      selected.add(job.id);
+      if(job.nextRunAt>now||!scheduledWindowOpen(job,now))continue;
+      const member=this.dispatchMember(job,waitingOwners);if(!member)continue;
+      const scope={id:randomUUID(),jobId:job.id,accountId:job.accountId,uid:member.uid,attemptId:member.mediaResults?.some(receipt=>receipt.status==='submitted')&&member.attemptId||randomUUID(),controller:new AbortController(),called:false,dispatched:false};this.active.set(scope.id,scope);
+      // Includes account occupancy and main-loop/storage delays after due time;
+      // it is not the configured interval and must not be called network time.
+      this.timing('dispatch-overdue',Math.max(0,this.now()-Math.max(job.nextRunAt,job.sendType==='scheduled'?job.execTime+1:0)));
+      this.lastDispatchedByAccount.set(job.accountId,job.id);
       work.push(this.run(job.id,scope).finally(async()=>{
-        const released=this.active.get(job.accountId)===scope;if(released)this.active.delete(job.accountId);
+        const released=this.active.get(scope.id)===scope;if(released)this.active.delete(scope.id);
         try{const committed=await this.pruneHistory();if(released&&!committed)this.notify();}finally{this.wake();}
       }));
     }
-    this.dispatchOrder=this.dispatchOrder.filter(id=>!selected.has(id)).concat([...selected]);
     await Promise.all(work);return {started:work.length,blocked:this.storageError||''};
   }
   async binding(job,signal){
@@ -371,21 +451,28 @@ class MessageJobs {
     finally{this.clearTimer(timer);signal?.removeEventListener('abort',abort);}
   }
   async run(id,scope) {
-    let executing;
+    let executing,prepareFinishedAt,finalizeStartedAt;const cycleStartedAt=this.timingNow();
     try {
-      let job=this.find(id),member=job.members.find(member=>member.status==='waiting');
-      if(!member)return this.finishJob(id);
-      const block=reason=>this.mutate(state=>{const current=this.find(id,state);current.status='blocked';current.reasonCode=reason;current.running=false;return current;});
-      if(typeof this.execute!=='function')return block('executor-unavailable');
-      if(!this.supportsJobMedia(job))return block('media-unsupported');
+      let job=this.find(id),member=job.members.find(member=>member.uid===scope.uid&&member.status==='waiting');
+      if(!member)return await this.finishJob(id);
+      const block=reason=>this.mutate(state=>{const current=this.find(id,state);current.status='blocked';current.reasonCode=reason;current.running=current.members.some(member=>member.status==='sending');return current;});
+      if(typeof this.execute!=='function')return await block('executor-unavailable');
+      if(!this.supportsJobMedia(job))return await block('media-unsupported');
+      // Broadcast measures from this target's first identity check to the next
+      // target's start. Cron intentionally waits its interval after completion.
+      const start=this.now();
       const bound=await this.binding(job,scope.controller.signal);
       if(this.pendingCommit)await this.pendingCommit;
       if(this.closed||this.halted)return;
-      job=this.find(id);if(job.status!=='waiting'||!scheduledWindowOpen(job,this.now()))return;
-      if(!bound)return block('binding-unavailable');
-      const uid=member.uid,start=this.now();
-      await this.mutate(state=>{const current=this.find(id,state),target=current.members.find(member=>member.uid===uid);target.status='sending';target.submitted=null;if(!target.mediaResults?.some(receipt=>receipt.status==='submitted'))target.attemptId=randomUUID();target.startedAt=start;if(target.text===undefined)target.text=current.messageList.length?current.messageList[Math.floor(this.randomValue()*current.messageList.length)]:'';current.status='waitSending';current.running=true;current.progressUids=current.members.filter(member=>member.status==='waiting').map(member=>member.uid);});
-      job=this.find(id);member=job.members.find(member=>member.uid===uid);scope.attemptId=member.attemptId;
+      job=this.find(id);if(!['waiting','waitSending'].includes(job.status)||!scheduledWindowOpen(job,this.now()))return;
+      if(!bound)return await block('binding-unavailable');
+      const uid=member.uid;
+      await this.mutate(state=>{const current=this.find(id,state),target=current.members.find(member=>member.uid===uid);target.status='sending';target.submitted=null;target.attemptId=scope.attemptId;target.startedAt=start;if(target.text===undefined)target.text=current.messageList.length?current.messageList[Math.floor(this.randomValue()*current.messageList.length)]:'';current.status='waitSending';current.running=true;current.progressUids=current.members.filter(member=>member.status==='waiting').map(member=>member.uid);if(current.kind==='broadcast'){const delay=(current.stepMin+this.randomValue()*(current.stepMax-current.stepMin))*1000;this.timing('interval-configured',delay);current.nextRunAt=Math.max(this.now(),start+delay);}});
+      scope.dispatched=true;
+      const dispatchedJob=this.find(id);
+      if(dispatchedJob.kind==='broadcast'&&dispatchedJob.members.some(member=>member.status==='waiting'))this.timing('interval-remaining',Math.max(0,dispatchedJob.nextRunAt-this.now()));
+      this.wake();
+      job=this.find(id);member=job.members.find(member=>member.uid===uid);
       // Recheck after durable 'sending', before calling the platform executor.
       let result;
       const stillBound=await this.binding(job,scope.controller.signal);
@@ -396,7 +483,7 @@ class MessageJobs {
         let timeout,abort,expire,markWindow=false,marked=false,deadlineActive=true;
         const notSubmitted=code=>({submitted:false,state:'not-submitted',code});
         const interrupted=code=>(scope.nativeCalled??scope.called)?{uncertain:true,code}:notSubmitted(code);
-        const currentAttempt=()=>!this.closed&&!this.halted&&!scope.controller.signal.aborted&&this.active.get(job.accountId)===scope&&this.state.jobs.some(current=>current.id===id&&current.status==='waitSending'&&scheduledWindowOpen(current,this.now())&&current.members.some(target=>target.uid===uid&&target.status==='sending'&&target.attemptId===scope.attemptId));
+        const currentAttempt=()=>!this.closed&&!this.halted&&!scope.controller.signal.aborted&&this.active.get(scope.id)===scope&&this.state.jobs.some(current=>current.id===id&&current.status==='waitSending'&&scheduledWindowOpen(current,this.now())&&current.members.some(target=>target.uid===uid&&target.status==='sending'&&target.attemptId===scope.attemptId));
         const renewDeadline=()=>{
           if(!deadlineActive||!currentAttempt())return;
           this.clearTimer(timeout);timeout=this.setTimer(expire,this.executionTimeoutMs);timeout?.unref?.();
@@ -412,6 +499,22 @@ class MessageJobs {
           const key=phase+':'+index;if(enteredPhases.has(key))return;
           enteredPhases.add(key);scope.executionPhase=phase;renewDeadline();
         };
+        const completedSubmission=()=>{
+          if(deadlineActive){this.clearTimer(timeout);timeout=this.setTimer(expire,this.executionTimeoutMs);timeout?.unref?.();}
+          return afterSave(this.finishJob(id),()=>true);
+        };
+        request.recordTextSubmission=receipt=>{
+          if(this.pendingCommit)return this.pendingCommit.then(()=>request.recordTextSubmission(receipt));
+          if(this.closed||this.halted||this.readOnly||scope.nativeCalled!==true||scope.settled||this.active.get(scope.id)!==scope&&this.lateExecutions.get(scope.id)?.scope!==scope)return false;
+          const latest=this.state.jobs.find(current=>current.id===id),target=latest?.members.find(value=>value.uid===uid);
+          if(!latest||latest.accountId!==job.accountId||latest.ownerId!==job.ownerId||target?.attemptId!==scope.attemptId||!['sending','uncertain','complete'].includes(target.status))return false;
+          if(latest.mediaList.length||receipt?.submitted!==true||receipt.ownerId!==job.ownerId||receipt.targetUid!==uid||receipt.uncertain===true||receipt.state!==undefined&&receipt.state!=='submitted')throw new Error('文字提交回执作用域无效');
+          const clean=textReceipt({messageId:receipt.messageId});
+          if(target.textReceipt!==undefined){if(target.textReceipt.messageId!==clean.messageId)throw new Error('文字提交回执冲突');return true;}
+          return afterSave(this.mutate(state=>{
+            const current=this.find(id,state),member=current.members.find(value=>value.uid===uid);member.textReceipt=clean;member.status='complete';member.submitted=true;member.reasonCode='platform-submitted';member.finishedAt=this.now();this.refreshJobState(current);return member;
+          }),completedSubmission);
+        };
         request.recordMediaProgress=receipt=>{
           if(this.pendingCommit)return this.pendingCommit.then(()=>request.recordMediaProgress(receipt));
           // Correlated native submission evidence is durable before the next
@@ -419,72 +522,79 @@ class MessageJobs {
           // or pause; only the settled executor can resume a timed-out member.
           if(this.closed||this.halted||this.readOnly||scope.nativeCalled!==true)return false;
           const latest=this.state.jobs.find(current=>current.id===id),target=latest?.members.find(value=>value.uid===uid);
-          if(!latest||latest.accountId!==job.accountId||target?.attemptId!==scope.attemptId||!['sending','uncertain'].includes(target.status))return false;
+          if(!latest||latest.accountId!==job.accountId||target?.attemptId!==scope.attemptId||!['sending','uncertain','complete'].includes(target.status))return false;
           const clean=mediaReceipts([receipt],latest.mediaList)[0],old=target.mediaResults?.find(value=>value.index===clean.index);
-          if(clean.status==='uncertain'&&(latest.status!=='waitSending'||scope.controller.signal.aborted||this.active.get(job.accountId)!==scope))return{code:'cancelled-before-submit'};
+          if(clean.status==='uncertain'&&(latest.status!=='waitSending'||scope.controller.signal.aborted||this.active.get(scope.id)!==scope))return{code:'cancelled-before-submit'};
           if(old?.status==='submitted')return clean.status==='submitted'&&old.messageId===clean.messageId;
-          return afterSave(this.mutate(state=>{const current=this.find(id,state),member=current.members.find(value=>value.uid===uid);member.mediaResults=(member.mediaResults||[]).filter(value=>value.index!==clean.index).concat(clean).sort((a,b)=>a.index-b.index);return member;}),()=>{if(clean.status==='submitted')renewDeadline();return true;});
+          return afterSave(this.mutate(state=>{
+            const current=this.find(id,state),member=current.members.find(value=>value.uid===uid);member.mediaResults=(member.mediaResults||[]).filter(value=>value.index!==clean.index).concat(clean).sort((a,b)=>a.index-b.index);
+            if(submittedMedia(current,member)){member.status='complete';member.submitted=true;member.reasonCode='platform-submitted';member.finishedAt=this.now();this.refreshJobState(current);}
+            return member;
+          }),()=>{
+            if(clean.status!=='submitted')return true;
+            const current=this.find(id),member=current.members.find(value=>value.uid===uid);
+            if(!submittedMedia(current,member)){renewDeadline();return true;}
+            return completedSubmission();
+          });
         };
         const expired=new Promise(resolve=>{
           expire=()=>{
             if(!deadlineActive)return;deadlineActive=false;
             // Capture the user's continuation intent before aborting. A pause
             // must not become resumable just because timeout later says blocked.
-            if(!scope.settled)this.lateExecutions.set(id,{scope,accountId:job.accountId,platform:job.platform,ownerId:job.ownerId,uid,attemptId:scope.attemptId});
+            if(!scope.settled)this.lateExecutions.set(scope.id,{scope,accountId:job.accountId,platform:job.platform,ownerId:job.ownerId,uid,attemptId:scope.attemptId});
+            const current=this.state.jobs.find(value=>value.id===id),member=current?.members.find(value=>value.uid===uid&&value.attemptId===scope.attemptId);
+            if(member?.status==='complete'&&submittedTarget(current,member)){resolve({submitted:true,state:'submitted',...(member.mediaResults?{receipts:clone(member.mediaResults)}:{})});return;}
             scope.interruptionCode='execution-timeout';scope.controller.abort(new Error('execution-timeout'));resolve(interrupted('execution-timeout'));
           };
           renewDeadline();
         });
         const aborted=new Promise(resolve=>{abort=()=>resolve(interrupted(scope.interruptionCode||'execution-interrupted'));scope.controller.signal.addEventListener('abort',abort,{once:true});});
-        executing=Promise.resolve().then(()=>{if(!currentAttempt())return notSubmitted('cancelled-before-submit');scope.called=true;scope.phase='legacy';markWindow=true;try{return this.execute(request);}finally{markWindow=false;}}).then(value=>{scope.settled=true;return value;},error=>{scope.settled=true;throw error;});
+        executing=Promise.resolve().then(()=>{if(!currentAttempt())return notSubmitted('cancelled-before-submit');prepareFinishedAt=this.timingNow();this.timing('target-prepare',prepareFinishedAt-cycleStartedAt);scope.called=true;scope.phase='legacy';markWindow=true;try{return this.execute(request);}finally{markWindow=false;}}).then(value=>{scope.settled=true;return value;},error=>{scope.settled=true;throw error;});
         try{result=await Promise.race([executing,expired,aborted]);}catch{result=interrupted('execution-threw');}finally{deadlineActive=false;this.clearTimer(timeout);scope.controller.signal.removeEventListener('abort',abort);}
-        if(!scope.settled&&!this.lateExecutions.has(id))this.lateExecutions.set(id,{scope,accountId:job.accountId,platform:job.platform,ownerId:job.ownerId,uid,attemptId:scope.attemptId});
+        if(!scope.settled&&!this.lateExecutions.has(scope.id))this.lateExecutions.set(scope.id,{scope,accountId:job.accountId,platform:job.platform,ownerId:job.ownerId,uid,attemptId:scope.attemptId});
         if(scope.nativeCalled===false&&(result?.submitted===true||result?.state==='submitted'))result={uncertain:true,code:'submission-phase-unconfirmed'};
       }
-      if(this.closed||this.halted||this.active.get(job.accountId)!==scope||!this.state.jobs.some(current=>current.id===id&&current.members.some(target=>target.uid===uid&&target.status==='sending'&&target.attemptId===scope.attemptId)))return;
+      finalizeStartedAt=this.timingNow();
+      if(this.closed||this.halted||this.active.get(scope.id)!==scope||!this.state.jobs.some(current=>current.id===id&&current.members.some(target=>target.uid===uid&&['sending','complete'].includes(target.status)&&target.attemptId===scope.attemptId)))return;
       await this.mutate(state=>{
         const current=this.find(id,state),target=current.members.find(member=>member.uid===uid);
         reconcileMemberResult(current,target,result,scope);
-        target.finishedAt=this.now();current.running=false;current.updatedAt=this.now();
-        const userStopped=['paused','stopped'].includes(current.status)||current.status==='blocked'&&current.reasonCode!=='uncertain-submission';
-        if(!userStopped){
-          const hasWaiting=current.members.some(member=>member.status==='waiting');
-          current.status=target.status==='uncertain'&&(!scope.settled||!hasWaiting)?'blocked':'waiting';
-          current.reasonCode=current.status==='blocked'?'uncertain-submission':'';
+        target.finishedAt=this.now();current.updatedAt=this.now();this.refreshJobState(current);
+        if(current.kind==='cron'){
+          const delay=(current.stepMin+this.randomValue()*(current.stepMax-current.stepMin))*1000;
+          this.timing('interval-configured',delay);current.nextRunAt=this.now()+delay;
         }
-        current.progressUids=current.members.filter(member=>member.status==='waiting').map(member=>member.uid);
-        const delay=(current.stepMin+this.randomValue()*(current.stepMax-current.stepMin))*1000;
-        current.nextRunAt=current.kind==='broadcast'?Math.max(this.now(),start+delay):this.now()+delay;
         return target;
       });
       await this.finishJob(id);
+      const current=this.state.jobs.find(job=>job.id===id);
+      if(current?.kind==='cron'&&['waiting','waitSending'].includes(current.status)&&current.members.some(member=>member.status==='waiting'))this.timing('interval-remaining',Math.max(0,current.nextRunAt-this.now()));
     } finally {
+      const finishedAt=this.timingNow();
+      if(prepareFinishedAt===undefined)this.timing('target-prepare',(finalizeStartedAt??finishedAt)-cycleStartedAt);
+      if(finalizeStartedAt!==undefined)this.timing('target-finalize',finishedAt-finalizeStartedAt);
+      this.timing('target-cycle',finishedAt-cycleStartedAt);
       // Wait for the original executor, including native-lock cleanup. The
       // race above only released the scheduler's waiting slot, not that work.
-      if(executing)executing.then(result=>this.reconcileLateExecution(id,scope,result),()=>this.reconcileLateExecution(id,scope,{uncertain:true,code:'execution-threw'})).catch(()=>{
-        if(!this.halted){this.schedulerError='late-result-reconciliation-failed';this.notify();}
-      }).finally(()=>{
-        if(this.lateExecutions.get(id)?.scope===scope){this.lateExecutions.delete(id);this.notify();this.wake();}
-      });
+      if(executing)executing.then(result=>this.reconcileLateExecution(id,scope,result),()=>this.reconcileLateExecution(id,scope,{uncertain:true,code:'execution-threw'})).finally(async()=>{
+        if(this.lateExecutions.get(scope.id)?.scope===scope){
+          this.lateExecutions.delete(scope.id);
+          try{await this.pruneHistory();}finally{this.notify();this.wake();}
+        }
+      }).catch(()=>{if(!this.halted){this.schedulerError='late-result-reconciliation-failed';this.notify();}});
     }
   }
   async reconcileLateExecution(id,scope,result){
     if(this.pendingCommit)await this.pendingCommit;
-    const execution=this.lateExecutions.get(id);
+    const execution=this.lateExecutions.get(scope.id);
     if(!execution||execution.scope!==scope||this.closed||this.halted)return false;
     const job=this.state.jobs.find(value=>value.id===id),member=job?.members.find(value=>value.uid===execution.uid);
     if(!job||job.accountId!==execution.accountId||job.platform!==execution.platform||job.ownerId!==execution.ownerId||member?.attemptId!==execution.attemptId||member.status!=='uncertain')return false;
     await this.mutate(state=>{
       const current=this.find(id,state),target=current.members.find(value=>value.uid===execution.uid);
       reconcileMemberResult(current,target,result,scope);
-      target.finishedAt=this.now();current.running=false;current.updatedAt=this.now();
-      if(!['paused','stopped'].includes(current.status)&&!(current.status==='blocked'&&current.reasonCode!=='uncertain-submission')&&!scope.recoveryCancelled){
-        // The original call is now settled. Isolate an unknown recipient;
-        // never re-send it, but let the untouched recipients make progress.
-        current.status=current.members.some(value=>value.status==='waiting')||target.status==='complete'?'waiting':'blocked';
-        current.reasonCode=current.status==='blocked'?'uncertain-submission':'';
-      }
-      current.progressUids=current.members.filter(value=>value.status==='waiting').map(value=>value.uid);
+      target.finishedAt=this.now();current.updatedAt=this.now();this.refreshJobState(current);
     });
     await this.finishJob(id);return true;
   }
@@ -492,7 +602,8 @@ class MessageJobs {
     if(!confirmedMembers(job.members))job.membersRecord.push({date:dateKey(job.execTime),execTime:job.execTime,members:clone(job.members),mediaList:clone(job.mediaList)});
   }
   finishJob(id) {
-    const job=this.find(id);if(job.members.some(member=>['waiting','sending'].includes(member.status))||['paused','stopped'].includes(job.status)||job.status==='blocked'&&job.reasonCode!=='uncertain-submission')return;
+    if(this.pendingCommit)return this.pendingCommit.then(()=>this.finishJob(id));
+    const job=this.find(id);if(job.members.some(member=>['waiting','sending'].includes(member.status))||['paused','stopped','complete'].includes(job.status)||job.status==='blocked'&&job.reasonCode!=='uncertain-submission')return;
     if(job.members.some(member=>member.status==='uncertain')){
       if(job.status==='blocked'&&job.reasonCode==='uncertain-submission')return;
       return this.mutate(state=>{const current=this.find(id,state);current.status='blocked';current.reasonCode='uncertain-submission';current.running=false;return current;});
@@ -501,10 +612,16 @@ class MessageJobs {
   }
   close() {
     if(this.closed)return this.closeTask;this.started=false;this.clearWake();this.closed=true;
-    const scopes=[...this.active.values()];for(const scope of scopes)scope.controller.abort(new Error('scheduler-closed'));
+    const scopes=[...this.pendingScopes()];for(const scope of scopes)scope.controller.abort(new Error('scheduler-closed'));
     const finish=()=>{
       const next=clone(this.state);let changed=false;
-      for(const scope of scopes){const job=next.jobs.find(job=>job.id===scope.jobId),called=(scope.nativeCalled??scope.called)===true;if(job){for(const member of job.members)if(member.status==='sending'){member.status=called?'uncertain':'waiting';member.submitted=called?null:false;member.reasonCode=called?'shutdown-during-submit':'shutdown-before-submit';changed=true;}job.running=false;job.status=called?'blocked':'paused';job.reasonCode=called?'uncertain-submission':'';job.progressUids=job.members.filter(member=>member.status==='waiting').map(member=>member.uid);}}
+      const touched=new Set();
+      for(const scope of scopes){
+        const job=next.jobs.find(job=>job.id===scope.jobId),member=job?.members.find(member=>member.uid===scope.uid&&member.attemptId===scope.attemptId),called=(scope.nativeCalled??scope.called)===true;
+        if(job&&job.status!=='complete'){touched.add(job);changed=true;}
+        if(member?.status==='sending'){member.status=called?'uncertain':'waiting';member.submitted=called?null:false;member.reasonCode=called?'shutdown-during-submit':'shutdown-before-submit';}
+      }
+      for(const job of touched){this.refreshJobState(job);if(['paused','stopped','outTime'].includes(job.status))continue;const uncertain=job.members.some(member=>member.status==='uncertain');job.status=uncertain?'blocked':'paused';job.reasonCode=uncertain?'uncertain-submission':'';}
       const closed=()=>{this.active.clear();this.notify();return this.storage.close?.();};
       try{
         const saved=changed&&!this.halted?this.commit(next):undefined;

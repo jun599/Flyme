@@ -45,17 +45,29 @@ class VoiceBridge {
   register(record) {
     if(this.registrations.has(record))return;
     this.reset(record);
-    record.view.webContents.on('did-start-navigation',(details,_url,isInPlace,isMainFrame)=>{
-      if(details?.isMainFrame===true&&!details.isSameDocument||isMainFrame===true&&!isInPlace)this.reset(record);
-    });
-    record.view.webContents.on('dom-ready',()=>{
+    const contents=record.view.webContents;let recovery=null;
+    const challenge=(sendConfig=true)=>{
       this.reset(record);
-      if(this.closed||this.isReadOnly()||this.views.get(record.id)!==record||record.view.webContents.isDestroyed())return;
+      if(this.closed||this.isReadOnly()||this.views.get(record.id)!==record||contents.isDestroyed())return;
       const registration=this.registrations.get(record);registration.challenge=randomUUID();
-      this.configure(record);
-      try{record.view.webContents.send('free:voice:challenge',{challenge:registration.challenge});}catch{registration.challenge='';}
+      if(sendConfig)this.configure(record);
+      try{contents.send('free:voice:challenge',{challenge:registration.challenge});}catch{registration.challenge='';}
+    };
+    contents.on('did-start-navigation',(details,_url,isInPlace,isMainFrame)=>{
+      if(!(details?.isMainFrame??isMainFrame)||(details?.isSameDocument??isInPlace))return;
+      recovery??=this.registrations.get(record)?.challenge?{frame:contents.mainFrame,url:contents.mainFrame.url}:null;
+      this.reset(record);
     });
-    record.view.webContents.once('destroyed',()=>{this.reset(record);this.registrations.delete(record);});
+    contents.on('did-navigate',()=>{recovery=null;});
+    contents.on('dom-ready',()=>{recovery=null;challenge();});
+    contents.on('did-stop-loading',()=>{
+      if(!recovery||contents.isDestroyed()||contents.isLoadingMainFrame())return;
+      const prior=recovery;recovery=null;
+      if(contents.mainFrame!==prior.frame||contents.mainFrame.url!==prior.url||this.registrations.get(record)?.challenge||this.record({sender:contents,senderFrame:contents.mainFrame})!==record)return;
+      // A new nonce cannot revive requests cancelled at navigation start.
+      challenge(false);
+    });
+    contents.once('destroyed',()=>{recovery=null;this.reset(record);this.registrations.delete(record);});
   }
   reset(record) {this.cancelRecord(record);this.registrations.set(record,{challenge:'',pageToken:''});record.voiceStatus=null;}
   record(event) {

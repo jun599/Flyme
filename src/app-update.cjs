@@ -9,6 +9,15 @@ const powershell=()=>path.join(process.env.SystemRoot||'C:\\Windows','System32',
 const worker=()=>fs.readFileSync(path.join(__dirname,'update-install.ps1'),'utf8');
 const command=script=>['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')];
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const updateCacheDirectory=(temp,directory)=>path.join(temp,'Flyme-updates',crypto.createHash('sha256').update(directory.toLowerCase()).digest('hex').slice(0,16));
+function updateOwnsStartup(cacheDirectory){
+  // Windows releases the worker's exclusive handle even after an abnormal exit.
+  // An unlocked file from an earlier update does not block startup.
+  let file;
+  try{file=fs.openSync(path.join(cacheDirectory,'installing.lock'),'r');}
+  catch(error){if(error.code==='ENOENT')return false;if(error.code==='EBUSY')return true;throw error;}
+  fs.closeSync(file);return false;
+}
 function versionParts(value){
   if(typeof value!=='string'||value.length>64||!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value))throw Error('更新版本号无效');
   const parts=value.split('.').map(Number);if(!parts.every(Number.isSafeInteger))throw Error('更新版本号无效');return parts;
@@ -29,7 +38,7 @@ try { Read-FlymeInstallation $env:FLYME_UPDATE_TARGET $env:FLYME_UPDATE_VERSION 
     return JSON.parse(stdout.replace(/^\uFEFF/,''));
   }catch(error){throw Error('仅支持已登记的 Windows 安装版原目录更新；请先安装本版，开发目录和便携目录不会被自动覆盖。',{cause:error});}
 }
-async function prepareInstall(plan,{signal,timeoutMs=20000,stopTimeoutMs=10000,workerSource=worker}={}){
+async function prepareInstall(plan,{signal,timeoutMs=120000,stopTimeoutMs=10000,workerSource=worker}={}){
   const job=path.dirname(plan.installer),planFile=path.join(job,'plan.json'),ready=path.join(job,'ready.json'),stopped=path.join(job,'stopped.json'),token=crypto.randomUUID();
   fs.writeFileSync(planFile,JSON.stringify({...plan,parentPid:process.pid,ready,token}),{flag:'wx'});
   // Start-Process keeps the installer independent of Electron's shutdown.
@@ -67,8 +76,8 @@ async function prepareInstall(plan,{signal,timeoutMs=20000,stopTimeoutMs=10000,w
   }
 }
 class AppUpdate {
-  constructor({version,directory,cacheDirectory,supported,onState=()=>{},quit,fetchImpl=(...args)=>fetch(...args),inspect=readInstalled,prepare=prepareInstall}){
-    Object.assign(this,{version,directory,cacheDirectory,supported,onState,quit,fetchImpl,inspect,prepare});
+  constructor({version,directory,cacheDirectory,supported,onState=()=>{},quit,fetchImpl=(...args)=>fetch(...args),inspect=readInstalled,prepare=prepareInstall,pauseClients,resumeClients}){
+    Object.assign(this,{version,directory,cacheDirectory,supported,onState,quit,fetchImpl,inspect,prepare,pauseClients,resumeClients});
     this.state={phase:'idle',percent:0,version:'',message:'',supported};this.task=null;this.controller=null;
     const result=path.join(cacheDirectory,'result.json');
     if(fs.existsSync(result)){
@@ -87,8 +96,8 @@ class AppUpdate {
     this.task=this.update().finally(()=>{this.task=null;this.controller=null;});return this.task;
   }
   async update(){
-    let job,handle,prepared,completed=false,preserveJob=false;
-    this.controller=new AbortController();const timer=setTimeout(()=>this.controller?.abort(),10*60*1000);
+    let job,handle,prepared,downloadDeadline,completed=false,preserveJob=false,clientsPausing=false;
+    this.controller=new AbortController();
     try{
       if(!this.supported)throw Error('请先使用 Windows 安装版；开发或便携目录不支持重启更新');
       this.report({phase:'checking',message:'正在检查最新版',percent:0});
@@ -103,6 +112,7 @@ class AppUpdate {
       fs.mkdirSync(this.cacheDirectory,{recursive:true});job=fs.mkdtempSync(path.join(this.cacheDirectory,'update-'));
       const partial=path.join(job,'installer.part'),installer=path.join(job,path.basename(latest.url));
       this.report({phase:'downloading',message:`正在下载 ${latest.version}`,version:latest.version});
+      downloadDeadline=setTimeout(()=>this.controller.abort(),10*60*1000);
       const download=await this.fetchImpl(latest.downloadURL,{...options,headers:{'Accept-Encoding':'identity'}});
       if(download.status!==200||!download.body)throw Error(`下载安装包失败（HTTP ${download.status}）`);
       const contentLength=download.headers.get('content-length');if(contentLength!==null&&contentLength!==String(latest.size))throw Error('安装包长度与更新信息不符');
@@ -112,10 +122,18 @@ class AppUpdate {
         hash.update(chunk);await handle.writeFile(chunk);
         if(Date.now()-lastProgress>=250){lastProgress=Date.now();this.report({percent:Math.floor(received/latest.size*100)});}
       }
+      clearTimeout(downloadDeadline);
       await handle.close();handle=null;
       if(received!==latest.size||hash.digest('hex')!==latest.sha256)throw Error('安装包校验失败，未退出或安装，请重试');
       const file=await fs.promises.open(partial,'r');try{const head=Buffer.alloc(2);await file.read(head,0,2,0);if(head.toString()!=='MZ')throw Error('下载文件不是 Windows 安装包');}finally{await file.close();}
-      fs.renameSync(partial,installer);this.report({phase:'preparing',message:'正在准备重启更新',percent:100});
+      fs.renameSync(partial,installer);
+      if(this.pauseClients){
+        this.report({phase:'preparing',message:'正在等待 Signal 安全退出',percent:100});
+        clientsPausing=true;
+        await this.pauseClients();
+        this.controller.signal.throwIfAborted();
+      }
+      this.report({phase:'preparing',message:'正在准备重启更新',percent:100});
       prepared=await this.prepare({directory:this.directory,oldVersion:this.version,version:latest.version,installer,sha256:latest.sha256,size:latest.size,result:path.join(this.cacheDirectory,'result.json')},{signal:this.controller.signal});
       this.controller.signal.throwIfAborted();
       this.report({phase:'installing',message:'正在退出并安装更新'});
@@ -123,14 +141,15 @@ class AppUpdate {
       completed=true;this.quit();return this.snapshot();
     }catch(error){
       preserveJob=error.preserveUpdateJob===true;
-      let cleanupError;
-      if(prepared&&!completed)try{await prepared.cancel();}catch(cause){preserveJob=true;cleanupError=cause;}
-      const message=(this.controller.signal.aborted&&!preserveJob?'更新已取消或超时，当前版本未被替换':error.message)+(cleanupError?'；'+cleanupError.message:'');
+      const failures=[this.controller.signal.aborted&&!preserveJob?'更新已取消或超时，当前版本未被替换':error.message];
+      if(prepared&&!completed)try{await prepared.cancel();}catch(cause){preserveJob=true;failures.push(cause.message);}
+      if(clientsPausing&&!completed)try{await this.resumeClients?.();}catch(cause){failures.push(cause.message);}
+      const message=failures.join('；');
       this.report({phase:'error',message});throw Error(message,{cause:error});
     }finally{
-      clearTimeout(timer);this.controller.abort();if(handle)await handle.close();
+      clearTimeout(downloadDeadline);this.controller.abort();if(handle)await handle.close();
       if(job&&!completed&&!preserveJob){for(const name of fs.readdirSync(job)){const file=path.join(job,name);if(fs.lstatSync(file).isFile())fs.unlinkSync(file);}fs.rmdirSync(job);}
     }
   }
 }
-module.exports={FEED,versionParts,validateLatest,AppUpdate,readInstalled,prepareInstall};
+module.exports={FEED,versionParts,validateLatest,AppUpdate,readInstalled,prepareInstall,updateCacheDirectory,updateOwnsStartup};

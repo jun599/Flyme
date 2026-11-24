@@ -9,6 +9,95 @@ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42
 const gif=Buffer.from('47494638396101000100800000000000ffffff21f904000a0000002c000000000100010000020244010021f90400140000002c00000000010001000002024401003b','hex');
 const ref=(patch={})=>{const bytes=patch.type==='image/gif'?gif:png;return{id:randomUUID(),assetId:randomUUID(),name:'public.png',type:'image/png',size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),...patch};};
 const deferred=()=>{let resolve;return{promise:new Promise(done=>resolve=done),get resolve(){return resolve;}};};
+function telegramAMediaHarness(){
+  const h={prepares:[],commits:[],requests:[],progress:[],metrics:{hashes:0,decodes:0,reads:0},hook:async()=>{},receipt:value=>value,owner:'123'},state={epoch:1,operations:new Map(),mediaFiles:new Map(),localUpdates:new Map()};
+  const context=vm.createContext({window:{[Symbol.for('flyme.telegram.a.jobs.v1')]:state},location:{origin:'https://web.telegram.org',pathname:'/a/'},File,Blob,Map,Uint8Array,atob,setTimeout,clearTimeout,
+    crypto:{subtle:{digest(...args){h.metrics.hashes++;return webcrypto.subtle.digest(...args);}}},createImageBitmap:async()=>{h.metrics.decodes++;return{width:1,height:1,close(){}};},
+    URL:{createObjectURL:()=> 'blob:public-a-video',revokeObjectURL(){}},document:{createElement(){return{videoWidth:32,videoHeight:32,duration:1,set src(value){h.metrics.decodes++;queueMicrotask(()=>this.onloadedmetadata());},removeAttribute(){},load(){}};}}});
+  h.prepare=(mediaList,{uid='menu_-10012345678901234567',kind='broadcast',mediaResults=[]}={})=>{
+    const attemptId=randomUUID(),epoch=state.epoch,ownerId=h.owner,operation={ownerId,prepared:true,preparedAt:Date.now(),mediaList,kind,text:'Public A caption',uid:uid.slice(5),targetUid:uid,cancelled:false,called:false,nativePending:new Set()};
+    operation.current=(allowCancelled=false)=>h.owner===ownerId&&state.epoch===epoch&&state.operations.get(attemptId)===operation&&(!operation.cancelled||allowCancelled);
+    operation.prepareMedia=async value=>{h.prepares.push({...value,uid});await h.hook('prepare',value,operation);return value;};
+    operation.commitMedia=async value=>{operation.called=true;h.commits.push({...value,uid});await h.hook('commit',value,operation);return h.receipt({ready:true,ownerId,targetUid:uid,submitted:true,state:'submitted',mediaSubmitted:1,receipts:[{index:value.index,assetId:mediaList[value.index].assetId,status:'submitted',messageId:'public-a-'+attemptId+'-'+value.index}]});};
+    state.operations.set(attemptId,operation);
+    return{accountId:'public-account',jobId:'public-a-job',attemptId,ownerId,platform:'telegram-z',kind,uid,mediaList,mediaResults,signal:new AbortController().signal};
+  };
+  h.invoke=async input=>{h.requests.push(input);context.input={platform:'telegram-z',...input};return JSON.parse(JSON.stringify(await vm.runInContext('('+runTaskMediaPlatform.toString()+')(input)',context)));};
+  h.chunks=async function*(input){const skipped=new Set(input.mediaResults.filter(value=>value.status==='submitted').map(value=>value.index));for(let index=0;index<input.mediaList.length;index++){
+    if(skipped.has(index))continue;
+    const reuse=yield{kind:'start',index,ref:input.mediaList[index],identity:'f'.repeat(64)};
+    if(reuse?.reuse!==true){h.metrics.reads++;yield{kind:'chunk',index,chunk:input.mediaList[index].type==='image/gif'?gif:png};}
+    yield{kind:'finish',index,ref:input.mediaList[index]};
+  }};
+  h.execute=(input,extra={})=>executeMedia({input,chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true,recordMediaProgress:async value=>{h.progress.push(value);return true;},...extra});
+  return Object.assign(h,{state,context});
+}
+
+for(const kind of ['broadcast','cron'])test('Telegram A公共媒体逐项发送并仅首项附言：'+kind,async()=>{
+  const h=telegramAMediaHarness(),media=[ref(),ref({type:'image/gif',name:'public.gif'}),ref({type:'video/mp4',name:'public.mp4'})],input=h.prepare(media,{kind});
+  const result=await h.execute(input);assert.equal(result.submitted,true);assert.equal(result.mediaSubmitted,3);
+  assert.deepEqual(h.commits.map(value=>value.caption),['Public A caption','','']);assert.ok(h.commits.every(value=>value.uid===input.uid));assert.equal(h.requests.some(value=>value.action==='commit-album'),false);
+  assert.deepEqual(h.prepares.map(value=>value.index),[0,1,2]);assert.ok(h.prepares.every(value=>value.file instanceof File&&value.metadata.width>0));assert.equal(h.prepares[1].metadata.isAnimated,true);assert.equal(h.prepares[2].metadata.duration,1);
+  assert.deepEqual(h.progress.filter(value=>value.status==='submitted').map(value=>value.index),[0,1,2]);assert.equal(h.state.operations.size,0);
+});
+
+test('Telegram A准备未结束即取消不能提交，缺失native回调与hash不符明确拒绝',async()=>{
+  const h=telegramAMediaHarness(),gate=deferred(),entered=deferred(),input=h.prepare([ref()]),controller=new AbortController();input.signal=controller.signal;
+  h.hook=async phase=>{if(phase==='prepare'){entered.resolve();await gate.promise;}};
+  const work=h.execute(input);await entered.promise;controller.abort();gate.resolve();const result=await work;assert.equal(result.submitted,false);assert.equal(result.state,'not-submitted');assert.equal(h.commits.length,0);
+  const missing=telegramAMediaHarness(),noCallback=missing.prepare([ref()]);delete missing.state.operations.get(noCallback.attemptId).prepareMedia;assert.equal((await missing.execute(noCallback)).code,'native-media-contract-unavailable');assert.equal(missing.commits.length,0);
+  const bad=telegramAMediaHarness();assert.equal((await bad.execute(bad.prepare([ref({sha256:'0'.repeat(64)})]))).code,'media-digest-unconfirmed');assert.equal(bad.prepares.length,0);
+});
+
+test('Telegram A只接受当前target、index、asset与owner关联的单项receipt，失配不提交下一附件',async()=>{
+  for(const change of [value=>({...value,ownerId:'other'}),value=>({...value,targetUid:'menu_-100999'}),value=>({...value,targetUid:undefined}),value=>({...value,receipts:[{...value.receipts[0],index:1}]}),value=>({...value,receipts:[{...value.receipts[0],assetId:'foreign'}]}),value=>({...value,receipts:[]}),value=>({...value,receipts:[{...value.receipts[0],messageId:''}]})]){
+    const h=telegramAMediaHarness();h.receipt=change;const result=await h.execute(h.prepare([ref(),ref()]));assert.equal(result.uncertain,true);assert.equal(result.submitted,false);assert.equal(h.commits.length,1);assert.equal(h.progress.some(value=>value.status==='submitted'),false);
+  }
+});
+
+test('Telegram A首项ACK后尾项明确拒绝保留逐项结果，不把成功项重标为未提交',async()=>{
+  const h=telegramAMediaHarness();h.receipt=value=>value.receipts[0].index===1?{ready:false,submitted:false,state:'not-submitted',code:'public-native-declined'}:value;
+  const result=await h.execute(h.prepare([ref(),ref(),ref()]));assert.equal(result.submitted,false);assert.equal(result.mediaSubmitted,1);assert.equal(result.uncertain,false);
+  assert.deepEqual(result.receipts.map(value=>value.status),['submitted','not-submitted']);assert.equal(h.commits.length,2);assert.deepEqual(h.progress.filter(value=>value.status!=='uncertain').map(value=>[value.index,value.status]),[[0,'submitted'],[1,'not-submitted']]);
+});
+
+test('Telegram A原生交付后的取消仍保存同身份迟到ACK，owner变化则保持未明',async()=>{
+  for(const changedOwner of [false,true]){
+    const h=telegramAMediaHarness(),gate=deferred(),entered=deferred(),controller=new AbortController(),input=h.prepare([ref()]);input.signal=controller.signal;
+    h.hook=async phase=>{if(phase==='commit'){entered.resolve();await gate.promise;}};
+    const work=h.execute(input);await entered.promise;controller.abort();h.state.operations.get(input.attemptId).cancelled=true;if(changedOwner)h.owner='456';gate.resolve();const result=await work;
+    assert.equal(result.submitted,!changedOwner);assert.equal(h.progress.some(value=>value.status==='submitted'),!changedOwner);if(changedOwner)assert.equal(result.uncertain,true);assert.equal(h.commits.length,1);
+  }
+});
+
+test('Telegram A跨群复用已核对File与metadata，恢复只提交未确认项且不重复首项附言',async()=>{
+  const h=telegramAMediaHarness(),media=[ref(),ref()];const first=h.prepare(media);assert.equal((await h.execute(first)).submitted,true);
+  const second=h.prepare(media,{uid:'menu_-10098765432109876543'});assert.equal((await h.execute(second)).submitted,true);assert.equal(h.metrics.reads,2);assert.equal(h.metrics.hashes,2);assert.equal(h.metrics.decodes,2);assert.equal(h.prepares[0].file,h.prepares[2].file);
+  const resumed=h.prepare(media,{mediaResults:[{index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-known-first'}]});const before=h.commits.length;assert.equal((await h.execute(resumed)).submitted,true);assert.deepEqual(h.commits.slice(before).map(value=>[value.index,value.caption]),[[1,'']]);assert.ok(h.requests.some(value=>value.action==='restore-progress'));
+});
+
+test('Telegram A已获完整ACK后release仍等所有真实Promise，即使其中一个先拒绝',async()=>{
+  const h=telegramAMediaHarness(),gate=deferred();let reject,released=0;
+  const failed=new Promise((_,no)=>{reject=no;});failed.catch(()=>{});
+  h.hook=async(phase,value,operation)=>{if(phase==='commit'){operation.nativePending.add(failed);operation.nativePending.add(gate.promise);failed.catch(()=>{operation.nativeFailed=true;});}};
+  const input=h.prepare([ref()]);h.state.operations.get(input.attemptId).releaseMedia=()=>{released++;};let ended=false,releaseResult;const work=h.execute(input,{invoke:async value=>{const result=await h.invoke(value);if(value.action==='release')releaseResult=result;return result;}}).then(value=>{ended=true;return value;});
+  while(!h.progress.some(value=>value.status==='submitted'))await new Promise(setImmediate);
+  reject(Error('Public late native failure'));await new Promise(setImmediate);assert.equal(ended,false);assert.equal(released,0);assert.equal(h.state.operations.has(input.attemptId),true);
+  gate.resolve();assert.equal((await work).submitted,true);assert.equal(releaseResult.code,'native-submit-failed-after-acceptance');assert.equal(released,1);assert.equal(h.state.operations.size,0);assert.equal(h.commits.length,1);
+});
+
+test('Telegram A不同群operation并行且原生准备对象不串用',async()=>{
+  const h=telegramAMediaHarness(),gate=deferred(),entered=deferred(),media=[ref()],first=h.prepare(media),second=h.prepare(media,{uid:'menu_-10098765432109876543'});
+  h.hook=async(phase,value,operation)=>{if(phase==='commit'&&operation.uid===first.uid.slice(5)){entered.resolve();await gate.promise;}};
+  const held=h.execute(first);await entered.promise;const result=await h.execute(second);assert.equal(result.submitted,true);assert.equal(h.state.operations.has(first.attemptId),true);assert.equal(h.state.operations.has(second.attemptId),false);
+  assert.equal(h.commits[0].uid,first.uid);assert.equal(h.commits[1].uid,second.uid);assert.notEqual(h.commits[0].prepared,h.commits[1].prepared);gate.resolve();assert.equal((await held).submitted,true);
+});
+
+test('Telegram A公共媒体入口拒绝K和外站页面，不访问原生callback',async()=>{
+  for(const location of [{origin:'https://web.telegram.org',pathname:'/k/'},{origin:'https://public.invalid',pathname:'/a/'}]){
+    const h=telegramAMediaHarness();h.context.location=location;const result=await h.execute(h.prepare([ref()]));assert.equal(result.code,'platform-origin-unconfirmed');assert.equal(h.prepares.length,0);assert.equal(h.commits.length,0);
+  }
+});
 function harness(platform='whatsapp',kind='cron'){
   const calls=[],sends=[],requests=[],metrics={hashes:0,decodes:0,nativeFiles:[]},events=new Map(),wid=(user,server='c.us')=>({user:String(user),server,_serialized:user+'@'+server}),target={id:wid(456),canSend:true,isSuspendedOrTerminated:()=>false,formattedTitle:'Public target'},collection={_models:[target]},socket={state:'CONNECTED',hasSynced:true,on(name,fn){const list=events.get(name)||[];list.push(fn);events.set(name,list);},off(name,fn){events.set(name,(events.get(name)||[]).filter(value=>value!==fn));}},pn=wid(123),lid=wid(124,'lid');
   let owner='123@c.us',hook=async()=>{},resultMode='ok',sender='123',editReceipt=value=>value,mediaSequence=900,messageSequence=998;
@@ -84,6 +173,49 @@ test('TGK闲置准备仍在15秒后清理，包括已上传但未提交的媒体
  });
 });
 
+test('WA活动校验和原生准备超过120秒时，另一operation准备不能清理它',async t=>{
+ for(const phase of ['digest','raw','wait'])await t.test(phase,async()=>{
+  const h=harness('whatsapp'),media=[ref()],gate=deferred(),entered=deferred();let clock=100000;
+  h.context.Date={now:()=>clock};await h.prepare(media);
+  const pause=async()=>{entered.resolve();await gate.promise;};
+  if(phase==='digest'){const digest=h.context.crypto.subtle.digest;h.context.crypto.subtle.digest=async(...args)=>{await pause();return digest(...args);};}
+  else h.setHook(async name=>{if(name===phase)await pause();});
+  const state=h.context.window[Symbol.for('free.rebuild.message.whatsapp.v2')],pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true});
+  await entered.promise;assert.equal(state.operations.get(h.attemptId).mediaActive,true);clock+=120001;
+  const other=await h.prepare(media,'456@c.us','cron','public-other-operation');assert.equal(other.prepared,true);assert.equal(state.operations.has(h.attemptId),true);
+  gate.resolve();const result=await pending;assert.equal(result.submitted,true);assert.equal(h.sends.length,1);
+  assert.equal(state.operations.has(h.attemptId),false);assert.equal((await h.invoke({action:'release',operationId:'public-other-operation'})).released,true);
+ });
+});
+
+test('同账号两群媒体可同时在途，各operation的游标、相册与资产回执独立',async t=>{
+ for(const platform of ['whatsapp','telegram-k'])await t.test(platform,async()=>{
+  const {NativeSubmitGuard}=require('../src/native-submit-guard.cjs'),guard=new NativeSubmitGuard(),view={},h=harness(platform,'broadcast'),gate=deferred(),entered=deferred();let nativeCalls=0;
+  const targets=platform==='whatsapp'?['111@g.us','222@g.us']:['menu_-111','menu_-222'];
+  if(platform==='whatsapp'){
+   const models=h.modules.WAWebChatCollection.ChatCollection._models;
+   models.splice(0,models.length,...['111','222'].map(user=>({id:{user,server:'g.us',_serialized:user+'@g.us'},canSend:true,isSuspendedOrTerminated:()=>false})));
+  }else for(const id of [111,222])h.peers[-id]={_:'channel',id,pFlags:{megagroup:true}};
+  const media=[Array.from({length:2},()=>ref()),Array.from({length:2},()=>ref())],ids=['public-parallel-first','public-parallel-second'];
+  for(let index=0;index<2;index++)assert.equal((await h.prepare(media[index],targets[index],'broadcast',ids[index])).targetUid,targets[index]);
+  h.setHook(stage=>{if(stage===(platform==='whatsapp'?'send':'invokeApi')){if(++nativeCalls===2)entered.resolve();return gate.promise;}});
+  const executions=targets.map((target,index)=>guard.run('public-account',target,view,()=>executeTaskMedia({input:{...h.input(media[index],target),attemptId:ids[index]},chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true})));
+  await entered.promise;
+  const state=h.context.window[Symbol.for(platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1')];
+  const operations=ids.map(id=>state.operations.get(id));assert.notEqual(operations[0],operations[1]);
+  for(let index=0;index<2;index++){
+   assert.equal(guard.pending('public-account',targets[index]),true);assert.equal(operations[index].mediaActive,true);
+   assert.deepEqual(Array.from(operations[index].mediaList,ref=>ref.assetId),media[index].map(ref=>ref.assetId));
+   const denied=await h.invoke({action:'allocate',operationId:ids[index],index:49});assert.equal(denied.ready,false);
+  }
+  gate.resolve();const results=await Promise.all(executions);assert.equal(guard.pending('public-account'),false);
+  for(let index=0;index<2;index++){assert.equal(results[index].submitted,true);assert.deepEqual(results[index].receipts.map(value=>value.assetId),media[index].map(ref=>ref.assetId));}
+  const destinations=h.sends.map(value=>platform==='whatsapp'?value.chat.id._serialized:'menu_-'+value.args[1].peer.channel_id);
+  for(const target of targets)assert.equal(destinations.filter(value=>value===target).length,platform==='whatsapp'?2:1);
+  assert.equal(state.operations.size,0);
+ });
+});
+
 // Model the retained native ordering: key callback -> local model -> uploaded
 // media fields -> network send result. No DOM or synthetic delivery ticks.
 function localMediaHarness(){
@@ -119,26 +251,43 @@ function localMediaHarness(){
   return{...h,entries,messages,chatMessages,collection,target,started:index=>waiting(index).promise,uploaded};
 }
 
-test('WA已上传的本次媒体进入正确原生群会话即继续下一项，不等待单钩；迟到失败仍由原生标记', {timeout:5000}, async()=>{
-  const h=localMediaHarness(),media=[ref(),ref()],progress=[];await h.prepare(media);
-  const pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true,recordMediaProgress:receipt=>{progress.push(receipt);return true;}});
+test('WA本地媒体确认先落盘并推进本operation，目标锁仍等全部原生Promise；迟到失败不重发', {timeout:5000}, async()=>{
+  const {NativeSubmitGuard}=require('../src/native-submit-guard.cjs'),guard=new NativeSubmitGuard(),view={},h=localMediaHarness(),media=[ref(),ref()],progress=[];let settled=false,nextStarted=false;await h.prepare(media);
+  const pending=guard.run('public-account','456@c.us',view,()=>executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true,recordMediaProgress:receipt=>{progress.push(receipt);return true;}})).then(value=>{settled=true;return value;});
   const first=await h.started(0);h.uploaded(first);const second=await h.started(1);
   assert.equal(first.nativeSettled,false);assert.equal(first.message.ack,0);assert.equal(progress.some(value=>value.index===0&&value.status==='submitted'),true);
-  assert.equal(h.collection.listenerCount(),0);h.uploaded(second);const result=await pending;
-  assert.equal(result.submitted,true);assert.equal(result.mediaSubmitted,2);assert.deepEqual(result.receipts.map(value=>value.index),[0,1]);
+  assert.equal(h.collection.listenerCount(),0);h.uploaded(second);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(progress.filter(value=>value.status==='submitted').length,2);assert.equal(settled,false);assert.equal(guard.pending('public-account','456@c.us'),true);
+  const next=guard.run('public-account','456@c.us',view,()=>{nextStarted=true;return true;});assert.equal(nextStarted,false);
+  assert.equal(await guard.run('public-account','789@g.us',view,()=>true),true);assert.equal(nextStarted,false);
   assert.deepEqual(h.sends.map(value=>value.options.caption),['Public final caption','']);
   for(const entry of h.entries){assert.equal(entry.nativeSettled,false);assert.equal(entry.message.listenerCount(),0);assert.equal(entry.message.mediaData.listenerCount(),0);}
-  first.gate.resolve('fail');second.gate.resolve('ok');await new Promise(resolve=>setImmediate(resolve));
+  first.gate.resolve('fail');await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);assert.equal(nextStarted,false);
+  second.gate.resolve('ok');const result=await pending;assert.equal(await next,true);
+  assert.equal(result.submitted,true);assert.equal(result.mediaSubmitted,2);assert.deepEqual(result.receipts.map(value=>value.index),[0,1]);assert.equal(guard.pending('public-account'),false);
   assert.equal(first.message.ack,-1);assert.equal(first.message.isSendFailure,true);assert.equal(second.message.ack,1);assert.equal(h.sends.length,2);
 });
 
 test('WA key和预览入列不算媒体完成，仅本条mediaData上传状态事件也可完成确认', {timeout:5000}, async()=>{
-  const h=localMediaHarness(),media=[ref()];await h.prepare(media);let settled=false;
-  const pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true}).then(value=>{settled=true;return value;});
+  const h=localMediaHarness(),media=[ref()],progress=[];await h.prepare(media);let settled=false;
+  const pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true,recordMediaProgress:receipt=>{progress.push(receipt);return true;}}).then(value=>{settled=true;return value;});
   const entry=await h.started(0);await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);
   h.uploaded(entry,{stage:false});await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);
   entry.message.mediaObject.uploadStage='UPLOADED';entry.message.mediaData.emit('change',entry.message.mediaData);
-  assert.equal((await pending).submitted,true);assert.equal(entry.nativeSettled,false);entry.gate.resolve('ok');
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(progress.at(-1).status,'submitted');assert.equal(settled,false);assert.equal(entry.nativeSettled,false);
+  entry.gate.resolve('ok');assert.equal((await pending).submitted,true);
+});
+
+test('WA同页面模块替换后仍等待旧原生在途；drain句柄不提供旧身份提交许可', {timeout:5000}, async()=>{
+  const h=localMediaHarness(),media=[ref()],persist=deferred(),ack=deferred();let settled=false;await h.prepare(media);
+  const old=h.context.window[Symbol.for('free.rebuild.message.whatsapp.v2')];
+  const pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true,async recordMediaProgress(receipt){if(receipt.status==='submitted'){ack.resolve();await persist.promise;}return true;}}).then(value=>{settled=true;return value;});
+  const entry=await h.started(0);h.uploaded(entry);await ack.promise;
+  h.modules.WAWebChatCollection.ChatCollection={_models:[h.target]};assert.equal((await h.binding()).ready,true);
+  const next=h.context.window[Symbol.for('free.rebuild.message.whatsapp.v2')];assert.notEqual(next,old);assert.equal(next.operations.size,0);assert.equal(next.nativeMediaOperations,old.nativeMediaOperations);assert.equal(next.nativeMediaOperations.size,1);
+  assert.equal((await h.prepare(media)).code,'invalid-operation');assert.equal((await h.invoke({action:'commit-item',index:0})).code,'prepared-operation-unavailable');
+  persist.resolve();await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);
+  entry.gate.resolve('reject');assert.equal((await pending).submitted,true);assert.equal(next.nativeMediaOperations.size,0);assert.equal(h.sends.length,1);
 });
 
 test('WA本地媒体确认拒绝错目标、作者、附言、资产、失败上传和未入目标会话', {timeout:10000}, async t=>{
@@ -177,7 +326,7 @@ test('WA缺少本地观察能力仍等原生结果，清理异常不覆盖已经
     const h=localMediaHarness(),media=[ref()];await h.prepare(media);
     const pending=executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true});
     const entry=await h.started(0);entry.message.throwOff=true;entry.message.mediaData.throwOff=true;h.uploaded(entry);
-    assert.equal((await pending).submitted,true);assert.equal(entry.message.listenerCount(),0);assert.equal(entry.message.mediaData.listenerCount(),0);entry.gate.resolve('ok');
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(entry.message.listenerCount(),0);assert.equal(entry.message.mediaData.listenerCount(),0);entry.gate.resolve('ok');assert.equal((await pending).submitted,true);
   });
 });
 
@@ -271,7 +420,7 @@ test('最终有效策略保留允许的中文和禁中文下非汉字发送，�
     const text=prohibitChinese?'Public allowed caption':'允许的中文附言',result=await h.submit({text});
     assert.equal(result.submitted,true);assert.equal(h.native.sends.length,1);assert.equal(platform==='whatsapp'?h.native.sends[0].options.caption:h.native.sends[0].args[1].message,text);
     assert.deepEqual(h.requests.map(value=>value.action),['allocate','append','finish','commit-item','release']);
-    assert.deepEqual(h.timings.map(value=>value.phase),['read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']);assert.ok(h.timings.every(value=>Number.isFinite(value.durationMs)&&value.durationMs>=0));
+    assert.deepEqual(h.timings.map(value=>value.phase),['media-queue','read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']);assert.ok(h.timings.every(value=>Number.isFinite(value.durationMs)&&value.durationMs>=0));
     if(platform==='whatsapp')assert.deepEqual(h.native.calls,['opaque','prep','send']);else assert.equal(h.native.calls.filter(value=>value==='uploadRichMessageMedia').length,1);
   }
 });
@@ -305,8 +454,8 @@ test('每项原生finish只准备，commit无异步预检且已交付未明项�
 });
 
 test('媒体能力按已接平台与有限格式判定，未知旧引用/SVG不被静默发送',()=>{
- assert.equal(SEND_TYPES.length,7);assert.equal(supportsTaskMedia('whatsapp',[ref()]),true);assert.equal(supportsTaskMedia('telegram-k',[ref()]),true);
- for(const [platform,refs]of [['whatsapp-pure',[ref()]],['telegram-z',[ref()]],['whatsapp',[{id:'legacy'}]],['whatsapp',[ref({type:'image/svg+xml'})]],['whatsapp',[]]])assert.equal(supportsTaskMedia(platform,refs),false);
+ assert.equal(SEND_TYPES.length,7);for(const platform of ['whatsapp','telegram-k','telegram-z'])assert.equal(supportsTaskMedia(platform,[ref()]),true);
+ for(const [platform,refs]of [['whatsapp-pure',[ref()]],['unknown',[ref()]],['whatsapp',[{id:'legacy'}]],['whatsapp',[ref({type:'image/svg+xml'})]],['whatsapp',[]]])assert.equal(supportsTaskMedia(platform,refs),false);
 });
 
 test('普通WA附言首项、定时WA末项，TG相册首项；提交参数不能改写已准备任务类型',async()=>{
@@ -461,15 +610,15 @@ test('TGK相册所有意图先持久化，任一意图或ACK失败停止后组�
  }
 });
 test('真实MessageJobs相册预上传中暂停后可明确继续，零发送准备不变成未明且每项只提交一次',async()=>{
- const {MessageJobs}=require('../src/message-jobs.cjs'),h=harness('telegram-k'),media=[ref(),ref()],writes=[],upload=deferred();let saved={version:1,jobs:[]},paused=false,uploads=0,execution;
+ const {MessageJobs}=require('../src/message-jobs.cjs'),h=harness('telegram-k'),media=[ref(),ref()],writes=[],upload=deferred();let saved={version:1,jobs:[]},paused=false,uploads=0,execution,executions=0;
  const manager=new MessageJobs({storage:{load:()=>structuredClone(saved),save:value=>{saved=structuredClone(value);writes.push(saved);}},supportsMedia:true,getBinding:accountId=>({accountId,platform:'telegram-k',ownerId:h.ownerId,ready:true}),execute:request=>{
-  assert.equal(request.markPreparing(),true);execution=(async()=>{assert.equal((await h.prepare(request.mediaList,request.uid,request.kind,request.attemptId)).prepared,true);return executeTaskMedia({input:request,chunks:h.chunks,invoke:h.invoke,beginSubmit:request.beginSubmit,recordMediaProgress:request.recordMediaProgress});})();return execution;
+  executions++;assert.equal(request.markPreparing(),true);execution=(async()=>{assert.equal((await h.prepare(request.mediaList,request.uid,request.kind,request.attemptId)).prepared,true);return executeTaskMedia({input:request,chunks:h.chunks,invoke:h.invoke,beginSubmit:request.beginSubmit,recordMediaProgress:request.recordMediaProgress});})();return execution;
  },setTimer:()=>({unref(){}}),clearTimer(){}});
  const job=manager.create({accountId:'public-account',platform:'telegram-k',ownerId:h.ownerId,targets:['menu_456'],messageList:['Public caption'],mediaList:media,stepMin:0,stepMax:0});manager.resume(job.id);
  h.setHook(async stage=>{if(stage==='uploadRichMessageMedia'&&++uploads===2&&!paused){paused=true;await manager.pause(job.id);await upload.promise;}});
- await manager.tick();assert.throws(()=>manager.resume(job.id),/原提交尚未结束/);assert.equal(manager.accountBusy('public-account'),true);assert.equal(h.sends.length,0);
- upload.resolve();await execution;await new Promise(resolve=>setImmediate(resolve));assert.equal(manager.accountBusy('public-account'),false);assert.equal(h.sends.length,0);assert.equal(manager.find(job.id).status,'paused');assert.equal(manager.find(job.id).members[0].status,'waiting');
- manager.resume(job.id);await manager.tick();await execution;assert.equal(h.sends.length,1);assert.equal(h.sends[0].args[0],'messages.sendMultiMedia');assert.equal(h.sends[0].args[1].multi_media.length,2);const complete=writes.find(value=>value.jobs[0]?.members[0].status==='complete');assert.equal(complete.jobs[0].members[0].mediaResults.length,2);assert.ok(complete.jobs[0].members[0].mediaResults.every(value=>value.groupedId));await manager.close();
+ await manager.tick();assert.equal(paused,true);manager.resume(job.id);await manager.tick();assert.equal(manager.accountBusy('public-account'),true);assert.equal(h.sends.length,0);assert.equal(executions,1);
+ upload.resolve();await execution;await new Promise(resolve=>setImmediate(resolve));assert.equal(manager.accountBusy('public-account'),false);assert.equal(h.sends.length,0);assert.equal(manager.find(job.id).status,'waiting');assert.equal(manager.find(job.id).members[0].status,'waiting');
+ await manager.tick();await execution;assert.equal(executions,2);assert.equal(h.sends.length,1);assert.equal(h.sends[0].args[0],'messages.sendMultiMedia');assert.equal(h.sends[0].args[1].multi_media.length,2);const complete=writes.find(value=>value.jobs[0]?.members[0].status==='complete');assert.equal(complete.jobs[0].members[0].mediaResults.length,2);assert.ok(complete.jobs[0].members[0].mediaResults.every(value=>value.groupedId));await manager.close();
 });
 test('TGK错误对象、错误owner回执及原生reject都未明；worker owner变化不调用上传',async()=>{
  for(const mode of ['error','reject','wrong-owner']){const h=harness('telegram-k'),media=[ref()];await h.prepare(media);h.setMode(mode);const result=await executeTaskMedia({input:h.input(media),chunks:h.chunks,invoke:h.invoke,beginSubmit:()=>true});assert.equal(result.uncertain,true);assert.equal(result.submitted,false);assert.equal(h.sends.length,1);}
@@ -618,7 +767,7 @@ test('缓存管理动作限已确认平台origin，非法identity和缺失operat
   h.context.location.origin='https://public.invalid';assert.equal((await h.invoke({action:'clear-cache',operationId:undefined})).code,'platform-origin-unconfirmed');assert.equal(h.sends.length,0);
 });
 
-test('真实媒体库与bridge联动复用仅流读一次，缓存后的同大小文件篡改在下次原生准备前阻断',async t=>{
+test('真实媒体库与bridge复用仅流读一次，stat变化使缓存失效并在原生准备前拒绝内容篡改',async t=>{
   const base=path.resolve('output/task-media-reuse-units');fs.mkdirSync(base,{recursive:true});const root=fs.mkdtempSync(path.join(base,'public-'));
   t.after(()=>{assert.ok(root.startsWith(base+path.sep));fs.rmSync(root,{recursive:true,force:true});});
   const source=path.join(root,'public.png');fs.writeFileSync(source,png);const store=new TaskMediaStore({directory:path.join(root,'owned')}),draft=store.beginDraft({accountId:'public-account'});await store.importFile(draft.draftId,source);
@@ -627,8 +776,32 @@ test('真实媒体库与bridge联动复用仅流读一次，缓存后的同大�
   store.submissionChunks=async function*(...args){reads++;yield* stream(...args);};const options={input,chunks:request=>bridge.submissionChunks(request),invoke:h.invoke,beginSubmit:()=>true};
   for(let target=0;target<2;target++){await h.prepare(media);assert.equal((await executeTaskMedia(options)).submitted,true);}
   assert.equal(reads,1);assert.equal(h.metrics.hashes,1);assert.equal(h.requests.filter(value=>value.action==='append').length,1);assert.equal(h.sends.length,2);
-  const corrupted=Buffer.from(png);corrupted[corrupted.length-1]^=1;fs.writeFileSync(store.assetPath(media[0].assetId),corrupted);await h.prepare(media);
+  const file=store.assetPath(media[0].assetId),before=fs.statSync(file),corrupted=Buffer.from(png);corrupted[corrupted.length-1]^=1;fs.writeFileSync(file,corrupted);
+  // Force the stat change that invalidates reuse; same-timestamp writes are
+  // a distinct cache case covered below, not guaranteed to change identity.
+  fs.utimesSync(file,before.atime,new Date(before.mtimeMs+1000));assert.notEqual(fs.statSync(file).mtimeMs,before.mtimeMs);await h.prepare(media);
   const denied=await executeTaskMedia(options);assert.equal(denied.code,'media-transfer-failed');assert.equal(denied.state,'not-submitted');assert.equal(denied.uncertain,undefined);assert.equal(reads,2);assert.equal(h.sends.length,2);assert.equal(h.metrics.hashes,1);assert.equal(cacheSize(h),0);assert.equal(store.submitLeases.size,0);
+});
+
+test('模拟磁盘改写但stat时间戳碰撞，缓存仍只提交先前SHA确认的不可变File',async t=>{
+  const base=path.resolve('output/task-media-reuse-units');fs.mkdirSync(base,{recursive:true});const root=fs.mkdtempSync(path.join(base,'stat-collision-'));
+  t.after(()=>{assert.ok(root.startsWith(base+path.sep));fs.rmSync(root,{recursive:true,force:true});});
+  const source=path.join(root,'public.png');fs.writeFileSync(source,png);const store=new TaskMediaStore({directory:path.join(root,'owned')}),draft=store.beginDraft({accountId:'public-account'});await store.importFile(draft.draftId,source);
+  const {TaskMediaBridge}=require('../src/task-media-bridge.cjs'),h=harness(),media=store.references(draft.draftId),input=h.input(media),job={id:input.jobId,accountId:input.accountId,platform:input.platform,ownerId:input.ownerId,status:'waitSending',mediaList:media,members:[{uid:input.uid,status:'sending',attemptId:input.attemptId}]};
+  const bridge=new TaskMediaBridge({store,getAccount:id=>({id,platform:input.platform}),getJobs:()=>({jobs:[job]})}),stream=store.submissionChunks.bind(store);let reads=0;
+  store.submissionChunks=async function*(...args){reads++;yield* stream(...args);};const options={input,chunks:request=>bridge.submissionChunks(request),invoke:h.invoke,beginSubmit:()=>true};
+  await h.prepare(media);assert.equal((await executeTaskMedia(options)).submitted,true);
+  const file=store.assetPath(media[0].assetId),before=fs.lstatSync(file,{bigint:true}),identity=store.submissionIdentity(media[0]),corrupted=Buffer.from(png);corrupted[corrupted.length-1]^=1;fs.writeFileSync(file,corrupted);
+  assert.notEqual(createHash('sha256').update(fs.readFileSync(file)).digest('hex'),media[0].sha256);
+  // Replay the coalesced timestamps observed on Windows deterministically.
+  // Keep real inode, size, ownership and all other file checks intact.
+  const lstat=fs.lstatSync,mocked=t.mock.method(fs,'lstatSync',function(target,options){const stat=Reflect.apply(lstat,this,[target,options]);if(target===file&&options?.bigint){stat.mtimeNs=before.mtimeNs;stat.ctimeNs=before.ctimeNs;}return stat;});
+  try{
+    assert.equal(store.submissionIdentity(media[0]),identity);await h.prepare(media);assert.equal((await executeTaskMedia(options)).submitted,true);
+    assert.equal(reads,1);assert.equal(h.metrics.hashes,1);assert.equal(h.sends.length,2);assert.equal(h.metrics.nativeFiles[1],h.metrics.nativeFiles[0]);
+    const submitted=Buffer.from(await h.metrics.nativeFiles[1].arrayBuffer());assert.deepEqual(submitted,png);assert.equal(createHash('sha256').update(submitted).digest('hex'),media[0].sha256);
+    assert.deepEqual(fs.readFileSync(file),corrupted);
+  }finally{mocked.mock.restore();}
 });
 
 test('首图或首相册确认后暂停只保留未发送尾部，恢复按原index发送且附言只出现一次',async()=>{

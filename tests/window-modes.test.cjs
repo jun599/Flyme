@@ -30,24 +30,44 @@ function modalHarness(){
   const children=new Set(),events=[],presentation=[],nativeCalls=[],windowEvents=new Map(),ipcEvents=new Map(),flags={visible:true,minimized:false,destroyed:false};
   const records=new Map(['a','b'].map(id=>[id,{id,pageToken:'page-'+id+'-0',view:{webContents:{isDestroyed:()=>false,send:(channel,payload)=>presentation.push({id,channel,payload:JSON.parse(JSON.stringify(payload))})},setBounds:()=>events.push('fit-'+id)}}]));
   const initial=records.get('a');children.add(initial.view);
-  const scope={nativeModalDepth:0,activationTicket:0,viewOperations:new Map(),viewErrorScopes:new WeakMap(),viewOperationSerial:0,quitting:false,shown:true,currentView:initial,bounds:{x:0,y:0,width:100,height:100},views:records,
-    store:{state:{selectedId:'a',accounts:[{id:'a',isOff:false},{id:'b',isOff:false}]}},
+  const scope={nativeModalDepth:0,activationTicket:0,viewOperations:new Map(),viewErrorScopes:new WeakMap(),viewOperationSerial:0,quitting:false,shown:true,currentView:initial,bounds:{x:0,y:0,width:100,height:100},views:records,signalClients:null,
+    store:{state:{selectedId:'a',accounts:[{id:'a',platform:'demo',isOff:false},{id:'b',platform:'demo',isOff:false}]}},
     win:{isDestroyed:()=>flags.destroyed,isVisible:()=>flags.visible,isMinimized:()=>flags.minimized,getContentSize:()=>[1000,800],on:(event,callback)=>windowEvents.set(event,callback),focus:()=>assert.fail('presentation must not steal window focus'),contentView:{removeChildView:view=>{nativeCalls.push('detach');children.delete(view);},addChildView:view=>{nativeCalls.push('attach');children.add(view);}}},
     ipcMain:{on:(event,callback)=>ipcEvents.set(event,callback)},chatBridge:{record:event=>event.authorized===false?null:records.get(event.accountId)},
-    accountById:()=>({isOff:false}),getView:async id=>records.get(id),destroyView:()=>assert.fail('live view must not be destroyed'),reportView:()=>{},schedulePlatformBackground:()=>{},clearForegroundMessages:()=>{},showError:error=>events.push(error.message),PLATFORMS,assertAccountPlatformAvailable};
+    accountById:()=>({isOff:false}),getView:async id=>records.get(id),destroyView:()=>assert.fail('live view must not be destroyed'),reportView:()=>{},schedulePlatformBackground:()=>{},requestNativeUnread:()=>{},showError:error=>events.push(error.message),PLATFORMS,assertAccountPlatformAvailable};
   const helperStart=source.indexOf('function publishViewPresentation('),helperEnd=source.indexOf('function reportView(',helperStart);
   const start=source.indexOf('function detachView('),end=source.indexOf('function allowNavigation(',start),activateStart=source.indexOf('async function activate('),activateEnd=source.indexOf('function destroyView(',activateStart);
+  const failureStart=source.indexOf('function scopedViewFailure('),failureEnd=source.indexOf('function getView(',failureStart);
   const ready=source.split(/\r?\n/).find(line=>line.trimStart().startsWith("ipcMain.on('free:chat:ready',")),visibility=source.split(/\r?\n/).find(line=>line.includes("for(const event of ['show','hide','minimize','restore'])"));
-  assert.ok(helperStart>0&&helperEnd>helperStart&&ready&&visibility,'production presentation helper and lifecycle registrations must be included');
-  vm.runInNewContext(source.slice(helperStart,helperEnd)+source.slice(start,end)+source.slice(activateStart,activateEnd)+ready+visibility+';this.begin=beginNativeModal;this.activateNow=activate;this.detachNow=detachView;this.publishPresentation=publishViewPresentation;',scope);
+  assert.ok(helperStart>0&&helperEnd>helperStart&&failureStart>0&&failureEnd>failureStart&&ready&&visibility,'production presentation helpers and lifecycle registrations must be included');
+  vm.runInNewContext(source.slice(helperStart,helperEnd)+source.slice(start,end)+source.slice(failureStart,failureEnd)+source.slice(activateStart,activateEnd)+ready+visibility+';this.begin=beginNativeModal;this.activateNow=activate;this.detachNow=detachView;this.publishPresentation=publishViewPresentation;',scope);
   return{scope,children,events,records,presentation,nativeCalls,flags,emit:event=>windowEvents.get(event)?.(),ready:(id,pageToken,authorized=true)=>ipcEvents.get('free:chat:ready')({accountId:id,authorized},{pageToken})};
 }
 
 test('native对话框深度阻止showView/activate重新挂回guest，嵌套关闭只恢复最新账号',async()=>{
- const h=modalHarness(),finish1=h.scope.begin(),finish2=h.scope.begin();assert.equal(h.children.size,0);assert.equal(h.scope.nativeModalDepth,2);h.scope.store.state.selectedId='b';await h.scope.activateNow('b');assert.equal(h.children.size,0);finish1();await new Promise(r=>setImmediate(r));assert.equal(h.children.size,0);finish2();await new Promise(r=>setImmediate(r));assert.equal(h.children.has(h.records.get('b').view),true);assert.equal(h.children.has(h.records.get('a').view),false);finish2();assert.equal(h.scope.nativeModalDepth,0);
+ const h=modalHarness(),finish1=await h.scope.begin(),finish2=await h.scope.begin();assert.equal(h.children.size,0);assert.equal(h.scope.nativeModalDepth,2);h.scope.store.state.selectedId='b';await h.scope.activateNow('b');assert.equal(h.children.size,0);finish1();await new Promise(r=>setImmediate(r));assert.equal(h.children.size,0);finish2();await new Promise(r=>setImmediate(r));assert.equal(h.children.has(h.records.get('b').view),true);assert.equal(h.children.has(h.records.get('a').view),false);finish2();assert.equal(h.scope.nativeModalDepth,0);
+});
+test('导出配置等到 Signal 确认隐藏才显示系统保存框，隐藏失败也会释放弹窗状态',async()=>{
+  for(const fail of [false,true]){
+    const h=modalHarness();
+    let resolveHide,rejectHide,opened=0;
+    const hidden=new Promise((resolve,reject)=>{resolveHide=resolve;rejectHide=reject;});
+    h.scope.signalClients={setPresentation:()=>hidden};
+    h.scope.dialog={showSaveDialog:async()=>{opened++;return {canceled:true};}};
+    vm.runInNewContext(source.slice(source.indexOf('async function exportConfiguration('),source.indexOf('async function saveContactExport('))+';this.runExport=exportConfiguration;',h.scope);
+    const result=h.scope.runExport();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(opened,0);
+    assert.equal(h.scope.nativeModalDepth,1);
+    h.scope.shown=false;
+    if(fail){rejectHide(Error('fixture hide failed'));await assert.rejects(result,/fixture hide failed/);}
+    else {resolveHide();assert.equal((await result).cancelled,true);}
+    assert.equal(opened,fail?0:1);
+    assert.equal(h.scope.nativeModalDepth,0);
+  }
 });
 test('native打开前的异步activate不能越过弹窗，离开workspace后不恢复旧guest',async()=>{
- const h=modalHarness();let release;h.scope.getView=()=>new Promise(r=>release=r);h.scope.store.state.selectedId='b';const pending=h.scope.activateNow('b'),finish=h.scope.begin();release(h.records.get('b'));await pending;assert.equal(h.children.size,0);h.scope.shown=false;finish();await new Promise(r=>setImmediate(r));assert.equal(h.children.size,0);assert.equal(h.scope.nativeModalDepth,0);
+ const h=modalHarness();let release,started;const preparing=new Promise(resolve=>started=resolve);h.scope.getView=()=>new Promise(r=>{release=r;started();});h.scope.store.state.selectedId='b';const pending=h.scope.activateNow('b');await preparing;const finish=await h.scope.begin();release(h.records.get('b'));await pending;assert.equal(h.children.size,0);h.scope.shown=false;finish();await new Promise(r=>setImmediate(r));assert.equal(h.children.size,0);assert.equal(h.scope.nativeModalDepth,0);
 });
 
 test('重复激活已挂载当前账号直接复用，不进入异步创建或移除native视图',async()=>{const h=modalHarness();h.scope.getView=()=>assert.fail('same current view must not recreate');const before=[...h.children];await h.scope.activateNow('a');assert.deepEqual([...h.children],before);assert.equal(h.scope.currentView,h.records.get('a'));});
@@ -89,7 +109,7 @@ test('ready为新文档强制重送当前展示状态，拒绝旧token和未授�
 });
 
 test('弹窗和工作台隐藏期间ready不能恢复后台UI，失效record与已销毁窗口不发送',async()=>{
-  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));const finish=h.scope.begin();h.ready('a','page-a-0');assert.equal(h.presentation.at(-1).payload.active,false);assert.equal(h.children.size,0);
+  const h=modalHarness();h.scope.publishPresentation(h.records.get('a'));const finish=await h.scope.begin();h.ready('a','page-a-0');assert.equal(h.presentation.at(-1).payload.active,false);assert.equal(h.children.size,0);
   h.scope.shown=false;finish();await new Promise(resolve=>setImmediate(resolve));h.ready('a','page-a-0');assert.equal(h.presentation.at(-1).payload.active,false);assert.equal(h.children.size,0);
   const stale=h.records.get('a');h.records.delete('a');let count=h.presentation.length;h.scope.publishPresentation(stale,true);assert.equal(h.presentation.length,count);
   const b=h.records.get('b');b.view.webContents.isDestroyed=()=>true;h.scope.publishPresentation(b,true);assert.equal(h.presentation.length,count);

@@ -12,11 +12,15 @@ function harness(t){
 const jobs=mediaList=>({version:1,jobs:[{mediaList}]});
 const streamBytes=async stream=>{const chunks=[];for await(const chunk of stream)chunks.push(chunk);return Buffer.concat(chunks);};
 
-test('提交复用身份不读取内容，元数据、修改与文件替换均重新校验',async t=>{
+test('提交复用身份不读取内容，元数据不匹配被拒绝且stat变化或替换使身份失效',async t=>{
   const h=harness(t),draft=h.draft();await h.store.importFile(draft.draftId,h.source);const ref=h.store.references(draft.draftId)[0],file=h.store.assetPath(ref.assetId);
   h.store.openStream=()=>{throw Error('Identity must not read owned bytes');};
   const original=h.store.submissionIdentity(ref);assert.equal(h.store.submissionIdentity(ref),original);assert.match(original,/^[0-9a-f]{64}$/);assert.equal(original.includes(h.root),false);
-  const changed=Buffer.from(png);changed[changed.length-1]^=1;fs.writeFileSync(file,changed);assert.notEqual(h.store.submissionIdentity(ref),original);
+  const before=fs.statSync(file),changed=Buffer.from(png);changed[changed.length-1]^=1;fs.writeFileSync(file,changed);
+  // Windows can report identical timestamps for immediate same-size writes.
+  // This case checks an observed stat change, not a content hash in identity.
+  fs.utimesSync(file,before.atime,new Date(before.mtimeMs+1000));assert.notEqual(fs.statSync(file).mtimeMs,before.mtimeMs);
+  assert.notEqual(h.store.submissionIdentity(ref),original);
   const previous=h.store.submissionIdentity(ref),next=path.join(h.root,'replacement.png');fs.writeFileSync(next,png);fs.renameSync(next,file);assert.notEqual(h.store.submissionIdentity(ref),previous);
   for(const patch of [{size:ref.size+1},{sha256:'0'.repeat(64)},{name:'other.png'}])assert.throws(()=>h.store.submissionIdentity({...ref,...patch}),/不匹配/);
   fs.unlinkSync(file);assert.throws(()=>h.store.submissionIdentity(ref),/缺失/);fs.linkSync(h.source,file);assert.throws(()=>h.store.submissionIdentity(ref),/自有普通文件/);

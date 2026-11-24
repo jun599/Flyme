@@ -141,3 +141,28 @@ test('TGZ先挂高ID文字再挂低ID新语音仍自动识别，不把可见排�
   h.messageTo({...h.message,id:101,isOutgoing:false,date:now,content:{voice:{...h.media,id:'87654101'}}});h.attributes.id='message-101';h.attributes['data-message-id']='101';metadata.push({messageId:'101',self:false,timestamp:now});
   const item=h.command('scan',undefined,true).items[0];assert.equal(item.isNew,true);assert.equal(h.window[SLOT].telegramFrontier,42);assert.equal(h.calls.length,0);
 });
+
+test('TGZ新语音元数据暂缺恢复后重新确认资格，保留identity和原始历史边界',()=>{
+  const h=fixture();let metadata=[];
+  h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};
+  h.command('scan',undefined,true);
+  const date=Math.floor(Date.now()/1000),fresh={...h.message,id:43,date,content:{voice:{...h.media,id:'87654043'}}};
+  h.messageTo(fresh);h.attributes.id='message-43';h.attributes['data-message-id']='43';
+  const first=h.command('scan',undefined,true).items[0];assert.equal(first.isNew,false);
+  metadata=[{messageId:'43',self:false,timestamp:date}];
+  const recovered=h.command('scan',undefined,true).items[0];assert.equal(recovered.identity,first.identity);assert.equal(recovered.isNew,true);
+  assert.equal(h.command('scan',undefined,true).items[0].identity,first.identity);assert.equal(h.calls.length,0);
+  h.command('disable');
+});
+
+test('TGZ暂缺语音资格恢复前账号owner或原生消息被替换时不授予自动下载',()=>{
+  for(const changed of ['owner','message']){
+    const h=fixture();let metadata=[];
+    h.window[Symbol.for('flyme.telegram.context.v1')]={messages:(_platform,_peer,baseline)=>({state:'ready',frontier:baseline?42:null,messages:metadata})};h.command('scan',undefined,true);
+    const fresh={...h.message,id:43,date:Math.floor(Date.now()/1000),content:{voice:{...h.media,id:'87654043'}}};
+    h.messageTo(fresh);h.attributes.id='message-43';h.attributes['data-message-id']='43';h.command('scan',undefined,true);
+    if(changed==='owner')h.global.users.byId[h.owner.id]={...h.owner};else h.messageTo({...fresh});
+    metadata=[{messageId:'43',self:false,timestamp:fresh.date}];const item=h.command('scan',undefined,true).items[0];
+    assert.equal(item.isNew,false);assert.equal(h.command('start',item.anchor,true).state,'unavailable');assert.equal(h.calls.length,0);h.command('disable');
+  }
+});

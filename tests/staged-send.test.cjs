@@ -73,3 +73,70 @@ test('原生第二步汉字保护和发送失败保留同一pending，不自动�
   await assert.rejects(h.commit({text:'仍含中文'}),/汉字/);assert.equal(h.command('send'),undefined);assert.equal(h.bridge.pending.size,1);
   const sending=h.commit({text:'User edited English'});await tick();h.ack(h.command('send'),false,'Public native submit failed');await assert.rejects(sending,/native submit failed/);assert.equal(h.bridge.pending.size,1);assert.equal(calls,1);assert.equal(h.sent.filter(value=>value.payload.action==='send').length,1);
 });
+
+test('stage失败由命令结果通知时保留具体错误，旧错误确认不可发送且下一次准备可恢复',async t=>{
+  for(const inputMode of ['native','auxiliary']){
+    let calls=0;
+    const h=setup(t,{translate:async()=>{calls++;return{text:'Public translated draft'};}});
+    const first=h.prepare({inputMode});await tick();
+    const failedStage=h.command('stage'),oldRequestId=h.host[0].requestId;
+    assert.ok(failedStage);
+    // The guest already cleared this failed draft locally and remembers its
+    // completion. It reports the real command error instead of invalidating
+    // first, which previously removed the host's pending command too early.
+    h.ack(failedStage,false,'网页输入框未接受译文');await first;
+    assert.equal(h.host.at(-1).stage,'error');
+    assert.equal(h.host.at(-1).error,'网页输入框未接受译文');
+    assert.equal(h.bridge.pending.get(oldRequestId).stage,'error');
+    assert.equal(h.sent.filter(value=>value.channel==='free:chat:staged-status').length,1);
+    await assert.rejects(Promise.resolve().then(()=>h.commit()),/尚未就绪|已失效/);
+    assert.equal(h.command('send'),undefined);
+
+    const retry=h.prepare({inputMode,draftId:'public-retry-draft',text:'公开重试文字'});await tick();
+    const retryStage=h.command('stage');
+    assert.notEqual(retryStage.commandId,failedStage.commandId);
+    assert.equal(retryStage.draftId,'public-retry-draft');
+    assert.equal(h.command('cancel').draftId,'public-draft');
+    assert.equal(h.bridge.pending.has(oldRequestId),false);
+    assert.equal(h.bridge.pending.size,1);
+    assert.equal(h.host.some(value=>value.stage==='cancel-failed'),false);
+    // An obsolete failure must not change the new pending stage or its result.
+    h.ack(failedStage,false,'Old result must be ignored');
+    h.ack(retryStage);await retry;
+    assert.equal(h.host.at(-1).stage,'ready');
+    assert.equal(h.host.at(-1).original,'公开重试文字');
+    assert.equal([...h.bridge.pending.values()][0].stage,'ready');
+    assert.equal(h.command('send'),undefined);assert.equal(calls,2);
+  }
+});
+
+test('服务失败和本地缓存写失败保持现有先缓存后stage契约，明确报错且显式重试可恢复',async t=>{
+  for(const failureAt of ['service','cache']){
+    let fail=true,calls=0,cacheWrites=0;
+    const failure=failureAt==='service'?'公开测试网络失败':'本地译文缓存保存失败：PUBLIC_TEST_WRITE';
+    const h=setup(t,{doubleInput:false,translate:async()=>{
+      calls++;if(fail&&failureAt==='service')throw Error(failure);
+      return{text:'Public translated draft'};
+    }});
+    const originalCacheFor=h.bridge.cacheFor.bind(h.bridge);
+    h.bridge.cacheFor=(...args)=>{
+      const cache=originalCacheFor(...args);
+      return {setAsync:async(...values)=>{
+        cacheWrites++;if(fail&&failureAt==='cache')throw Error(failure);
+        return cache.setAsync(...values);
+      }};
+    };
+    await h.prepare({inputMode:'native'});
+    assert.equal(h.host.at(-1).stage,'error');assert.equal(h.host.at(-1).error,failure);
+    assert.equal(h.command('stage'),undefined);assert.equal(h.command('send'),undefined);
+    assert.equal(cacheWrites,failureAt==='service'?0:1);
+    assert.equal(h.sent.filter(value=>value.channel==='free:chat:staged-status').length,1);
+    await assert.rejects(Promise.resolve().then(()=>h.commit()),/尚未就绪|已失效/);
+    fail=false;
+    const retry=h.prepare({inputMode:'native',draftId:'public-retry-draft'});await tick();
+    assert.equal(h.command('stage').draftId,'public-retry-draft');
+    h.ack(h.command('stage'));await retry;
+    assert.equal(h.host.at(-1).stage,'ready');assert.equal(h.command('send'),undefined);
+    assert.equal(calls,2);assert.equal(h.bridge.pending.size,1);
+  }
+});

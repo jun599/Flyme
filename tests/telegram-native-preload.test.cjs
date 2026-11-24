@@ -10,6 +10,17 @@ function fixture(){
   vm.runInContext(source+';installTelegramNativeReader()',context);
   return {state,context,reader:window[Symbol.for('flyme.telegram.native.v1')],declare:()=>{const url=state.url;state.nodes.push({getAttribute:name=>name==='href'?url:null});}};
 }
+
+test('jobs are an independent runtime capability and a missing job export keeps existing readers',async()=>{
+  const names=['getActions','addActionHandler','callApi','subscribe','unsubscribe'];
+  for(const missing of [null,'getActions']){
+    const f=fixture();f.state.contract.capabilities.jobs=true;
+    for(const name of names){f.state.contract.exports[name]=name;f.state.namespace[name]=()=>name;}
+    if(missing)delete f.state.namespace[missing];f.declare();const api=await f.reader.load();
+    assert.equal(api.capabilities.jobs,!missing);assert.equal(api.capabilities.context,true);assert.equal(api.capabilities.arrivals,true);
+    if(missing)assert.match(api.unavailable.jobs,/getActions is missing/);else for(const name of names)assert.equal(api[name](),name);
+  }
+});
 test('late module declaration recovers and consumers share one namespace load',async()=>{
   const f=fixture();await assert.rejects(f.reader.load(),{code:'native-module-not-declared'});assert.equal(f.state.discoveries,0);
   f.declare();const [a,b]=await Promise.all([f.reader.load(),f.reader.load()]);assert.equal(a,b);assert.deepEqual(a.getGlobal(),{publicFixture:true});assert.equal(f.state.discoveries,1);assert.equal(f.state.imports,1);assert.equal(await f.reader.load(),a);
@@ -27,7 +38,7 @@ test('module declaration changed during resolution prevents namespace import',as
 });
 
 test('missing runtime arrival export preserves context and identifies the failed capability',async()=>{
-  for(const alias of ['observe','now']){
+  for(const alias of ['observe']){
     const f=fixture();delete f.state.namespace[alias];f.declare();const api=await f.reader.load();
     assert.equal(api.capabilities.context,true);assert.equal(api.capabilities.arrivals,false);
     assert.deepEqual(api.getCurrentList(),{chatId:'1001'});
@@ -41,7 +52,7 @@ test('missing runtime current list preserves arrivals but disables dependent voi
   const f=fixture();delete f.state.namespace.list;f.state.contract.capabilities.voice=true;f.declare();
   const api=await f.reader.load();
   assert.equal(api.capabilities.context,false);assert.equal(api.capabilities.arrivals,true);assert.equal(api.capabilities.voice,false);
-  assert.equal(api.clock(),1000);assert.equal(typeof api.addActionHandler,'function');assert.equal(api.getCurrentList,undefined);
+  assert.equal(api.clock,undefined);assert.equal(typeof api.addActionHandler,'function');assert.equal(api.getCurrentList,undefined);
   assert.match(api.unavailable.context,/getCurrentList is missing/);assert.match(api.unavailable.voice,/context is unavailable/);
 });
 
@@ -59,12 +70,12 @@ test('missing shared store rejects all capabilities without publishing a ready r
 });
 
 test('partial capability result is shared without repeat import and a new module can recover',async()=>{
-  const f=fixture();delete f.state.namespace.now;f.declare();const first=await f.reader.load();
+  const f=fixture();delete f.state.namespace.observe;f.declare();const first=await f.reader.load();
   for(let i=0;i<3;i++)assert.equal(await f.reader.load(),first);
   assert.equal(f.state.discoveries,1);assert.equal(f.state.imports,1);assert.equal(first.capabilities.arrivals,false);
-  f.state.url='https://web.telegram.org/a/assets/InputText-Renamed_38.js';f.state.namespace.now=()=>1001;
+  f.state.url='https://web.telegram.org/a/assets/InputText-Renamed_38.js';f.state.namespace.observe=()=>1001;
   f.state.nodes=[];f.declare();const recovered=await f.reader.load();
-  assert.notEqual(recovered,first);assert.equal(recovered.capabilities.arrivals,true);assert.equal(recovered.clock(),1001);
+  assert.notEqual(recovered,first);assert.equal(recovered.capabilities.arrivals,true);assert.equal(recovered.addActionHandler(),1001);
   assert.equal(f.state.discoveries,2);assert.equal(f.state.imports,2);assert.equal(first.capabilities.arrivals,false);
 });
 
@@ -77,4 +88,14 @@ test('voice exports are bound as one optional group and do not change other capa
   const partial=fixture();partial.state.contract.capabilities.voice=true;partial.declare();const missing=await partial.reader.load();
   assert.equal(missing.capabilities.voice,false);assert.match(missing.unavailable.voice,/getMessage is missing/);
   assert.equal(missing.capabilities.context,true);assert.equal(missing.capabilities.arrivals,true);assert.equal(missing.getMessage,undefined);
+});
+
+test('unused clock does not prevent unread events from binding',async()=>{const f=fixture();delete f.state.namespace.now;f.declare();const api=await f.reader.load();assert.equal(api.capabilities.arrivals,true);assert.equal(typeof api.addActionHandler,'function');assert.equal(api.clock,undefined);});
+test('folder counters use the HTML preload when Telegram adds a second Checkbox asset on opening the chat list',async()=>{
+  const f=fixture();f.state.url='https://web.telegram.org/a/assets/Checkbox-Counters.js';
+  f.state.contract={ok:true,exports:{getUnreadCounters:'folderCounts'}};
+  f.state.namespace={folderCounts:()=>({0:{chatsCount:4}})};f.declare();
+  f.state.nodes.push({getAttribute:name=>({href:'https://web.telegram.org/a/assets/Checkbox-FormWidget.js',as:'script'})[name]});
+  const getCounters=await f.reader.loadUnread();
+  assert.equal(getCounters()[0].chatsCount,4);assert.equal(f.state.imports,1);
 });

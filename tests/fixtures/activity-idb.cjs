@@ -32,7 +32,16 @@ function createActivityIDB(){
       request.result=db;if(fresh)request.onupgradeneeded?.();request.onsuccess?.();
     });return request;
   };
-  control.deleteDatabase=name=>{databases.delete(name);return {};};
+  control.listDatabases=async()=>[...databases.keys()].map(name=>({name,version:1}));
+  control.deleteDatabase=name=>{const request={};queueMicrotask(()=>{databases.delete(name);request.onsuccess?.();});return request;};
   return control;
 }
-module.exports={createActivityIDB};
+function createActivityLocks(){
+  const held=new Set();
+  return {held,request:async(name,options,callback)=>{
+    if(!options?.ifAvailable)throw Error('Unit locks support only non-waiting ownership');
+    if(held.has(name))return callback(null);
+    held.add(name);try{return await callback({name});}finally{held.delete(name);}
+  }};
+}
+module.exports={createActivityIDB,createActivityLocks};

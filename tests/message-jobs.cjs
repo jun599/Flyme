@@ -69,5 +69,23 @@ async function save(title,text){await page.locator('#message-job-form [name=titl
   await openManager(id);const recovered=await save("Public restart waiting task","Public recovered text");
   await app.close();app=null;const file=path.join(profile,"message-jobs.json"),persisted=JSON.parse(fs.readFileSync(file,"utf8")),queued=persisted.jobs.find(job=>job.id===recovered.id);Object.assign(queued,{kind:"cron",sendType:"scheduled",status:"waiting",execTime:Date.now()+1800,outTime:Date.now()+60000,nextRunAt:Date.now()});fs.writeFileSync(file,JSON.stringify(persisted));
   await boot();guest=await until(()=>app.context().pages().find(p=>p!==page&&p.url().startsWith("https://web.whatsapp.com")));await guest.locator("#pane-side").waitFor({state:"attached"});assert.equal(await guest.locator("#pane-side").isVisible(),false,"恢复的任务应留在后台，不抢到前台");await until(async()=>!(await jobs()).jobs.some(job=>job.id===recovered.id));assert.deepEqual(await guest.evaluate(()=>fixtureSent),[{uid:"456@c.us",text:"Public recovered text"}]);await wait(600);assert.equal(await guest.evaluate(()=>fixtureAttempts),1);assert.equal(await page.evaluate(()=>fixtureJobUpdates.length),0,'unopened tools receive no progress push during background recovery');checks.push("cold-start-waiting-intent-submits-once-without-user-selection-or-unsubscribed-ui-pushes");
+  // Hold the real fixture native Promises: a second group must start before
+  // either ACK, while another task for the first group must retain its order.
+  await guest.evaluate(()=>{
+    chats.push({id:{_serialized:'900@g.us',user:'900',server:'g.us'},canSend:true,isSuspendedOrTerminated:()=>false,formattedTitle:'Public parallel group'});
+    window.parallelCalls=[];window.parallelGates=[];
+    fixtureText.sendTextMsgToChat=(chat,text)=>{parallelCalls.push({uid:chat.id._serialized,text});return new Promise(resolve=>parallelGates.push(()=>resolve({messageSendResult:'OK'})));};
+  });
+  const parallel=await page.evaluate(accountId=>free.invoke('saveMessageJob',{accountId,kind:'broadcast',targets:['789@g.us','900@g.us'],messageList:['Public parallel original'],mediaList:[],stepMin:0,stepMax:0}),id);
+  await page.evaluate(id=>free.invoke('messageJobAction',{command:'start',id}),parallel.id);
+  await until(()=>guest.evaluate(()=>parallelCalls.length===2));assert.deepEqual(await guest.evaluate(()=>parallelCalls.map(call=>call.uid)),['789@g.us','900@g.us']);
+  const successor=await page.evaluate(accountId=>free.invoke('saveMessageJob',{accountId,kind:'broadcast',targets:['789@g.us'],messageList:['Public same group successor'],mediaList:[],stepMin:0,stepMax:0}),id);
+  await page.evaluate(id=>free.invoke('messageJobAction',{command:'start',id}),successor.id);
+  await guest.evaluate(()=>{chats.reverse();for(const chat of chats){chat.unreadCount=9;chat.formattedTitle='Public reordered incoming';}parallelGates[1]();});
+  await page.getByTestId('nav-workspace').click();await wait(250);assert.equal(await guest.evaluate(()=>parallelCalls.length),2);
+  const inFlight=(await jobs()).jobs.find(job=>job.id===parallel.id);assert.equal(inFlight.members.find(member=>member.uid==='900@g.us').status,'complete');assert.equal(inFlight.members.find(member=>member.uid==='789@g.us').status,'sending');
+  await guest.evaluate(()=>parallelGates[0]());await until(()=>guest.evaluate(()=>parallelCalls.length===3));assert.deepEqual(await guest.evaluate(()=>parallelCalls[2]),{uid:'789@g.us',text:'Public same group successor'});
+  await guest.evaluate(()=>parallelGates[2]());await until(async()=>{const value=await jobs();return !value.jobs.some(job=>[parallel.id,successor.id].includes(job.id))&&!value.runtime.activeAccountIds.includes(id);});
+  checks.push('same-account-different-groups-overlap-real-native-promises-same-group-successor-waits-and-incoming-reorder-switch-do-not-change-target');
   passed=true;
 })().catch(e=>{error=e.stack;console.error(error);process.exitCode=1;}).finally(async()=>{if(app)await app.close().catch(()=>{});fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({passed,checks,error,nativeErrorEvidence,progressBoundaryEvidence,realDataTouched:false,originalExecuted:false,realMessageSent:false,externalApiCalled:false},null,2));console.log(JSON.stringify({passed,checks,output}));});

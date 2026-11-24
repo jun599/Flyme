@@ -8,6 +8,7 @@ function installTelegramContextReaderInMainWorld() {
   const id=value=>typeof value==='string'&&/^-?[1-9]\d{0,19}$/.test(value)?value:typeof value==='number'&&Number.isSafeInteger(value)&&value!==0?String(value):'';
   const result=(state,value='',type='unknown',reason='')=>({state,id:value,type,...(reason?{reason}:state==='matched'&&type==='unknown'?{reason:'native-type-unknown'}:{})});
   const zTypes={chatTypePrivate:'private',chatTypeBasicGroup:'group',chatTypeSuperGroup:'group',chatTypeChannel:'channel'};
+  const zLoginPrompts=new Set(['authorizationStateWaitPhoneNumber','authorizationStateWaitQrCode','authorizationStateWaitCode','authorizationStateWaitPassword','authorizationStateWaitRegistration']);
   if(typeof own(window,SLOT)?.read==='function')return {state:'installed'};
   let disposed=false,nativeZ=null,zStarted=false,zAttempted=false,zReason='native-module-not-declared',arrivalState=null;
   const origin=()=>window.top===window&&location.origin==='https://web.telegram.org';
@@ -63,7 +64,8 @@ function installTelegramContextReaderInMainWorld() {
     if(!nativeZ){startZ();return result('unavailable','','unknown',zReason);}
     if(own(own(nativeZ.namespace,'capabilities'),'context')!==true||typeof nativeZ.getCurrentList!=='function')return result('unavailable','','unknown','native-contract-unavailable');
     const global=Reflect.apply(nativeZ.getGlobal,nativeZ.namespace,[]);
-    if(field(field(global,'auth'),'state')!=='authorizationStateReady')return result('unavailable','','unknown','login-required');
+    const authState=field(field(global,'auth'),'state');
+    if(authState!=='authorizationStateReady')return result('unavailable','','unknown',zLoginPrompts.has(authState)?'login-required':'native-metadata-unavailable');
     const list=Reflect.apply(nativeZ.getCurrentList,nativeZ.namespace,[global]),selected=id(field(list,'chatId'));
     if(!selected)return result('absent','','unknown','no-current-peer');
     if(candidate&&candidate!==selected)return result('conflict','','unknown','native-peer-conflict');
@@ -86,6 +88,21 @@ function installTelegramContextReaderInMainWorld() {
     return result('unavailable','','unknown','unsupported-origin');
   };
   const unreadUnavailable=reason=>({state:'unavailable',reason});
+  let folderCounters=null,folderLoading=false,folderRetryAt=0;
+  function nativeFolderCount(){
+    if(folderCounters){
+      const count=own(own(folderCounters(),0),'chatsCount');
+      return Number.isSafeInteger(count)&&count>=0&&count<=1000000000?count:null;
+    }
+    const service=own(window,Symbol.for('flyme.telegram.native.v1')),load=own(service,'loadUnread');
+    if(typeof load==='function'&&!folderLoading&&Date.now()>=folderRetryAt){
+      folderLoading=true;
+      Reflect.apply(load,service,[]).then(getter=>{
+        if(!disposed){folderCounters=getter;window.dispatchEvent(new Event('flyme:telegram-context-ready'));}
+      }).catch(()=>{folderRetryAt=Date.now()+30000;}).finally(()=>{folderLoading=false;});
+    }
+    return null;
+  }
   const rendered=node=>node.isConnected&&!node.closest('[hidden], [aria-hidden="true"]')&&node.getClientRects().length>0;
   const badgeCount=(badge,animated=false)=>{
     if(!badge||animated&&badge.classList.contains('is-badge-empty'))return 0;
@@ -117,7 +134,10 @@ function installTelegramContextReaderInMainWorld() {
       }else{
         if(!nativeZ){startZ();return unreadUnavailable('module-unavailable');}
         const global=Reflect.apply(nativeZ.getGlobal,nativeZ.namespace,[]),ordered=field(field(global,'chatFolders'),'orderedIds');
-        if(field(field(global,'auth'),'state')!=='authorizationStateReady'||!Array.isArray(field(field(field(global,'chats'),'listIds'),'active'))||!Array.isArray(ordered)||!ordered.every(value=>Number.isSafeInteger(value)&&value>=0)||new Set(ordered).size!==ordered.length)return unreadUnavailable('models-unconfirmed');
+        if(field(field(global,'auth'),'state')!=='authorizationStateReady'||!Array.isArray(field(field(field(global,'chats'),'listIds'),'active')))return unreadUnavailable('models-unconfirmed');
+        const count=nativeFolderCount();
+        if(count!==null)return {state:'ready',count};
+        if(!Array.isArray(ordered)||!ordered.every(value=>Number.isSafeInteger(value)&&value>=0)||new Set(ordered).size!==ordered.length)return unreadUnavailable('models-unconfirmed');
         const index=ordered.indexOf(0);if(index<0)return unreadUnavailable('models-unconfirmed');
         for(const sidebar of [true,false])for(const container of [...document.querySelectorAll(sidebar?'#FoldersSidebar .custom-scroll':'#LeftColumn .ChatFolders .TabList')].filter(rendered)){
           // The horizontal TabList also paints an aria-hidden indicator copy.
@@ -183,128 +203,52 @@ function installTelegramContextReaderInMainWorld() {
       return {state:'ready',messages:values,frontier:includeFrontier?frontier:null};
     }catch{return unavailable;}
   };
+  // Native events only invalidate the platform unread snapshot. No message IDs,
+  // ranges, timestamps, mute RPCs or local arrival totals are retained.
   const arrivalChanged=()=>{if(!disposed)window.dispatchEvent(new Event('flyme:telegram-arrival'));};
   const stopArrivals=()=>{
     if(!arrivalState)return;
-    arrivalState.epoch++;arrivalState.enabled=false;arrivalState.ready=false;arrivalState.checking=false;arrivalState.pending.clear();
+    arrivalState.enabled=false;arrivalState.ready=false;
     for(const [source,event,listener]of arrivalState.bindings.splice(0))Reflect.apply(field(source,'removeEventListener'),source,[event,listener]);
   };
-  // Retain exact native IDs as compact, ordered ranges. No eviction can turn
-  // an old native replay into a second alert, and consecutive IDs cost O(1).
-  const claimArrival=(state,peer,mid)=>{
-    let ranges=state.seen.get(peer);if(!ranges){ranges=[];state.seen.set(peer,ranges);}
-    let low=0,high=ranges.length;while(low<high){const at=(low+high)>>>1;if(ranges[at][1]<mid)low=at+1;else high=at;}
-    if(ranges[low]?.[0]<=mid)return false;
-    const previous=ranges[low-1],next=ranges[low];
-    if(previous&&previous[1]+1===mid){previous[1]=mid;if(next&&mid+1===next[0]){previous[1]=next[1];ranges.splice(low,1);state.ranges--;}}
-    else if(next&&mid+1===next[0])next[0]=mid;
-    else {if(state.ranges>=100000){state.reason='dedup-capacity-reached';state.ready=false;return false;}ranges.splice(low,0,[mid,mid]);state.ranges++;}
-    return true;
-  };
-  const countArrival=(state,silent=false)=>{
-    if(state.sequence>=1000000000){state.ready=false;state.reason='event-counter-overflow';return;}
-    state.sequence++;if(!silent)state.audibleSequence++;arrivalChanged();
-  };
-  // Page-wide new-message events, independent of the selected conversation.
-  // Only fixed metadata leaves this reader; no bodies or peer IDs cross IPC.
   const arrivals=(platform,enabled=true)=>{
     const k=platform==='telegram-k',z=platform==='telegram-z';
-    const snapshot=(state,reason='')=>({state,reason,sequence:arrivalState?.sequence||0,audibleSequence:arrivalState?.audibleSequence||0});
+    const snapshot=(status,reason='')=>{const revision=arrivalState?.revision||0;if(arrivalState)arrivalState.dirty=false;return {state:status,reason,revision};};
     if(!enabled||disposed){stopArrivals();return snapshot('unavailable','inspection-paused');}
     if(!origin()||!(k&&/^\/k(?:\/|$)/.test(location.pathname)||z&&/^\/(?:a|z)(?:\/|$)/.test(location.pathname)))return snapshot('unavailable','origin-unconfirmed');
-    if(!arrivalState)arrivalState={platform,sequence:0,audibleSequence:0,epoch:0,bindings:[],seen:new Map(),pending:new Map(),ranges:0,ready:false,established:false,checking:false,reason:'sync-pending',owner:'',source:null};
-    const state=arrivalState;
-    state.enabled=true;
-    if(['dedup-capacity-reached','pending-capacity-reached','event-counter-overflow'].includes(state.reason))return snapshot('unavailable',state.reason);
+    if(!arrivalState)arrivalState={revision:0,dirty:false,enabled:true,bindings:[],source:null,ready:false};
+    const state=arrivalState;state.enabled=true;
+    const changed=()=>{if(disposed||!state.enabled||state!==arrivalState||state.dirty)return;state.dirty=true;state.revision++;arrivalChanged();};
     try{
       if(k){
-        const proxy=own(window,'apiManagerProxy'),root=own(window,'rootScope'),invoke=field(proxy,'invoke'),tab=field(proxy,'getTabState'),getMessage=field(proxy,'getMessageByPeer');
-        if(typeof invoke!=='function'||typeof tab!=='function'||typeof getMessage!=='function'||typeof field(root,'addEventListener')!=='function'||typeof field(root,'removeEventListener')!=='function'){stopArrivals();return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','event-contract-unavailable');}
+        const proxy=own(window,'apiManagerProxy'),root=own(window,'rootScope'),tab=field(proxy,'getTabState');
+        if(typeof tab!=='function'||typeof field(root,'addEventListener')!=='function'||typeof field(root,'removeEventListener')!=='function'){stopArrivals();return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','event-contract-unavailable');}
         const slot=field(Reflect.apply(tab,proxy,[]),'accountNumber'),owner=id(field(root,'myId')),self=field(field(field(proxy,'mirrors'),'peers'),owner);
-        if(!owner||!Number.isSafeInteger(slot)||slot<1||field(self,'_')!=='user'||id(field(self,'id'))!==owner||field(field(self,'pFlags'),'self')!==true){stopArrivals();return snapshot('waiting','login-required');}
-        const current=()=>{try{return !disposed&&state.enabled&&state===arrivalState&&state.source===proxy&&state.root===root&&id(field(root,'myId'))===owner&&field(Reflect.apply(tab,proxy,[]),'accountNumber')===slot;}catch{return false;}};
-        const manager=(name,method,args)=>Reflect.apply(invoke,proxy,['manager',{name,method,args,accountNumber:slot},false]);
+        if(!owner||!Number.isSafeInteger(slot)||slot<1||field(self,'_')!=='user'||id(field(self,'id'))!==owner||field(field(self,'pFlags'),'self')!==true){stopArrivals();return snapshot('waiting','sync-pending');}
         if(state.source!==proxy||state.root!==root||state.owner!==owner||state.slot!==slot||!state.bindings.length){
-          stopArrivals();if(state.owner!==owner||state.slot!==slot){state.seen.clear();state.ranges=0;}
-          Object.assign(state,{enabled:true,source:proxy,root,owner,slot,reason:'sync-pending'});
-          const pause=()=>{state.epoch++;state.pending.clear();state.ready=false;state.checking=false;state.reason='sync-pending';arrivalChanged();};
-          const receive=message=>{
-            if(!current()||['dedup-capacity-reached','pending-capacity-reached','event-counter-overflow'].includes(state.reason))return;
-            try{
-              const peer=id(field(message,'peerId')),mid=Number(field(message,'mid')),flags=field(message,'pFlags'),date=field(message,'date'),key=peer+':'+mid;
-              if(field(message,'_')!=='message'||!peer||!Number.isSafeInteger(mid)||mid<1||field(flags,'out')===true||field(flags,'unread')!==true||!Number.isSafeInteger(date)||state.pending.has(key))return;
-              const cached=Reflect.apply(getMessage,proxy,[Number(peer),mid]);
-              if(id(field(cached,'peerId'))!==peer||Number(field(cached,'mid'))!==mid||field(field(cached,'pFlags'),'out')===true)return;
-              if(!state.ready){claimArrival(state,peer,mid);return;}
-              if(date<state.boundary)return;
-              if(state.pending.size>=1000){state.ready=false;state.reason='pending-capacity-reached';arrivalChanged();return;}
-              if(!claimArrival(state,peer,mid))return;
-              const epoch=state.epoch;state.pending.set(key,true);
-              // Native local-cache mute getter only; never getNotifySettings/RPC.
-              Promise.all([manager('appNotificationsManager','isPeerLocalMuted',[{peerId:Number(peer),respectType:true}]),manager('apiUpdatesManager','shouldWaitForSync',[Number(peer),Number.MAX_SAFE_INTEGER])]).then(([muted,syncing])=>{if(current()&&state.ready&&state.epoch===epoch){if(muted===false&&syncing===false)countArrival(state,field(flags,'silent')===true);else if(typeof muted!=='boolean'||typeof syncing!=='boolean'){state.ready=false;state.reason='native-metadata-unavailable';arrivalChanged();}}},()=>{if(current()&&state.epoch===epoch){state.ready=false;state.reason='native-metadata-unavailable';arrivalChanged();}}).finally(()=>{if(state.epoch===epoch)state.pending.delete(key);});
-            }catch{state.ready=false;state.reason='native-metadata-unavailable';arrivalChanged();}
-          };
-          for(const [event,listener]of [['history_multiappend',receive],['state_synchronizing',pause],['state_synchronized',pause],['user_auth',pause],['logging_out',pause],['account_switched',pause]]){Reflect.apply(field(root,'addEventListener'),root,[event,listener]);state.bindings.push([root,event,listener]);}
+          stopArrivals();Object.assign(state,{enabled:true,source:proxy,root,owner,slot});
+          const receive=()=>{try{if(state.source===proxy&&state.root===root&&id(field(root,'myId'))===owner&&field(Reflect.apply(tab,proxy,[]),'accountNumber')===slot)changed();}catch{}};
+          for(const event of ['history_multiappend','dialog_unread','dialogs_multiupdate','messages_read','history_delete','state_synchronizing','state_synchronized','user_auth','logging_out','account_switched']){Reflect.apply(field(root,'addEventListener'),root,[event,receive]);state.bindings.push([root,event,receive]);}
         }
-        if(!state.ready&&!state.checking){
-          state.checking=true;const epoch=state.epoch;
-          Promise.all([manager('rootScope','getMyId',[]),manager('apiUpdatesManager','isInitialSync',[]),manager('apiUpdatesManager','shouldWaitForSync',[undefined,Number.MAX_SAFE_INTEGER]),manager('timeManager','getServerTime',[]),manager('timeManager','getServerTimeOffset',[])]).then(([workerOwner,initial,syncing,serverTime,timeOffset])=>{
-            if(!current()||state.epoch!==epoch)return;
-            // WebK saveMessage normalizes date by subtracting this native
-            // offset. Compare arrivals against the same clock, not raw server
-            // seconds (positive skew would otherwise drop fresh messages).
-            const boundary=Number.isSafeInteger(serverTime)&&Number.isSafeInteger(timeOffset)?serverTime-timeOffset:NaN;
-            const prior=state.reason;state.checking=false;state.ready=id(workerOwner)===owner&&initial===false&&syncing===false&&Number.isSafeInteger(serverTime)&&serverTime>0&&Number.isSafeInteger(boundary)&&boundary>0;if(state.ready){state.boundary=boundary;state.established=true;}state.reason=state.ready?'':initial===true||syncing===true?'sync-pending':nativeInitializing()?'native-initializing':'native-metadata-unavailable';if(state.ready||prior!==state.reason)arrivalChanged();
-          },()=>{if(current()&&state.epoch===epoch){const prior=state.reason;state.checking=false;state.ready=false;state.reason=nativeInitializing()?'native-initializing':'native-metadata-unavailable';if(prior!==state.reason)arrivalChanged();}});
-        }
+        state.ready=true;
       }else{
-        if(!nativeZ){
-          startZ();
-          if(zReason==='native-module-loading')return snapshot('waiting','module-loading');
-          if(zReason==='native-module-not-declared')return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','module-not-declared');
-          return snapshot('unavailable',zReason==='native-module-load-failed'?'module-load-failed':'context-contract-unavailable');
-        }
-        const api=nativeZ.namespace,subscribe=own(api,'addActionHandler'),clock=own(api,'clock');
-        if(own(own(api,'capabilities'),'arrivals')!==true||typeof subscribe!=='function'||typeof clock!=='function')return snapshot('unavailable','event-contract-unavailable');
-        const global=Reflect.apply(nativeZ.getGlobal,api,[]),owner=id(field(global,'currentUserId'));
-        const ready=global=>{const owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);return field(field(global,'auth'),'state')==='authorizationStateReady'&&field(global,'connectionState')==='connectionStateReady'&&field(global,'isInited')===true&&Array.isArray(field(field(field(global,'chats'),'listIds'),'active'))&&!!owner&&!owner.startsWith('-')&&id(field(self,'id'))===owner&&field(self,'isSelf')===true;};
-        const arm=global=>{if(!ready(global)){state.ready=false;state.reason='sync-pending';return;}const owner=id(field(global,'currentUserId'));if(!state.ready||state.owner!==owner){const now=Reflect.apply(clock,api,[]);if(!Number.isSafeInteger(now)||now<=0){state.ready=false;state.reason=nativeInitializing()?'native-initializing':'native-metadata-unavailable';return;}if(state.owner!==owner){state.seen.clear();state.ranges=0;}state.pending.clear();state.owner=owner;state.boundary=now;state.ready=true;state.established=true;state.reason='';}};
-        const admit=(global,value)=>{
-          const chats=field(global,'chats'),chat=field(field(chats,'byId'),value.peer);
-          if(!chat||id(field(chat,'id'))!==value.peer)return false;
-          const type=!value.peer.startsWith('-')?'users':field(chat,'type')==='chatTypeChannel'?'channels':'groups',defaults=field(field(field(global,'settings'),'notifyDefaults'),type),exceptions=field(chats,'notifyExceptionById'),community=field(exceptions,id(field(chat,'linkedCommunityId'))),exception=field(exceptions,value.peer);
-          const setting=key=>{for(const source of [exception,community,defaults]){const value=field(source,key);if(value!==undefined)return value;}};
-          const mutedUntil=setting('mutedUntil');if(!mutedUntil||Reflect.apply(clock,api,[])>=mutedUntil)countArrival(state,value.silent||!!(defaults||community||exception)&&!setting('hasSound'));
-          return true;
-        };
-        arm(global);
-        if(state.ready)for(const [key,value]of state.pending)if(admit(global,value))state.pending.delete(key);
-        if(state.source!==api){
-          state.source=api;
-          // addActionHandler has no removal API. Install once per page/module;
-          // disabled/disposed/owner generations make this observer inert.
-          Reflect.apply(subscribe,api,['apiUpdate',(global,_actions,update)=>{
-            if(disposed||!state.enabled||state!==arrivalState||state.source!==api||['dedup-capacity-reached','pending-capacity-reached','event-counter-overflow'].includes(state.reason))return;
-            const message=field(update,'message'),peer=id(field(message,'chatId')),mid=field(message,'id'),date=field(message,'date'),owner=id(field(global,'currentUserId'));
-            const serverMessage=field(update,'@type')==='updateMessage'&&field(update,'isFromNew')===true&&field(update,'isFull')===true&&peer&&id(field(update,'chatId'))===peer&&field(update,'id')===mid&&Number.isSafeInteger(mid)&&mid>0&&field(message,'isOutgoing')!==true&&field(message,'isScheduled')!==true&&field(message,'isEphemeral')!==true&&Number.isSafeInteger(date)&&!field(field(message,'content'),'action');
-            if(serverMessage&&(!state.ready||!ready(global)||owner!==state.owner)){
-              if(owner&&field(field(field(field(global,'users'),'byId'),owner),'isSelf')===true){if(owner!==state.owner){state.seen.clear();state.ranges=0;state.owner=owner;}claimArrival(state,peer,mid);}
-              state.ready=false;state.reason='sync-pending';return;
-            }
-            if(!ready(global)||id(field(global,'currentUserId'))!==state.owner){state.ready=false;state.pending.clear();state.reason='sync-pending';return;}
-            if(field(update,'@type')==='updateConnectionState'&&field(update,'connectionState')!=='connectionStateReady'||field(update,'@type')==='requestSync'){state.ready=false;state.reason='sync-pending';return;}
-            if(field(update,'@type')==='updateConnectionState'){arm(global);arrivalChanged();return;}
-            // Server updates carry isFromNew; history responses, edits, local
-            // sends and derived newMessage actions cannot create an alert.
-            if(!state.ready||field(update,'@type')!=='updateMessage'||field(update,'isFromNew')!==true||field(update,'isFull')!==true)return;
-            if(!serverMessage||date<state.boundary)return;
-            if(!claimArrival(state,peer,mid))return;
-            const value={peer,mid,silent:field(message,'isSilent')===true};
-            if(!admit(global,value)){if(state.pending.size>=1000){state.ready=false;state.reason='pending-capacity-reached';arrivalChanged();return;}state.pending.set(peer+':'+mid,value);}
-          }]);
-        }
+        if(!nativeZ){startZ();if(zReason==='native-module-loading')return snapshot('waiting','module-loading');if(zReason==='native-module-not-declared')return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','module-not-declared');return snapshot('unavailable',zReason==='native-module-load-failed'?'module-load-failed':'context-contract-unavailable');}
+        const api=nativeZ.namespace,subscribe=own(api,'addActionHandler');
+        if(own(own(api,'capabilities'),'arrivals')!==true||typeof subscribe!=='function')return snapshot('unavailable','event-contract-unavailable');
+        const global=Reflect.apply(nativeZ.getGlobal,api,[]),owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);
+        state.ready=field(field(global,'auth'),'state')==='authorizationStateReady'&&field(global,'connectionState')==='connectionStateReady'&&field(global,'isInited')===true&&!!owner&&!owner.startsWith('-')&&id(field(self,'id'))===owner&&field(self,'isSelf')===true;
+        state.owner=owner;
+        if(state.source!==api){state.source=api;Reflect.apply(subscribe,api,['apiUpdate',(global,_actions,update)=>{
+          if(disposed||!state.enabled||state!==arrivalState||state.source!==api)return;
+          const owner=id(field(global,'currentUserId')),self=field(field(field(global,'users'),'byId'),owner);
+          if(owner!==state.owner||id(field(self,'id'))!==owner||field(self,'isSelf')!==true)return;
+          // All server updates may affect the aggregate (read/delete/mute/sync),
+          // but an entire burst coalesces into one bounded refresh hint.
+          changed();
+        }]);}
+        if(!state.ready)return snapshot('waiting','sync-pending');
       }
-      return snapshot(state.ready?'ready':'waiting',state.reason);
+      state.established=true;return snapshot('ready');
     }catch{stopArrivals();return nativeInitializing()?snapshot('waiting','native-initializing'):snapshot('unavailable','native-metadata-unavailable');}
   };
   Object.defineProperty(window,SLOT,{value:Object.freeze({read,messages,unread,arrivals}),configurable:true});

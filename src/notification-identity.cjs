@@ -7,9 +7,4 @@ function notificationAppId(execPath) {
   const normalized=path.win32.normalize(execPath).toLowerCase();
   return 'FreeRebuild.Local.'+createHash('sha256').update(normalized).digest('hex').slice(0,24);
 }
-function notificationFailureCode(error,fallback='UNAVAILABLE') {
-  const match=String(error?.message??error??'').match(/HRESULT:\s*(-?\d{1,11})\)/);
-  if(match){const value=Number(match[1]);if(Number.isInteger(value)&&value>=-2147483648&&value<=4294967295)return 'HRESULT_'+(value>>>0).toString(16).toUpperCase().padStart(8,'0');}
-  return fallback;
-}
-module.exports={notificationAppId,notificationFailureCode};
+module.exports={notificationAppId};

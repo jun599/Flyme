@@ -70,6 +70,11 @@ const adapters = {
 adapters['whatsapp-pure'] = adapters.whatsapp;
 
 let config = {}, adapter = null, adapterName = '', configError = '', runtimeReason = '', generation = 0, sequence = 0;
+// The document origin is available before the host's first configuration IPC.
+const whatsAppDocument = globalThis.location?.origin === 'https://web.whatsapp.com';
+let awaitingWhatsAppPolicy = whatsAppDocument;
+const whatsAppSendPage = () => awaitingWhatsAppPolicy || ['whatsapp','whatsapp-pure'].includes(adapterName);
+const waAlternateComposer = '[data-testid="conversation-compose-box-input"]';
 // Only these authored bubble buttons use Free 2.4.48 core.bin g_t literal data.
 // The five values match the last property for each key in the original dictionary.
 const GUEST_BUTTON_LABELS = {
@@ -85,21 +90,24 @@ let pending = null, activeCommit = null, activeNativeEdit = null, approved = nul
 let incomingSignature = '', outgoingSignature = '', incomingGeneration = 0, activeTranslations = 0, stopped = false;
 let fullMessageScan = true, scannedMessageElements = [];
 const dirtyMessageScopes = new Set();
-let baselineNeeded = true, lastMessage = null, lastConversation = '', translationsVisible = true, observedNewMessages = 0;
+let baselineNeeded = true, lastMessage = null, lastConversation = '', translationsVisible = true;
 let context = { conversationId: '', conversationKey: '', conversationType: 'unknown', reason: '尚未识别稳定会话标识，自动翻译已暂停' };
 let auxiliary = null, auxiliaryInput = null, auxiliaryHint = null, translationMenu = null;
 let auxiliaryLayoutStyle = null, auxiliaryResizeObserver = null, auxiliaryLayoutFooter = null;
 let messageReplyRequest = null;
+let composerStatus = null, composerStatusObserver = null, composerStatusTarget = null;
+let presentationActive = true;
 let whatsappSnapshot = { state: 'absent' }, whatsappMessageDirections = new Map();
 let whatsappStarredDirections = new Map();
 let whatsappIncomingBaseline = null;
 let telegramIncomingFrontier = null, telegramBaselineSecond = null, telegramMessageMetadata = new Map();
 let unreadSignature = '', nextUnreadReadAt = 0, lastUnreadReadAt = 0, unreadReadTimer = null, unreadReadDue = 0;
-let telegramArrivalSignature = '', telegramArrivalTimer = null, telegramArrivalLast = {sequence:0,audibleSequence:0};
+let telegramArrivalSignature = '', telegramArrivalTimer = null, telegramArrivalLast = {revision:0};
 let lineZoomSnapshot = { state: 'unavailable' }, lineZoomMessages = new WeakMap(), zoomEditorSelection = null, composerRevision = 0;
 const observedMessages = new WeakSet(), observedMessageIds = new Set();
 const messages = new Map(), completedCommands = new Map(), completedCommits = new Map();
-const pageToken = crypto.randomUUID(), diagnosticEvents = [];
+let pageToken = crypto.randomUUID(), resumePageToken='', resumeChallenge='';
+const diagnosticEvents = [];
 // Free 2.4.48 core.bin injectImgs[2], data URI SHA-256 167ef5e2e26e30661a4d49bc4e4262d37758b6a73bb74b2d2128da30a5fec5dc.
 const TRANSLATION_REFRESH_ICON="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAADICAYAAACtWK6eAAAAAXNSR0IArs4c6QAADxxJREFUeF7tnQ223LYNhaWVpFlJmpWkWUmdldReSeOVtF2JevBCOfJkZkQCuCBI3jnHx37PIkWC+IQfQpx944cSoAReSmCnbCgBSuC1BAgItYMSeCMBAkL1oAQICHWAEtBJgBZEJze2WkQCBGSRheY0dRIgIDq5sdUiEiAgiyw0p6mTAAHRyY2tFpEAAVlkoTlNnQQIiE5ubLWIBAjIIgvNaeokQEB0cmOrRSRAQBZZaE5TJwECopMbWy0iAQKyyEJzmjoJEBCd3NhqEQkQkEUWmtPUSYCA6OSmbnUcx99KY/n7/Pe1v/9efvj2733fr79X358N2yRAQNrkdXv1cRz/2Lbth6L8f780eAbDbX8PFwgk8uf38vuv8jPhaRVj/fUEpF5W311ZLIEA8FP5D/m3BwTKEX1AI38IjVaCT9oRkEphHschAPyybVtvECpHTGBqBfXuOgLyRjoDQvFurcW6fBErQ5esHh0C8iCrEkOI2zSKpahf7T+vFFh+Y/xyLzoCsm3bZJbiftW/v4KwvJHY0oAUMP5ZrEWrYs12PV0wBul/SIBgvGVb0sjifjFW2bZtKQtS4oszEzWbBUDM59fVQVkCEIJhZueTZMBWzH5NDUjZzPsXYwwzINLBh+u17/tnl94G6WR2QP7TeXd7EDVoGqYE87+uYk0ISJNu8OKLBJZwu2YHRFK4spD8YCQgbpdYk7N4EnOXjr1ODUhJ6dLNwivYtNZkBUAkSJcS9Iyfs3z9HNu1GrhnZbBGVlPGJisAIjVV/9asuLHNme2R8vMzC/Tx0lNLgFsycQLLs7L6jBCJyzVNpmt6QALdLFEKgSFsB7pUBFwLK7MAM43LtQog4mKJq+X5CQfibvDJgJnC5VoCEEcr8gHFKC5EggoCcSl/bnEp7x4C0f+/EiDalO/wVa4XyyKWNNoNGxqSlQBpDdbFWkhpxVSniXSsZBZLMtx+SXpAjuM439cwlzccxyHZrOtJI88s9pRgPE60EyjDZbhSA/Kg0HK8zY8WH7T45K+C9SXAeAGKvAIQtVf0ad93ed9kiE9aQF487X+0ujzHcTzurC8JxgtQ5OEREaMMY0lSAvLGFTI/fcrGm7ht8pkuxrA+louVFfmgQTE/7KxzrWmfDpCbOEE24X6umRivsUngOI7zPRokKOkhSQNIw8tN6YVqU808rUsgj3a7Uq9nCkAa4BDtGcZ/zaPqtpEUa4IK4lPvk3QHpMAh6ddaU043y6bvqtYl3Y7aaEwLSVdAChySVWr9pDbLrZMZ5Xqwy2VOwCDk2A2QImxtGTrdLIQ2VPb5JFVe2fL2snSQdAHECIdI+fO+73JmEz+dJACMS1J5B+GAOMBxqkQqQXbS0663LXGJ9zv/qeKRUEAc4RDFICBd8fjj5iBI0rhaYYDc1EFpljqNEDWDn6kNCJIUcWYIICABMt2biDLAGqdwteCAAIM5ulmJAAG5W929BCggYDhkTVKY4WR62nU4AEvSNdaEAVL5cpJ1MelmWSUIaO+89l0Pf4AA4iyguyXs+oS5G9yq/++8mdjN1XIHJBgOullJCVTU2N3NpMuD0BWQDnCIULmrfqdanf7fOR7pYkVcAGksV0csV5enC2Iis/XpDEn4OpsBSQCH6NSQR8rMBsOr+TjGI+FWxASIoVzdWzfoZnlL1LG/kUuM1IA4T9q6HEz3WiUIbu+4JxZqRVSAJIPjXNpw/xSsU1N175zVClvrZkASuVWPChT6ZJlKe4Mm4xiwh621BhDtIdDoZaCbhZawQ/9OAbv5lM3aqWgAkcMVWg5ZqB2Lx3VhptdjsCv24eieh6x1MyDnoib7spZzWCxeHIA6JysSkrlUA/K4DgUYOQRZTk+vPcLHezlDhOY96NX6G8mKuAFyXeQiAPnVecZrJDAhpnc1pfaer5MVgXsMEEAeYBE4NGdfadcELjTtwNjuTwk4WRF4YiYCkOisF92sQUh0siJQjyECkJpvdXJd0n3f4fNyHfCinTkd5AH1GKCK5LCpKC/ua+IX6FNlUX2GTNvBikA9BjQgFvfqYzNImU4O22mFaM1CnXrUaCE9BjQgFvfqqZJXAgMP3hbSYehUnYJ1mMcAA8TBvaqa9Iv9F6hfCtWYBTt3cLNg640EpPV7ya+qoaq1KbBI26m+23x2ZhyKGGEeAxIQS/zBGGJ2Ki7zy+xmIQGxxB98hXYhQGSqDm4WRGeQgBzaNUZmJbRjYjusBBxOxIHEIRBAjAG6Kv7ALh97R0vAIQ6B7IegAGH8gdaoyfp3iEMggToKEPlube3XBjNAn0z5a6djjEMgngcKEAbotVrB675JwCEOqdo7axE5ChAG6C2rwGs/JOBQdpIfEGOAvjGDtS4tDtW97pksdwtiDLYgfuS6KjfWzI26I5MdAhBLBguSiRhLTdYdrdX72LbNPcGDsCAWQCC57HVVbryZGzNZ7vqDAMSS4nWf4HgqsvaICcj79Xc3kWur23izN6Z63V10hAWx7IEQkPF02nXEBIQWxFWhZuvMuBdCCzKbQnA+30vACIj7NgHCxZJD4jQnkYik6GItTgwBoYu1OALvp28se5/egjDNuzg+KwBiyWIREAJi2WiePkh3n+Di+jbc9I0WxF1/EEG6xYK4T3A4DVl8wMYg3d0DQQBiKTUhIATEoj/TA8L3QQiIBRD3bQKEBbEEWaIe7m+FLa5zQ03fWGqyBCCQA8CG0pKFB3sch/p17W3b3HUHYUHkNBMxk9qP+1th2oGwXbwELIAgXtdGAGI5tFpWxD3Qil9m3lEjAesbhUMAIoKxPAW2bWMmS6NdE7QxvpPuXmYiInW3IAUQS8EiM1kTKLtmCsZNQojngQLEslnITJZGuyZoYwTEPYOFtCCWXLaMi4H6BArfOgWja+6ewUICYs1kMQ5p1a7Br88YoCMBsWay6GYNrvCtw88YoMMA8QjUuaPeqmJjX58x/kADYg3UIUHX2GqUe/TFTZIsZPOXqBrPw4LEH2hArDVZkLx2bhUbd3QPFuB32c/atu3rtm233zqcNf5AA+IRh8CeDOOqYs6R3xQZvgXG6F5BH6SQfZBzCY1mU7qBbP7kVLGxR9Wo5CcwX8QdM+oJ1BVHA2LdD2E2axBuDFkoiVe0x0TBqy7QgFj3Q7hpOAggTpnL1tlC3StoDFIEJk8GqcuyfLhpaJFeYFvj++SakULdKzggjk8VvmWoUZ/gNg5fodY0YkR5++MAoC5WAcTDzaIVaVKdfhcbA+7WgUuwL5/fatLJrZ2HWBBaEc2yjNvG+E65deJN+y81N4NbkAKIRzaLVqRmRTtfE+1m3Uz3GzD7vp/WpklCUYB4bBrKxBiLNC1v/MXWXXHgiAUQeY2iqQwmBBBHN4tWBKhBXl0HxyEtw25+zygSEGtt1ikIeGqvReK89q8SaNxVjxRhswcSBoijFRETKTVaTaYychVWv5dhVx0pOlVdXzQgtCJIFUjUdyI3Sx6k4lrlDdLPdSsBnLwnoq69uehAs7lMpD/TD6XDrvozmZrgkA5DLUhxs7ysCF2txJglcLPMcPQCRKyHlxVhwJ4bEtP5aIapuRUxhlsQZysi3RESgyYhm3Zys1y3AnoB4mlFZI0ZjyA1Xdl3h111Vzi6uFiXgN0rFpEuGY8olRjdzHgYXMvw3OHoCojjvsgpxE/btn28wtkiVV6LlUBQuhcCRwZAvGq0vkGy77uUPvOTRAIBu+rQcwu6xCDXtQMIkEF7EjiKl+D9ELzODgpHdwtyiUe804GEJBck3usrs2suPNSIpLsFKU8Zz4Cd7pZGE4BtAOneEDjSWJACifWo0mdLTEsCVPzarp131VVFh7VjfbwuhQUBulrSNSHRaodjO6dsVigcqSxIsSLeG4jf3C2mgB21XdGVg5sVDkc6QIDxiHSteuVSoQts8kQChl11l6JD7aKkcrEurhYiaJfuueOu1RSHdgo3qyscKS0IOB45uw/Lgjjo1TRdNB4J1B2O7ICg4pFT4T7LgWMsTYnjr2FT2K1c3Tq7lC7WxYqgIaHLZdWghvaV6V5YXVXDUL9dmhqQErRLqYIcPOfxmu4rGbHQUaM9ijY3cUgqOFK7WFfZF9MsZ/wiIRFrIoWOskisCL4sQEnRym/MLukbNysdHMMAUiyJZLbQkMitmA4ucDzZuzC7pC/crJRwDAXIBRJxhyI+ywbxN5t65gzgg5sFr8i1KEv6GORxckHu1vW2YlHEtVCdq2RZnOi2lbvd5qd9sSLiEcgLbvIgSvsZDpBiScTVEgEjY5LHRZsSlKKsvxT3tVZRlzkDYEhAArNbzxTmu29ordWobNeV0g/tQ2aZAtBhASmQoPdJ7vRaYPkySuarQCHWQlLn1s8SVmRoQJJAciqa+7cbWTX44o7+1OhC1dzaHKzX3KT3NcMDcgqwMsCMlHc4MMVCyBwFCLESyBjNHKxHLob2XtMA0jF4r5W97CHInzMb9rX8vLVsTJYDwEXxT+WPgOHVHKd3s6YCJJnLVQvO9bpzB//8+2oBkNZAM1ZpM32wPh0giV0urRJmbze1FZkWkGJNIgodsyswenxTB+tTA/JgTdBBK1oRs/Y/dbC+BCAXayIbYx57AFmVtce40rzchJj8MoBcrEmPMhXE2mXoM8VrsUhBLAcI3S4XdZqyLu2ZZJYF5JISPt2ujGlUF2127GQZME6ZLQ3IVXE6lNE76i28q+XAICAvdMpY5QrX1OAbyLsa8s7G9O/CvJIrLchrUCTbdZaDr+Z+LQ8GLUjDo9i5TLzhzqGXEoon4qYFadDB8vbdWTo+g1UhFDfrT0AaAHkI6s+K2vMFpBGAkVji43ijlgpipYimaEZAnJbxUoZ+fWOvJzTnYQhSVs+zvpTrTECUgqtpdoFG3DL5nPVgXuCcZfGnZfgfYahZmfprCEi9rFyvLPBIn8/e+fhh2zZR9vNzvmz18TPdI9eleNsZAYmTNe80oAQIyICLxiHHSYCAxMmadxpQAgRkwEXjkOMkQEDiZM07DSgBAjLgonHIcRIgIHGy5p0GlAABGXDROOQ4CRCQOFnzTgNKgIAMuGgccpwECEicrHmnASVAQAZcNA45TgIEJE7WvNOAEiAgAy4ahxwnAQISJ2veaUAJEJABF41DjpMAAYmTNe80oAQIyICLxiHHSYCAxMmadxpQAv8HR11uI9XCZvEAAAAASUVORK5CYII=";
 // Free calculates ENTER_TIMESTAMP once, at local midnight of script initialization.
@@ -126,7 +134,7 @@ const composer = () => {
   }
   if (adapterName === 'zoom') return zoomEditor()?.element || null;
   let candidates = all(adapter.composer).filter(visible);
-  if(!candidates.length&&['whatsapp','whatsapp-pure'].includes(adapterName))candidates=all('#main footer [contenteditable], [data-testid="conversation-compose-box-input"]').filter(element=>element.isContentEditable&&visible(element));
+  if(!candidates.length&&['whatsapp','whatsapp-pure'].includes(adapterName))candidates=all('#main footer [contenteditable], '+waAlternateComposer).filter(element=>element.isContentEditable&&visible(element));
   if (candidates.length === 1) return candidates[0];
   if (adapter.uniqueComposer) return null;
   // A reply/search editor can coexist with the draft. Never read the first
@@ -490,13 +498,13 @@ function readTelegramArrivalsInMainWorld(platform, enabled) {
   const reader=Object.getOwnPropertyDescriptor(window,Symbol.for('flyme.telegram.context.v1'))?.value;
   if(typeof reader?.arrivals==='function')return reader.arrivals(platform,enabled);
   const waiting=document.readyState!=='complete'||performance.now()-(performance.getEntriesByType('navigation')[0]?.domComplete||0)<15000;
-  return {state:waiting?'waiting':'unavailable',reason:waiting?'reader-loading':'reader-unavailable',sequence:0,audibleSequence:0};
+  return {state:waiting?'waiting':'unavailable',reason:waiting?'reader-loading':'reader-unavailable',revision:0};
 }
 function publishTelegramArrivals() {
   if(stopped||!telegramAdapter()||!Number.isSafeInteger(config.configRevision))return;
   let snapshot={state:'waiting',reason:'reader-loading',...telegramArrivalLast};
   try{snapshot=contextBridge.executeInMainWorld({func:readTelegramArrivalsInMainWorld,args:[adapterName,!inspectionOnly()]});}catch{snapshot={state:'unavailable',reason:'native-metadata-unavailable',...telegramArrivalLast};}
-  if(Number.isSafeInteger(snapshot.sequence)&&Number.isSafeInteger(snapshot.audibleSequence)){telegramArrivalLast={sequence:snapshot.sequence,audibleSequence:snapshot.audibleSequence};}
+  if(Number.isSafeInteger(snapshot.revision)){telegramArrivalLast={revision:snapshot.revision};}
   const signature=JSON.stringify([config.configRevision,snapshot]);if(signature===telegramArrivalSignature)return;
   telegramArrivalSignature=signature;
   send('free:chat:telegram-arrival',{pageToken,configRevision:config.configRevision,source:'telegram-native',...snapshot});
@@ -553,27 +561,74 @@ ipcRenderer.on('free:chat:refresh-unread', (_event, payload) => {
 });
 // Read native message objects independently of the writable conversation. A stale
 // sidebar or a partial history collection must not hide an otherwise valid row.
-function readWhatsAppIdentityInMainWorld() {
+function readWhatsAppIdentityInMainWorld(contextOnly = false) {
   const own = (value, key) => value && (typeof value === 'object' || typeof value === 'function') ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
   const field = (value,key) => {const receiver=value;for(let depth=0;value&&depth<8;depth++,value=Object.getPrototypeOf(value)){const descriptor=Object.getOwnPropertyDescriptor(value,key);if(descriptor)return Object.hasOwn(descriptor,'value')?descriptor.value:typeof descriptor.get==='function'?Reflect.apply(descriptor.get,receiver,[]):undefined;}};
   const shown = element => !!element?.isConnected && !element.closest('[hidden], [aria-hidden="true"]') && element.getClientRects().length > 0;
-  let modelSeen = false;
+  let modelSeen = false, editorBindingUnavailable = false;
   const widIdentity = wid => {
     const server = field(wid,'server'), user = field(wid,'user'), serialized = field(wid,'_serialized');
     if (!['c.us','s.whatsapp.net','lid','g.us','newsletter'].includes(server) || typeof user !== 'string' || !/^\d{1,64}(?:-\d{1,64})?$/.test(user) || serialized!==undefined&&serialized!==`${user}@${server}`) return null;
     return {id:`${user}@${server}`,type:server==='g.us'?'group':server==='newsletter'?'channel':'private'};
   };
-  const fromElement = (element, names, parse) => {
+  // Follow child membership to the committed HostRoot, including a shared
+  // bailout subtree whose return pointer still names the other parent. Never
+  // choose an alternate because its chat happens to match another UI node.
+  const committedPath = fiber => {
+    let budget=1024;const memo=new Map(),visiting=new Set();
+    const path=node=>{
+      if(!node||--budget<0||visiting.has(node))return null;
+      if(memo.has(node))return memo.get(node);
+      if(own(node,'tag')===3)return own(own(node,'stateNode'),'current')===node?[node]:null;
+      visiting.add(node);let result=null;
+      const parent=own(node,'return');
+      for(const candidate of [parent,own(parent,'alternate')]){
+        if(!candidate)continue;
+        for(let child=own(candidate,'child');child&&--budget>=0;child=own(child,'sibling')){
+          if(child!==node)continue;
+          const ancestors=path(candidate);if(ancestors)result=[node,...ancestors];break;
+        }
+        if(result)break;
+      }
+      visiting.delete(node);memo.set(node,result);return result;
+    };
+    return path(fiber)||path(own(fiber,'alternate'));
+  };
+  const fromElement = (element, names, parse, committedOnly=false) => {
     if (!element) return null;
     const keys=Object.getOwnPropertyNames(element),propsName=keys.find(key=>key.startsWith('__reactProps$'));
-    const read=props=>{for(const name of names){const value=own(props,name);if(value&&typeof value==='object')modelSeen=true;try{const result=parse(value);if(result)return result;}catch{ /* A disposed native object does not erase other rendered messages. */ }}return null;};
+    const read=props=>{
+      for(const name of names){
+        if(!props||!Object.hasOwn(props,name))continue;
+        const value=own(props,name);
+        if(value&&typeof value==='object')modelSeen=true;
+        try{const result=parse(value);if(result)return result;}
+        catch{ /* A disposed native object does not erase other rendered messages. */ }
+        if(committedOnly){
+          // An explicit editor binding owns the draft even when its chat is
+          // unreadable. Only a missing binding allows searching its parent.
+          editorBindingUnavailable=true;
+          return null;
+        }
+      }
+      return undefined;
+    };
     let result=read(own(element,propsName));
-    if (result) return result;
+    if (result!==undefined) return result;
     const fiberName = keys.find(key => key.startsWith('__reactFiber$'));
     let fiber = own(element, fiberName);
+    if(names.includes('chat')&&fiber){
+      const path=committedPath(fiber);
+      if(path){for(const node of path.slice(0,25)){result=read(own(node,'memoizedProps'));if(result!==undefined)return result;}return null;}
+      // Keep the old rootless adapter contract for existing header/sidebar
+      // readers, but it cannot establish a new editor-only authorization.
+      let cursor=fiber,rooted=false;
+      for(let depth=0;cursor&&depth<100;depth++,cursor=own(cursor,'return'))if(own(cursor,'alternate')||own(cursor,'tag')===3){rooted=true;break;}
+      if(rooted||committedOnly){if(committedOnly)editorBindingUnavailable=true;return null;}
+    }
     for (let depth = 0; fiber && depth < 12; depth++, fiber = own(fiber, 'return')) {
       result = read(own(fiber, 'memoizedProps'));
-      if (result) return result;
+      if (result!==undefined) return result;
     }
     return null;
   };
@@ -586,9 +641,24 @@ function readWhatsAppIdentityInMainWorld() {
       if(phone?.type==='private'&&phone.id!==identity.id)aliases.push(phone.id);
       return {...identity,aliases,model:value};
     };
-    const header=headers.length===1?fromElement(headers[0],['chat'],chatIdentity):null,active=selected.length===1?fromElement(selected[0],['chat'],chatIdentity):null;
-    const samePeer=header&&active&&header.type===active.type&&header.aliases.some(id=>active.aliases.includes(id));
-    const aliases=new Set(header?[...header.aliases,...(samePeer?active.aliases:[])]:[]);
+    const same=(a,b)=>!!a&&!!b&&a.type===b.type&&a.aliases.some(id=>b.aliases.includes(id));
+    const selectionRoots=selected.filter(node=>!selected.some(other=>other!==node&&(()=>{for(let parent=node.parentElement;parent;parent=parent.parentElement)if(parent===other)return true;return false;})()));
+    const selections=selected.map(node=>fromElement(node,['chat'],chatIdentity));
+    const active=selectionRoots.length===1?selections.find(Boolean):null;
+    const selectedConflict=!!active&&selections.some(value=>value&&!same(active,value));
+    const header=headers.length===1?fromElement(headers[0],['chat'],chatIdentity):null;
+    const editors=[...document.querySelectorAll('#main footer [contenteditable="true"]')].filter(shown);
+    const editor=editors.length===1?fromElement(editors[0],['chat'],chatIdentity,true):null;
+    const samePeer=same(header,active);
+    const conflict=selectedConflict||header&&active&&!samePeer||header&&editor&&!same(header,editor);
+    const state=conflict?'conflict':headers.length>1||selectionRoots.length>1||editors.length>1||editorBindingUnavailable?'incomplete':header&&(editor||active)?'matched':!header&&!active&&!editor&&!modelSeen?'absent':'incomplete';
+    // A send/edit boundary needs fresh native header/selection agreement, not
+    // an enumeration of historical messages. An absent modern identity still
+    // takes the complete reader so native rows cannot become a legacy fallback.
+    if (contextOnly && (header || active || editor || modelSeen)) {
+      return {state,...(state==='matched'?{id:header.id,type:header.type}:{})};
+    }
+    const aliases=new Set(header?[...header.aliases,...(samePeer?active.aliases:[]),...(same(header,editor)?editor.aliases:[])]:[]);
     const nativeModels=new Map();
     const collectionSnapshot = chat => {try{
       const collection = own(chat, 'msgs')||field(chat,'msgs'), models = own(collection, '_models'), load = own(collection, 'msgLoadState');
@@ -622,9 +692,8 @@ function readWhatsAppIdentityInMainWorld() {
         if(typeof fromMe!=='boolean'||!remote||typeof id!=='string'||!id||id.length>200||/[\u0000-\u001f]/.test(id)||header&&!aliases.has(remote.id))return null;
         if(messageId!==id){let serialized=field(key,'_serialized');const stringify=field(key,'toString');if(!serialized&&typeof stringify==='function'&&stringify!==Object.prototype.toString)serialized=Reflect.apply(stringify,key,[]);if(messageId!==serialized)return null;}
         const message=key===value?nativeModels.get(`${fromMe}:${remote.id}:${id}`)||value:value;
-        const timestamp=own(message,'__x_t')??field(message,'t'),star=own(message,'__x_star')??field(message,'star'),arrivalKey=field(message,'id')??field(message,'__x_id'),arrivalRemote=widIdentity(field(arrivalKey,'remote'));
-        const nativeMessageKey=field(arrivalKey,'id')===id&&field(arrivalKey,'fromMe')===fromMe&&arrivalRemote?.id===remote.id?(field(arrivalKey,'_serialized')??field(arrivalKey,'$1')):null,nativeType=field(message,'type')??field(message,'__x_type');
-        return {fromMe,nativeMessageId:id,nativeRemoteId:remote.id,...(typeof nativeMessageKey==='string'&&/^[\x21-\x7e]{1,512}$/.test(nativeMessageKey)?{nativeMessageKey}:{}),...(typeof nativeType==='string'?{nativeType}:{}),remoteId:header?.id||remote.id,type:remote.type,aliases:header?[...aliases]:[remote.id],timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,star:star===true};
+        const timestamp=own(message,'__x_t')??field(message,'t'),star=own(message,'__x_star')??field(message,'star');
+        return {fromMe,nativeMessageId:id,nativeRemoteId:remote.id,remoteId:header?.id||remote.id,type:remote.type,aliases:header?[...aliases]:[remote.id],timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,star:star===true};
       });
       if (metadata) {
         const prior = byMessageId.get(messageId);
@@ -633,13 +702,12 @@ function readWhatsAppIdentityInMainWorld() {
       }
     } catch { /* A disposed native row cannot discard another message's metadata. */ }
     const messages=[...byMessageId.values()].filter(Boolean);
-    const state=!header&&!active?(modelSeen?'incomplete':'absent'):!header||!active?'incomplete':samePeer?'matched':'conflict';
-    return {state,...(state==='matched'?{id:header.id,type:header.type}:{}),collection,messages};
+    return {state:state==='absent'&&modelSeen?'incomplete':state,...(state==='matched'?{id:header.id,type:header.type}:{}),collection,messages};
   } catch { return { state: 'unavailable' }; }
 }
-function whatsappModelIdentity() {
+function whatsappModelIdentity(contextOnly = false) {
   if (typeof contextBridge?.executeInMainWorld !== 'function') return { state: 'unavailable' };
-  try { return contextBridge.executeInMainWorld({ func: readWhatsAppIdentityInMainWorld }); }
+  try { return contextBridge.executeInMainWorld({ func: readWhatsAppIdentityInMainWorld, args: [contextOnly] }); }
   catch { return { state: 'unavailable' }; }
 }
 // Starred drawers can contain messages from several peers and have no composer.
@@ -651,7 +719,7 @@ function readWhatsAppStarredInMainWorld() {
   const wid=value=>{const raw=typeof value==='string'?value:own(value,'_serialized')||own(value,'$1');return typeof raw==='string'&&/^\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.test(raw)?raw:'';};
   const rows=[];
   try{for(const row of [...document.querySelectorAll('[data-id][data-testid]')].slice(-600)){
-    if(!row.isConnected||!row.getClientRects().length||row.closest('[hidden],[aria-hidden="true"]'))continue;
+    if(!row.isConnected)continue;
     const id=row.getAttribute('data-id');if(typeof id!=='string'||!id||id.length>500)continue;
     const names=Object.getOwnPropertyNames(row).slice(0,150),props=own(row,names.find(key=>key.startsWith('__reactProps$')));
     let model=own(props,'msg')||own(props,'msgKey');
@@ -659,6 +727,9 @@ function readWhatsAppStarredInMainWorld() {
     for(let depth=0;!model&&fiber&&depth<12;depth++,fiber=own(fiber,'return')){const p=own(fiber,'memoizedProps');model=own(p,'msg')||own(p,'msgKey');}
     const key=own(model,'__x_id')||own(model,'id'),remoteId=wid(own(key,'remote')),short=own(key,'id'),serialized=own(key,'_serialized'),fromMe=own(key,'fromMe'),star=own(model,'__x_star')??own(model,'star'),timestamp=own(model,'__x_t')??own(model,'t');
     if(star!==true||typeof fromMe!=='boolean'||!remoteId||typeof short!=='string'||![short,serialized].includes(id))continue;
+    // Most ordinary history rows are not starred. Confirm native metadata
+    // before querying layout; visible starred rows still pass the same check.
+    if(!row.getClientRects().length||row.closest('[hidden],[aria-hidden="true"]'))continue;
     const prior=rows.find(value=>value.messageId===id);
     if(prior){if(prior.remoteId!==remoteId||prior.fromMe!==fromMe)return [];continue;}
     rows.push({messageId:id,remoteId,fromMe,star:true,timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,type:remoteId.endsWith('@g.us')?'group':remoteId.endsWith('@newsletter')?'channel':'private'});
@@ -668,7 +739,14 @@ function readWhatsAppStarredInMainWorld() {
 function refreshWhatsAppStarred() {
   let values=[];
   if(['whatsapp','whatsapp-pure'].includes(adapterName)&&typeof contextBridge?.executeInMainWorld==='function')try{values=contextBridge.executeInMainWorld({func:readWhatsAppStarredInMainWorld});}catch{}
-  whatsappStarredDirections=new Map((Array.isArray(values)?values:[]).map(value=>[value.messageId,value]));
+  const next=new Map((Array.isArray(values)?values:[]).map(value=>[value.messageId,value]));
+  // A native star/source change can occur without a DOM mutation. Reconcile
+  // discovery then, not on every arrival merely because any star exists.
+  if(next.size!==whatsappStarredDirections.size||[...next].some(([id,value])=>{
+    const previous=whatsappStarredDirections.get(id);
+    return !previous||['remoteId','fromMe','timestamp','type'].some(key=>value[key]!==previous[key]);
+  }))fullMessageScan=true;
+  whatsappStarredDirections=next;
 }
 const TELEGRAM_CONTEXT_REASONS=Object.freeze({
   'native-peers-unavailable':'Telegram 原生会话集合正在加载，自动翻译已暂停',
@@ -720,26 +798,41 @@ function whatsappMessageSourceId(metadata,bound) {
   const configured=aliases.find(id=>Object.hasOwn(config.conversationTypes||{},id));
   return bound&&aliases.includes(bound)&&(!configured||bound===configured)?bound:configured||aliases[0];
 }
-function detectContext() {
+const WHATSAPP_CONTEXT_REASONS=Object.freeze({
+  conflict:'当前聊天对象正在切换或识别结果不一致，请稍候再发送',
+  incomplete:'当前聊天识别接口暂不可用，尚未确认发送对象',
+  unavailable:'当前聊天识别接口暂不可用，尚未确认发送对象'
+});
+function unidentifiedConversationCode() {
+  if(['whatsapp','whatsapp-pure'].includes(adapterName)){
+    if(whatsappSnapshot.state==='conflict')return 'conversation-conflict';
+    if(['incomplete','unavailable'].includes(whatsappSnapshot.state))return 'conversation-unavailable';
+  }
+  return 'unidentified-conversation';
+}
+function detectContext(contextOnly = false) {
   if (inspectionOnly()) return { conversationId: '', conversationKey: '', conversationType: 'unknown', reason: '只读检查期间不读取聊天对象或正文' };
-  refreshWhatsAppStarred();
+  if(!contextOnly)refreshWhatsAppStarred();
   const element = composer();
   let id = '', type = 'unknown', identityReason = '';
   // Reading a native peer/message does not require a writable editor.
   // A new-contact or read-only pane can expose the stable peer before its footer.
   if (adapter && (element || ['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName))) {
     if (adapterName === 'whatsapp' || adapterName === 'whatsapp-pure') {
-      const model = whatsappModelIdentity();
-      whatsappSnapshot = model;
-      // Metadata-only header/selection changes must not retarget an in-flight
-      // read. Reuse the existing row binding while a native alias confirms it.
-      const bindings=new Map([...messages.values()].filter(value=>value.sourceKind==='native-message').map(value=>[value.id,value.sourceConversationId]));
-      whatsappMessageDirections = new Map((Array.isArray(model?.messages)?model.messages:[]).map(value=>{
-        const bound=bindings.get(`${adapterName}:${value.nativeRemoteId}:${value.fromMe?'self':'incoming'}:${value.nativeMessageId}`);
-        value.remoteId=whatsappMessageSourceId(value,bound);
-        return [value.messageId,value];
-      }));
+      const model = whatsappModelIdentity(contextOnly);
+      if(!contextOnly){
+        whatsappSnapshot = model;
+        // Metadata-only header/selection changes must not retarget an in-flight
+        // read. Reuse the existing row binding while a native alias confirms it.
+        const bindings=new Map([...messages.values()].filter(value=>value.sourceKind==='native-message').map(value=>[value.id,value.sourceConversationId]));
+        whatsappMessageDirections = new Map((Array.isArray(model?.messages)?model.messages:[]).map(value=>{
+          const bound=bindings.get(`${adapterName}:${value.nativeRemoteId}:${value.fromMe?'self':'incoming'}:${value.nativeMessageId}`);
+          value.remoteId=whatsappMessageSourceId(value,bound);
+          return [value.messageId,value];
+        }));
+      }
       if (model?.state === 'matched') { id = model.id; type = model.type; }
+      else identityReason=WHATSAPP_CONTEXT_REASONS[model?.state]||'';
       // Message data-id contains the chat JID, not the displayed contact name.
       // Legacy DOM/JID is a fallback only when no modern model was found. A
       // modern conflict must never be "resolved" with stale message IDs.
@@ -781,9 +874,9 @@ function detectContext() {
   }
   return { conversationId: id, conversationKey: key, conversationType: type, reason: identityReason||(!id ? '尚未识别稳定会话标识，自动翻译已暂停' : type === 'unknown' ? '会话类型未知，请在本地标记私聊或群聊；自动翻译已暂停' : '') };
 }
-function conversationKey() { return detectContext().conversationKey; }
+function conversationKey() { return detectContext(true).conversationKey; }
 function closeTranslationMenu() { if(translationMenu){translationMenu.node.remove();document.removeEventListener('click',translationMenu.outside);translationMenu=null;} }
-function clearMessages() { activeTranslations=0;messageReplyRequest=null;closeTranslationMenu();for (const [element,record] of messages) discardIncomingMessage(element,record); }
+function clearMessages() { activeTranslations=0;messageReplyRequest=null;clearComposerStatus();closeTranslationMenu();for (const [element,record] of messages) discardIncomingMessage(element,record); }
 function whatsappSender(element) {
   const legacy = element.closest('.message-in, .message-out');
   const row = element.closest('[data-id]');
@@ -812,11 +905,23 @@ function renderedMessages(root = document) {
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
   const selector=adapter&&(wa||adapterName==='telegram-k'?adapter.context:adapter.incoming);
   const candidates=selector?[...(root.matches?.(selector)?[root]:[]),...root.querySelectorAll(selector)]:[];
-  if(root===document&&wa&&whatsappStarredDirections.size)for(const row of all('[data-id][data-testid]'))if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid~="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
+  if(wa&&whatsappStarredDirections.size){
+    const rows=[...(root.matches?.('[data-id][data-testid]')?[root]:[]),...root.querySelectorAll('[data-id][data-testid]')];
+    for(const row of rows)if(whatsappStarredDirections.has(row.getAttribute('data-id')))for(const element of row.querySelectorAll('.selectable-text, [data-testid~="selectable-text"]'))if(!candidates.includes(element))candidates.push(element);
+  }
   const elements = candidates.filter(element => visible(element) && !element.closest('.is-service, [data-free-translation], [data-testid="msg-meta"]') && (wa||telegramAdapter()?true:googleAdapter()?!!googleDirection(element):lineZoomAdapter()?lineZoomMessages.has(element):!element.closest('.is-out, .own, .message-out'))).slice(-300);
   if (adapterName !== 'google-chat') return elements;
   // Original Google Chat chooses one text container per message row.
   const rows = new Set(); return elements.filter(element => { const row = element.closest(adapter.contextRoot); if (rows.has(row)) return false; rows.add(row); return true; });
+}
+function outermostMessageElements(elements) {
+  const candidates=new Set(elements);
+  return elements.filter(element=>{
+    // parentElement follows the same DOM tree as contains(), without crossing
+    // shadow roots. Keep candidate order and discard only nested candidates.
+    for(let parent=element.parentElement;parent;parent=parent.parentElement)if(candidates.has(parent))return false;
+    return true;
+  });
 }
 const whatsappBodyRow = element => element.closest('[data-id]') || element.closest('.message-in, .message-out') || element;
 function whatsappMessageContent(element) {
@@ -939,18 +1044,20 @@ function whatsappIncomingStatusReason() {
   if([...whatsappMessageDirections.values()].some(value=>value.nativeMessageId))return '';
   return whatsappIncomingPauseReason() || (whatsappIncomingBaseline?.suppressedDuringLoad ? '历史加载期间出现的消息已保留原文；未能确认新旧，请核对这批消息' : '');
 }
+let telegramSendWarmKey;
 function refreshContext() {
   const next = detectContext();
   if (JSON.stringify(next) !== JSON.stringify(context)) {
     invalidate('聊天对象已变化'); generation++;
     if(['whatsapp','whatsapp-pure'].includes(adapterName)){
-      messageReplyRequest=null;closeTranslationMenu();
+      messageReplyRequest=null;clearComposerStatus();closeTranslationMenu();
       for(const [element,record]of messages)if(!record.sourceConversationId)discardIncomingMessage(element,record);
     }else{incomingGeneration++;clearMessages();}
     lastMessage = null; lastConversation = next.conversationKey; whatsappIncomingBaseline = null; telegramIncomingFrontier = null;telegramBaselineSecond=null;telegramMessageMetadata.clear();
     if (auxiliaryInput) auxiliaryInput.value = '';
     context = next; captureBaseline(); recordDiagnostic('context', 'state-changed'); send('free:chat:context', context);
   }
+  if(adapterName==='telegram-z'&&!inspectionOnly()&&telegramSendWarmKey!==context.conversationKey){telegramSendWarmKey=context.conversationKey;try{contextBridge.executeInMainWorld({func:readTelegramSendStateInMainWorld,args:[context.conversationId]});}catch{/* A send gesture retries and reports unavailable native settings explicitly. */}}
   return context;
 }
 function translationPauseReason() {
@@ -969,6 +1076,15 @@ function incomingGroupEnabled(record) {
 function outgoingTranslationEnabled() { return config.translation?.outgoing===true&&incomingGroupEnabled(); }
 function incomingAllowed(record) { return !!adapter && !config.settings?.readOnlyInspection && incomingGroupEnabled(record) && ((record?.sourceKind==='native-message'||record?.star===true)&&record.sourceConversationId&&['whatsapp','whatsapp-pure'].includes(adapterName)||(['whatsapp','whatsapp-pure'].includes(adapterName)||config.translation?.incoming&&config.serviceReady) && !translationPauseReason() && !whatsappIncomingPauseReason()); }
 function incomingDisplayEnabled(record) { return config.translation?.incoming===true&&incomingGroupEnabled(record)&&record?.manual!=='received'; }
+function whatsappContextRowMatches(element) {
+  // WhatsApp also marks header/contact text as selectable. Only a real message
+  // row can contribute AI context; UI labels must never be read as messages.
+  if(!element.closest('[data-id], .message-in, .message-out'))return false;
+  const id=element.closest('[data-id]')?.getAttribute('data-id'),native=whatsappMessageDirections.get(id);
+  const source=native?.nativeMessageId?native:whatsappStarredDirections.get(id);
+  // Mixed/starred rows may translate independently, but are not this chat's context.
+  return !source||source.remoteId===context.conversationId||source===native&&native.aliases?.includes(source.remoteId)&&native.aliases.includes(context.conversationId);
+}
 function readContext(expectedKey,replyId) {
   if(inspectionOnly())throw new Error('只读结构检查期间不读取聊天正文');
   if (adapter?.stableMessageIds === false) throw new Error('当前平台尚未确认稳定消息标识，聊天上下文和逐消息智能回复已暂停');
@@ -979,8 +1095,8 @@ function readContext(expectedKey,replyId) {
   if(replyId&&(!reply||reply.replyId!==replyId||!validMessageReply(reply)))throw new Error('消息、草稿或聊天对象已变化，请重新生成');
   if(reply&&!bothSides)throw new Error('当前平台尚未确认双向消息来源，逐消息智能回复未读取正文');
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
-  const candidates = all(adapter.context || adapter.incoming).filter(node => visible(node) && !node.closest('[data-free-translation], [data-free-draft-controls], .is-service, .reply, .reply-message, .quoted-mention, blockquote') && (!wa||!node.closest(MESSAGE_NON_BODY)) && (bothSides || !node.closest('.is-out, .own, .message-out'))).slice(-300);
-  if(reply)return readAnchoredContext(reply,candidates,key);
+  const candidates = all(adapter.context || adapter.incoming).filter(node => visible(node) && !node.closest('[data-free-translation], [data-free-draft-controls], .is-service, .reply, .reply-message, .quoted-mention, blockquote') && (!wa||!node.closest(MESSAGE_NON_BODY)&&whatsappContextRowMatches(node)) && (bothSides || !node.closest('.is-out, .own, .message-out'))).slice(-300);
+  if(reply)return readReplyContext(reply,candidates,key);
   const rows = new Map();
   if(wa){
     for(const body of whatsappMessageContents(candidates)){
@@ -1007,40 +1123,96 @@ function readContext(expectedKey,replyId) {
     const text = value.parts.join('\n').trim();
     if (text) collected.push({ sender: value.sender, text });
   }
-  if (revision !== generation || href !== location.href || !element.isConnected || composer() !== element || detectContext().conversationKey !== key) throw new Error('读取期间聊天对象或输入框已变化，请重试');
+  if (revision !== generation || href !== location.href || !element.isConnected || composer() !== element || conversationKey() !== key) throw new Error('读取期间聊天对象或输入框已变化，请重试');
   const selected=[];for(let index=collected.length-1;index>=0&&selected.length<10;index--)if(!appendReplyContext(selected,collected[index].sender,collected[index].text))break;
   return { conversationKey: key, messages: selected.reverse(), scope: bothSides ? 'both-sides' : 'incoming-only', scopeReason: (bothSides ? '仅包含当前页面可识别的收发正文，不含未挂载历史' : '仅包含已配置来信选择器匹配的正文，不推断本人消息，也不含未挂载历史')+'；最近至多10条完整文本，总计含X/Y前缀及换行不超过30000字符，不截断单条' };
 }
-function readAnchoredContext(reply,candidates,key){
-  // Establish row order without reading any text. The original stops walking
-  // backwards after ten nonempty messages; later and older bodies stay unread.
+function readReplyContext(reply,candidates,key){
+  // The clicked message authorizes this conversation, not a historical cutoff.
+  // Read original text from the latest ten mounted rows, preserving both speakers.
   const rows=new Map();
   for(const node of candidates){if(candidates.some(other=>other!==node&&other.contains(node)))continue;const row=['whatsapp','whatsapp-pure'].includes(adapterName)?whatsappBodyRow(node):adapter.contextRoot?node.closest(adapter.contextRoot):node;if(!row)continue;if(!rows.has(row))rows.set(row,[]);rows.get(row).push(node);}
-  const ordered=[...rows],anchorIndex=ordered.findIndex(([row])=>row===reply.anchor||row.contains(reply.anchor));
-  if(anchorIndex<0)throw new Error('所选消息锚点已消失，未发送给AI');
+  const ordered=[...rows],anchor=['whatsapp','whatsapp-pure'].includes(adapterName)?whatsappBodyRow(reply.anchor):adapter.contextRoot?reply.anchor.closest(adapter.contextRoot):reply.anchor;
+  if(!anchor)throw new Error('所选消息锚点已消失，未发送给AI');
+  if(!reply.text.trim())throw replyContextError('SMART_REPLY_CONTEXT_INVALID');
+  const anchorSender=['whatsapp','whatsapp-pure'].includes(adapterName)?whatsappSender(reply.anchor):telegramAdapter()?telegramDirection(reply.anchor):lineZoomAdapter()?lineZoomPolicy(reply.anchor).self?'self':'other':anchor.matches(adapter.contextSelf)?'self':'other';
+  if(anchorSender!=='other')throw new Error('所选消息来源已变化，未发送给AI');
   const selected=[],ids=new Set();
-  for(let index=anchorIndex;index>=0&&selected.length<10;index--){
+  for(let index=ordered.length-1;index>=0&&selected.length<10;index--){
     const [row,nodes]=ordered[index],parts=[];let sender;
     if(['whatsapp','whatsapp-pure'].includes(adapterName)){
-      const body=whatsappMessageContent(nodes[0]),translated=body.element&&messages.get(body.element);
+      const body=whatsappMessageContent(nodes[0]);
       if(body.unavailable)throw new Error('上下文存在未确认来源的消息，未发送给AI');
-      const text=translated?.generation===incomingGeneration&&translated.bodyRow===body.row&&translated.text===body.text&&translated.result?translated.result:body.text;
+      const text=body.text;
       if(text){sender=whatsappSender(body.element);if(!sender)throw new Error('上下文存在未确认来源的消息，未发送给AI');parts.push(text);}
     }else for(const node of nodes){
       if(lineZoomAdapter()&&lineZoomPolicy(node).historyUnknown)throw new Error('消息来源或时间尚未确认，未读取聊天上下文');
-      const translated=messages.get(node),text=translated?.generation===incomingGeneration&&translated.result?translated.result:messageText(node);if(!text.trim())continue;
+      const text=messageText(node);if(!text.trim())continue;
       const source=telegramAdapter()?telegramDirection(node):lineZoomAdapter()?lineZoomPolicy(node).self?'self':'other':row.matches(adapter.contextSelf)?'self':'other';
       if(!source||sender&&sender!==source)throw new Error('上下文存在未确认来源的消息，未发送给AI');sender=source;parts.push(text);
     }
-    const text=parts.join('\n').trim();if(!text){if(index===anchorIndex)throw replyContextError('SMART_REPLY_CONTEXT_INVALID');continue;}
-    if(index===anchorIndex&&sender!=='other')throw new Error('所选消息来源已变化，未发送给AI');
+    const text=parts.join('\n').trim();if(!text)continue;
     if(!appendReplyContext(selected,sender,text))break;
     const id=messageId(row);if(id&&ids.has(id))throw new Error('上下文消息标识重复，未发送给AI');if(id)ids.add(id);
   }
   if(!validMessageReply(reply))throw new Error('读取期间消息、草稿或聊天对象已变化，未发送给AI');
-  return {conversationKey:key,messages:selected.reverse(),scope:'both-sides',scopeReason:'以所选消息为结尾，最近至多10条已挂载双方完整文本，优先使用已有译文；含X/Y前缀与换行总计不超过30000字符，更早消息放不下即停，不截断单条',replyId:reply.replyId,emotion:'正常'};
+  return {conversationKey:key,messages:selected.reverse(),scope:'both-sides',scopeReason:'当前会话最近至多10条已加载双方原文，不足10条按实际条数；不含未加载历史；含X/Y前缀与换行总计不超过30000字符，不截断单条',replyId:reply.replyId,emotion:'正常'};
 }
 function localCapabilityPayload(){return {pageToken,configRevision:config.configRevision,conversationId:context.conversationId,conversationKey:context.conversationKey};}
+function clearComposerStatus() {
+  if (!composerStatus) return;
+  composerStatusObserver?.disconnect(); composerStatusObserver = null;
+  window.removeEventListener('resize', positionComposerStatus);
+  window.removeEventListener('scroll', positionComposerStatus, true);
+  composerStatus.remove(); composerStatus = null; composerStatusTarget = null;
+}
+function positionComposerStatus() {
+  if (!composerStatus || !presentationActive) return;
+  const target = composerStatusTarget;
+  if (!target?.isConnected || !visible(target)) { composerStatus.hidden = true; return; }
+  const rect = target.getBoundingClientRect();
+  composerStatus.hidden = false;
+  const size = composerStatus.getBoundingClientRect(), gap = 6;
+  const top = rect.top >= size.height + gap ? rect.top - size.height - gap : rect.bottom + gap;
+  // Never place the status over the draft, even in an unusually small viewport.
+  if (top + size.height > window.innerHeight) { composerStatus.hidden = true; return; }
+  composerStatus.style.top = `${top}px`;
+  composerStatus.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - size.width - 8))}px`;
+}
+function composerStatusContent() {
+  if (pending?.stagedNative || pending?.inputMode === 'auxiliary') {
+    const text = {translating:'正在翻译，原文已保留…',staging:'翻译完成，正在填入输入框…',staged:'译文已填入，再按 Enter 发送',committing:'正在提交，请勿重复发送…'}[pending.phase];
+    if (text) return {target:pending.sourceElement || pending.element,text};
+  }
+  if (messageReplyRequest) return {target:messageReplyRequest.auxiliary || messageReplyRequest.native,text:'正在生成回复…'};
+  return null;
+}
+function renderComposerStatus() {
+  const content = composerStatusContent(), target = content?.target;
+  if (stopped || inspectionOnly() || !target?.isConnected || !document.body) { clearComposerStatus(); return; }
+  if (!presentationActive) return;
+  if (!composerStatus) {
+    composerStatus = document.createElement('div');
+    composerStatus.setAttribute('data-free-composer-status', '');
+    composerStatus.setAttribute('role', 'status');
+    composerStatus.setAttribute('aria-live', 'polite');
+    composerStatus.setAttribute('aria-atomic', 'true');
+    composerStatus.style.cssText = 'position:fixed;z-index:99999;box-sizing:border-box;max-width:calc(100vw - 16px);padding:4px 10px;border:1px solid #b9d8cf;border-radius:6px;background:#f3faf7;color:#24584b;font:12px/20px sans-serif;pointer-events:none;user-select:none;';
+    document.body.append(composerStatus);
+    window.addEventListener('resize', positionComposerStatus);
+    window.addEventListener('scroll', positionComposerStatus, true);
+  }
+  if (composerStatus.textContent !== content.text) composerStatus.textContent = content.text;
+  if (composerStatusTarget !== target) {
+    composerStatusObserver?.disconnect(); composerStatusObserver = null;
+    composerStatusTarget = target;
+    if (typeof ResizeObserver !== 'undefined') {
+      composerStatusObserver = new ResizeObserver(positionComposerStatus);
+      composerStatusObserver.observe(target);
+    }
+  }
+  positionComposerStatus();
+}
 function messageReplyAllowed(element,record) {
   if(!incomingDisplayEnabled(record)||!record||record.self||!record.id||!adapter?.contextSelf&&!telegramAdapter()||!context.conversationId||!context.conversationKey)return false;
   if(telegramAdapter()&&telegramDirection(element)!=='other')return false;
@@ -1052,22 +1224,30 @@ function messageReplyAllowed(element,record) {
   return !!metadata&&metadata.fromMe===false&&metadata.remoteId===record.sourceConversationId&&metadata.aliases.includes(record.sourceConversationId)&&metadata.aliases.includes(context.conversationId);
 }
 function validMessageReply(request){
-  if(inspectionOnly()||stopped||!request||messageReplyRequest!==request||pending||activeCommit||request.generation!==generation||request.incomingGeneration!==incomingGeneration||request.href!==location.href||!currentIncomingMessage(request.anchor,request.record)||!messageReplyAllowed(request.anchor,request.record)||request.record.id!==request.id||request.record.text!==request.text||request.record.self||!request.native.isConnected||composer()!==request.native||readDraft(request.native)!==request.nativeText||request.key!==context.conversationKey||detectContext().conversationKey!==request.key)return false;
+  if(inspectionOnly()||stopped||!request||messageReplyRequest!==request||pending||activeCommit||request.generation!==generation||request.incomingGeneration!==incomingGeneration||request.href!==location.href||!currentIncomingMessage(request.anchor,request.record)||!messageReplyAllowed(request.anchor,request.record)||request.record.id!==request.id||request.record.text!==request.text||request.record.self||!request.native.isConnected||composer()!==request.native||readDraft(request.native)!==request.nativeText||request.key!==context.conversationKey||conversationKey()!==request.key)return false;
   return request.auxiliary===auxiliaryInput&&(!request.auxiliary||request.auxiliary.isConnected&&readDraft(request.auxiliary)===request.auxiliaryText);
 }
 async function requestMessageReply(event,element,record,button){
   if(!event.isTrusted||inspectionOnly()||!incomingDisplayEnabled(record))return;event.preventDefault();event.stopImmediatePropagation();
   if(messageReplyRequest||pending||activeCommit){runtimeReason='请先完成当前生成或发送确认，再生成智能回复';status();return;}
   refreshContext();const native=composer();if(!native||!visible(native)||!record.id||record.self||messages.get(element)!==record||record.generation!==incomingGeneration){runtimeReason='当前消息或输入框尚未可靠识别，未生成智能回复';status();return;}
-  const request={replyId:crypto.randomUUID(),anchor:element,record,id:record.id,text:record.text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:auxiliaryInput,auxiliaryText:auxiliaryInput?readDraft(auxiliaryInput):''};
-  messageReplyRequest=request;button.disabled=true;runtimeReason='正在生成智能回复...';status();
-  try{if(!validMessageReply(request))throw new Error('消息、草稿或聊天对象已变化，请重新生成');const result=await ipcRenderer.invoke('free:chat:smart-reply',{...localCapabilityPayload(),replyId:request.replyId});if(messageReplyRequest!==request)return;if(!result?.filled)throw new Error(result?.reason||'智能回复未填入，草稿已保留');runtimeReason='智能回复成功，已填入输入框内，再次回车可翻译后发送';}
+  const request={replyId:crypto.randomUUID(),anchor:element,record,id:record.id,text:record.text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:auxiliaryInput,auxiliaryText:auxiliaryInput?readDraft(auxiliaryInput):'',focusTarget:document.activeElement};
+  messageReplyRequest=request;renderComposerStatus();button.setAttribute('aria-busy','true');button.setAttribute('aria-disabled','true');runtimeReason='正在生成智能回复...';status();
+  try{
+    if(!validMessageReply(request))throw new Error('消息、草稿或聊天对象已变化，请重新生成');
+    const result=await ipcRenderer.invoke('free:chat:smart-reply',{...localCapabilityPayload(),replyId:request.replyId});
+    if(messageReplyRequest!==request)return;
+    if(result?.filled)runtimeReason='智能回复成功，已填入输入框内，请核对后自行发送';
+    else if(result?.generated)runtimeReason='回复已生成但未填入，原草稿已保留；可在智能回复的“上次结果”中查看。'+(result.reason||'');
+    else throw new Error(result?.reason||'智能回复未完成，草稿已保留');
+  }
   catch(error){if(messageReplyRequest===request)runtimeReason=`生成回复失败，可点击按钮再次生成：${String(error.message||'服务未完成').slice(0,300)}`;}
-  finally{if(messageReplyRequest===request)messageReplyRequest=null;button.disabled=false;status();}
+  finally{if(messageReplyRequest===request){messageReplyRequest=null;clearComposerStatus();}button.setAttribute('aria-busy','false');button.setAttribute('aria-disabled','false');status();}
 }
 async function fillMessageReply(replyId,text,commandId){
   const request=messageReplyRequest;if(!request||request.replyId!==replyId||!validMessageReply(request))throw new Error('消息、草稿或聊天对象已变化，未填入智能回复');
   if(typeof text!=='string'||!text.trim()||text.length>12000)throw new Error('智能回复文本无效或超过12000字符');
+  if(!document.hasFocus()||document.activeElement!==request.focusTarget)throw new Error('输入焦点已变化，回复已生成但未自动填入');
   if(request.auxiliary){if(request.auxiliary.disabled)throw new Error('原文辅助输入当前不可用，未填入智能回复');request.auxiliary.value=text;request.auxiliary.dispatchEvent(new Event('input',{bubbles:true}));request.auxiliary.focus();}
   else await writeDraft(request.native,text,commandId);
 }
@@ -1081,7 +1261,7 @@ function readDiagnostics(expectedToken) {
     conversationType: snapshot.conversationType, hasStableConversation: !!snapshot.conversationKey,
     translatedCount: count([...messages.values()].filter(value => value.result && value.node?.isConnected).length),
     pendingCount: count([...messages.values()].filter(value => value.state === 'queued' || value.state === 'loading').length + (pending ? 1 : 0) + (activeCommit ? 1 : 0)),
-    observedNewMessages: count(observedNewMessages), events: diagnosticEvents.map(event => ({ ...event }))
+    events: diagnosticEvents.map(event => ({ ...event }))
   };
   const current = detectContext();
   if (stopped || href !== location.href || revision !== generation || composer() !== element || current.conversationKey !== snapshot.conversationKey || current.conversationType !== snapshot.conversationType) throw new Error('页面状态已变化，请重新采集诊断');
@@ -1104,7 +1284,17 @@ function validPending(record) {
   return !inspectionOnly() && record && record.generation === generation && record.href === location.href && record.element.isConnected && composer() === record.element && (record.sendScope === undefined || record.sendScope === textSendScope(record.element)) && (record.composerRevision === undefined || record.composerRevision === composerRevision) && readDraft(record.element) === record.snapshot && (!record.sourceElement || record.sourceElement.isConnected && readDraft(record.sourceElement) === record.sourceSnapshot) && conversationKey(record.element) === record.conversationKey;
 }
 function checkPending() { if (!inspectionOnly() && pending && !editing && !validPending(pending)) invalidate('页面、会话或草稿已变化'); }
-const textSendScope = element => ['whatsapp','whatsapp-pure'].includes(adapterName) ? element?.closest?.('#main footer') || null : null;
+function textSendScope(element) {
+  if(!whatsAppSendPage()||!element)return null;
+  const footer=element.closest?.('#main footer');
+  if(footer)return footer;
+  if(!element.isContentEditable||!element.matches?.(waAlternateComposer))return null;
+  const chat=element.closest('#main');
+  if(!chat)return null;
+  const footers=[...chat.querySelectorAll('footer')].filter(visible);
+  const editors=[...chat.querySelectorAll('footer [contenteditable], '+waAlternateComposer)].filter(node=>node.isContentEditable&&visible(node));
+  return footers.length===1&&editors.length===1&&editors[0]===element?footers[0]:null;
+}
 function resolveSend(element = composer()) {
   let match;
   if (['whatsapp','whatsapp-pure'].includes(adapterName)) {
@@ -1172,14 +1362,19 @@ function mountDoubleInput(element) {
   if (!auxiliaryResizeObserver && typeof ResizeObserver !== 'undefined') {
     const bar = auxiliary;
     auxiliaryResizeObserver = new ResizeObserver(() => {
-      const height = `${Math.ceil(bar.getBoundingClientRect().height)}px`;
-      if (document.documentElement.style.getPropertyValue('--free-double-input-height') !== height) document.documentElement.style.setProperty('--free-double-input-height', height);
+      if(auxiliary===bar)updateDoubleInputHeight();
     });
     auxiliaryResizeObserver.observe(auxiliary);
   }
 }
+function updateDoubleInputHeight() {
+  if(!presentationActive||!auxiliary?.isConnected)return;
+  const height=`${Math.ceil(auxiliary.getBoundingClientRect().height)}px`;
+  if(document.documentElement.style.getPropertyValue('--free-double-input-height')!==height)document.documentElement.style.setProperty('--free-double-input-height',height);
+}
 function renderDoubleInput() {
   if (inspectionOnly() || !config.settings?.doubleInput || !adapter) { clearDoubleInputLayout(); auxiliary?.remove(); auxiliary = auxiliaryInput = auxiliaryHint = null; return; }
+  if (!presentationActive) return;
   if (!auxiliary) {
     auxiliary = document.createElement('section'); auxiliary.setAttribute('data-free-draft-controls', '');
     auxiliary.style.cssText = 'z-index:9;order:99;flex:0 0 auto;box-sizing:border-box;min-width:0;padding:6px 10px;border-top:1px solid #82928f;background:#fff;color:#17352e;font:13px/1.4 sans-serif;';
@@ -1200,6 +1395,7 @@ function renderDoubleInput() {
   if (auxiliaryHint.textContent !== hint) auxiliaryHint.textContent = hint;
 }
 let lastPageState='';
+let pairingObservation=null;
 function publishPageState() {
   if(stopped||!pageToken||!metadataAllowed())return;
   const visible=element=>{try{return !!element?.isConnected&&element.getClientRects().length>0&&getComputedStyle(element).visibility!=='hidden';}catch{return false;}};
@@ -1207,8 +1403,18 @@ function publishPageState() {
   const connection=typeof navigator==='object'&&navigator.onLine===false?{state:'offline',source:'browser-network'}:{state:'unknown',source:'browser-network'};
   if(['whatsapp','whatsapp-pure'].includes(adapterName)){
     pageReady=visible(find('#pane-side'));if(pageReady)pageReadySource='application-ui';
-    // A QR marker outside the chat UI is a login UI hint, never connection proof.
-    if(!pageReady&&visible(find('[data-testid="qrcode"], [data-ref] canvas'))&&connection.state!=='offline'){connection.state='login-required';connection.source='platform-ui';}
+    const pairing=!pageReady&&connection.state!=='offline'&&visible(find('[data-testid="qrcode"], [data-ref] canvas'));
+    if(!pairing||document.readyState!=='complete')pairingObservation=null;
+    if(pairing){
+      const now=performance.now();
+      if(document.readyState==='complete'){
+        // A suspended renderer did not observe the page during the gap.
+        if(!pairingObservation||now-pairingObservation.lastSeen>2500)pairingObservation={since:now,lastSeen:now};
+        pairingObservation.lastSeen=now;
+      }
+      connection.state=pairingObservation&&now-pairingObservation.since>=2000?'login-required':'pairing-observed';
+      connection.source='platform-ui';
+    }
   }else if(adapter&&visible(find(adapter.readRoot||adapter.incoming))&&visible(composer())){
     pageReady=true;pageReadySource=adapterName==='demo'?'local-demo':'chat-adapter';
   }
@@ -1217,6 +1423,7 @@ function publishPageState() {
   send('free:chat:page-state',payload);
 }
 function status() {
+  renderComposerStatus();
   if (statusTimer || stopped) return;
   statusTimer = setTimeout(() => {
     statusTimer = null;
@@ -1228,7 +1435,7 @@ function status() {
     const nativeReads=['whatsapp','whatsapp-pure'].includes(adapterName)&&[...whatsappMessageDirections.values()].some(value=>value.nativeMessageId);
     const pauseReason=nativeReads&&(context.reason||config.conversationKey!==undefined&&config.conversationKey!==context.conversationKey)?'发送前翻译待确认，已识别消息按各自配置处理':translationPauseReason();
     const reason = configError || runtimeReason || (!adapter ? '此平台尚无文本聊天适配器' : !canRead && !canCompose ? '尚未识别聊天区域，请打开会话或检查页面选择器' : pauseReason || (config.translation?.incoming ? whatsappIncomingStatusReason() : '') || (!config.serviceReady ? '请先配置可用的翻译服务' : !canCompose ? '尚未找到可用的文本输入框' : ''));
-    const payload = { ...context, supported: !!adapter, adapter: adapterName, canRead, canCompose, reason: reason || googleCapabilityReason() || lineZoomCapabilityReason(), translatedCount, pendingCount, observedNewMessages };
+    const payload = { ...context, supported: !!adapter, adapter: adapterName, canRead, canCompose, reason: reason || googleCapabilityReason() || lineZoomCapabilityReason(), translatedCount, pendingCount };
     const serialized = JSON.stringify(payload);
     if (serialized !== lastStatus || Date.now() - lastStatusAt > 10000) {
       lastStatus = serialized; lastStatusAt = Date.now(); send('free:chat:status', payload);
@@ -1310,12 +1517,16 @@ function incomingRetryCapacity(record) {
   if(holdsIncomingOperation(record)||[...messages.values()].filter(holdsIncomingOperation).length<INCOMING_OPERATION_LIMIT)return true;
   runtimeReason=INCOMING_CAPACITY_REASON;status();return false;
 }
-function currentIncomingMessage(element,record,rescan=true,snapshot) {
+function incomingMessageMatches(element,record,current,{id,text,policy,body,imageSignature}) {
+  const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
+  return record.generation===incomingGeneration&&messages.get(element)===record&&element.isConnected&&(record.sourceConversationId||current.conversationKey===lastConversation)&&id===record.id&&sameMessageSource(record,policy)&&text===record.text&&(!wa||body.element===element&&body.row===record.bodyRow)&&(!(wa||telegramAdapter())||policy.self===record.self&&policy.timestamp===record.timestamp&&policy.star===record.star)&&imageSignature===(record.imageSignature||'');
+}
+function currentIncomingMessage(element,record,rescan=true) {
   if(record.generation!==incomingGeneration||messages.get(element)!==record||!element.isConnected)return false;
-  // Only the synchronous scan supplies its fresh snapshot. Other callers must
-  // re-read native identity: a row may be recycled with identical DOM id/text.
-  const current=snapshot??detectContext(),policy=messagePolicy(element,false),wa=['whatsapp','whatsapp-pure'].includes(adapterName),body=wa?whatsappMessageContent(element):null;
-  const matches=(record.sourceConversationId||current.conversationKey===lastConversation)&&messageId(element)===record.id&&sameMessageSource(record,policy)&&(wa?body.element===element&&body.row===record.bodyRow&&body.text===record.text:messageText(element)===record.text)&&(!(wa||telegramAdapter())||policy.self===record.self&&policy.timestamp===record.timestamp&&policy.star===record.star)&&messageImageSignature(element)===(record.imageSignature||'');
+  // Event/command callers always refresh authority and content. A former scan
+  // snapshot cannot authorize a recycled row or changed conversation here.
+  const current=detectContext(),policy=messagePolicy(element,false),wa=['whatsapp','whatsapp-pure'].includes(adapterName),body=wa?whatsappMessageContent(element):null,id=messageId(element);
+  const matches=incomingMessageMatches(element,record,current,{id,policy,body,text:wa?body.text:messageText(element),imageSignature:messageImageSignature(element)});
   if(!matches&&rescan)scheduleScan();
   return matches;
 }
@@ -1385,7 +1596,7 @@ function showTranslation(element, record) {
         const outside=click=>{if(!menu.contains(click.target))closeTranslationMenu();};translationMenu={node:menu,outside};document.addEventListener('click',outside);
       });refresh.append(toggle);
     }
-    if(state.reply){const reply=button('智能回复',event=>requestMessageReply(event,element,record,reply));reply.className='lw-auto-reply-btn';reply.title='智能回复帮你快速暖场';reply.style.cssText='display:inline-block;margin-left:10px;padding:0 10px;line-height:26px;text-align:center;background:#f2f2f2;font-size:12px;border:0;border-radius:4px;color:#666;cursor:pointer;';for(const type of ['keydown','keypress','keyup'])reply.addEventListener(type,event=>event.stopPropagation());node.append(reply);}
+    if(state.reply){const reply=button('智能回复',event=>requestMessageReply(event,element,record,reply));reply.className='lw-auto-reply-btn';reply.title='使用当前会话最近最多10条原文，按我方语言生成回复';reply.style.cssText='display:inline-block;margin-left:10px;padding:0 10px;line-height:26px;text-align:center;background:#f2f2f2;font-size:12px;border:0;border-radius:4px;color:#666;cursor:pointer;';for(const type of ['pointerdown','mousedown'])reply.addEventListener(type,event=>{if(event.button===0){event.preventDefault();event.stopPropagation();}});for(const type of ['keydown','keypress','keyup'])reply.addEventListener(type,event=>event.stopPropagation());node.append(reply);}
   } else if (record.historyUnknown) {
     const note = document.createElement('span'); note.textContent = lineZoomAdapter() ? '消息来源或时间未识别，已暂停此条翻译' : '消息时间未识别，已暂停此条翻译'; node.append(note);
     if(telegramAdapter()&&record.id&&telegramMessageNumber(element)!==null){const control=button(record.state==='failed'?'翻译失败，点击重试':'手动翻译',event=>manual(event));if(record.state==='failed')control.style.color='red';node.append(control);}
@@ -1403,8 +1614,11 @@ function showTranslation(element, record) {
   node.setAttribute('aria-label',state.result?'消息译文':record.historyUnknown?lineZoomAdapter()?'消息来源或时间未知，翻译已暂停':'消息时间未知，翻译已暂停':record.state==='failed'?'消息翻译失败':'手动翻译');
   styleTranslation(node);element.insertAdjacentElement('afterend',node);record.node=node;record.renderState=state;
 }
-function applyIncomingResult(element,record,snapshot) {
-  if(!currentIncomingMessage(element,record,true,snapshot)||!incomingAllowed(record)||whatsappIncomingPauseReason()&&!record.sourceConversationId)return;
+function applyIncomingResult(element,record) {
+  if(currentIncomingMessage(element,record))publishIncomingResult(element,record);
+}
+function publishIncomingResult(element,record) {
+  if(!incomingAllowed(record)||whatsappIncomingPauseReason()&&!record.sourceConversationId)return;
   const result=record.settledResult;delete record.settledResult;
   if(['manual','received','old'].includes(result.manual)){transitionIncomingMessage(record,'manual',{manual:result.manual,failureReason:'',retry:false,actionSwitchType:undefined});showTranslation(element,record);return;}
   const same=!record.retry&&result.text.trim()===record.text;
@@ -1445,8 +1659,10 @@ function scan(incremental = false) {
   publishWhatsAppUnread();
   publishTelegramUnread();
   const snapshot=refreshContext();
-  full=full||generation!==previousGeneration||baselineNeeded||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName)||whatsappStarredDirections.size>0;
+  full=full||fullMessageScan||generation!==previousGeneration||baselineNeeded||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName);
+  fullMessageScan=false;
   renderDoubleInput();
+  renderComposerStatus();
   checkPending();
   if (adapter&&!config.settings?.readOnlyInspection) {
     if (modernWhatsApp()) synchronizeWhatsAppBaseline();
@@ -1496,8 +1712,7 @@ function scan(incremental = false) {
     // into an automatic request. Configuration/page generation changes clear it.
     let operationCount=[...messages.values()].filter(holdsIncomingOperation).length;
     const scannedIds = new Set();
-    for (const element of elements) {
-      if (!wa&&elements.some(other => other !== element && other.contains(element))) continue;
+    for (const element of wa?elements:outermostMessageElements(elements)) {
       const id = messageId(element);
       if (id && scannedIds.has(id)) continue;
       if (id) scannedIds.add(id);
@@ -1511,17 +1726,6 @@ function scan(incremental = false) {
       if(telegramAdapter()&&currentPolicy.historyUnknown&&(previous&&holdsIncomingOperation(previous)||heldOperations.has(identity))){previous?.node?.remove();if(previous)previous.node=null;continue;}
       const whatsappArrival=modernWhatsApp()?whatsappMessageDirections.get(element.closest('[data-id]')?.getAttribute('data-id')):null;
       const whatsappArrivalEligible=!!whatsappArrival&&!whatsappIncomingPauseReason()&&whatsappIncomingBaseline?.eligible.has(whatsappArrival.nativeMessageId);
-      // DOM and global native arrivals claim the same durable identity. Keep
-      // an unaccepted candidate in the existing frontier until activity is ready,
-      // including when this row already has a settled translation record.
-      if(whatsappArrivalEligible&&!baseline){
-        const metadata=whatsappArrival,eligible=whatsappIncomingBaseline.eligible;
-        if(metadata.fromMe===true)eligible.delete(metadata.nativeMessageId);
-        else if(currentPolicy.sourceKind==='native-message'&&!currentPolicy.self&&metadata.nativeMessageKey&&metadata.nativeType){
-          const notify=window[Symbol.for('free.rebuild.whatsapp.dom-arrival.v1')];
-          if(typeof notify==='function'&&notify({id:metadata.nativeMessageKey,remoteId:metadata.nativeRemoteId,messageType:metadata.nativeType})===true){eligible.delete(metadata.nativeMessageId);observedNewMessages++;}
-        }
-      }
       if(!previous&&heldOperations.has(identity)){
         const held=heldOperations.get(identity);
         const matches=(!held.element.isConnected||wa&&held.record.bodyRow===body.row)&&(!wa||held.record.bodyRow===body.row||!held.record.bodyRow.isConnected)&&sameIncomingBody(held.record,id,text,currentPolicy,imageSignature);
@@ -1530,10 +1734,15 @@ function scan(incremental = false) {
         else{if(holdsIncomingOperation(held.record))operationCount--;discardIncomingMessage(held.element,held.record);}
       }
       if (sameIncomingBody(previous,id,text,currentPolicy,imageSignature)&&(!wa||previous.bodyRow===body.row)) {
-        // This synchronous scan already refreshed native metadata. Settlement
-        // callbacks queue results here; user actions keep their own fresh reads.
+        // Dirty/full rows were just read against this scan's native metadata.
+        // A clean row may have reused text, so its settlement still rereads it.
+        // No reading survives this call or authorizes a later user action.
         const heldOperation=holdsIncomingOperation(previous);
-        if(previous.state==='settled')applyIncomingResult(element,previous,snapshot);
+        if(previous.state==='settled'){
+          if(dirty){
+            if(incomingMessageMatches(element,previous,snapshot,{id,text,policy:currentPolicy,body,imageSignature}))publishIncomingResult(element,previous);
+          }else applyIncomingResult(element,previous);
+        }
         if(heldOperation&&!holdsIncomingOperation(previous))operationCount--;
         if (['done','failed','manual','same'].includes(previous.state)&&(dirty||!previous.node?.isConnected)) showTranslation(element, previous);
         continue;
@@ -1550,7 +1759,7 @@ function scan(incremental = false) {
       if (modernWhatsApp() && whatsappIncomingPauseReason()&&!currentPolicy.sourceConversationId) continue;
       const policy=messagePolicy(element,isNew);
       remember(element);
-      if (!wa && !telegramAdapter() && adapter.arrivalReliable !== false && isNew && !policy.self && !baseline && context.conversationKey) { observedNewMessages++; send('free:chat:new-message', { conversationId: context.conversationId, conversationKey: context.conversationKey, preview: text.slice(0, 200) }); }
+
       if ((['whatsapp','whatsapp-pure'].includes(adapterName)||telegramAdapter()||googleAdapter()||lineZoomAdapter()||isNew||previous?.id===id||config.settings?.historyTranslation)&&incomingAllowed(policy)&&text&&text.length<=12000&&!skipMessageTranslation(text)) {
         const record = {id,identity:incomingOperationIdentity(id,policy),text,...(imageSignature?{imageSignature}:{}),...policy,newArrival:isNew,generation:incomingGeneration};
         transitionIncomingMessage(record,policy.historyUnknown?'unavailable':'queued');bindIncomingMessage(element,record,body?.row);
@@ -1605,18 +1814,25 @@ function scheduleMutationScan(records) {
 const blocksChinese = text => config.translation?.prohibitChinese === true && /\p{Script=Han}/u.test(text);
 const nativeStagedPlatform=()=>['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName);
 const composingEditors=new WeakSet();
+function holdForWhatsAppPolicy(event, source) {
+  if(!awaitingWhatsAppPolicy)return false;
+  event.preventDefault();event.stopImmediatePropagation();
+  if(event.type==='keydown')suppressedEnter=source;
+  blockedSend('context-loading','正在加载 WhatsApp 发送配置，草稿已保留，请稍后再发送');
+  return true;
+}
 function currentSendPolicy(event, source) {
   refreshContext(); checkPending();
   if(config.conversationKey === undefined || config.conversationKey === context.conversationKey || source&&!/\p{Script=Han}/u.test(readDraft(source)))return true;
   event.preventDefault();event.stopImmediatePropagation();
   if(event.type==='keydown'&&event.key==='Enter')suppressedEnter=source;
-  blockedSend(context.conversationKey?'context-loading':'unidentified-conversation',context.conversationKey?'正在加载当前聊天对象配置，草稿已保留，请稍后再发送':'当前聊天对象未可靠识别，草稿已保留');
+  blockedSend(context.conversationKey?'context-loading':unidentifiedConversationCode(),context.conversationKey?'正在加载当前聊天对象配置，草稿已保留，请稍后再发送':context.reason||'当前聊天对象未可靠识别，草稿已保留');
   return false;
 }
 function eventComposer(event) {
   const candidates=all(adapter?.composer).filter(visible),path=event.composedPath();
-  return candidates.find(element=>path.includes(element)) || (['whatsapp','whatsapp-pure'].includes(adapterName)
-    ? path.find(element=>element?.isContentEditable&&element.closest('#main footer')&&visible(element)) : null) || null;
+  return candidates.find(element=>path.includes(element)) || (whatsAppSendPage()
+    ? path.find(element=>element?.isContentEditable&&(element.closest('#main footer')||element.matches?.(waAlternateComposer))&&visible(element)) : null) || null;
 }
 // ATTACH is a separate native transaction even when WhatsApp places its caption
 // inside #main footer. Read only the gesture's nodes and current chat collection;
@@ -1655,6 +1871,7 @@ function composerForSendButton(button) {
   const scope=textSendScope(button);
   if(!scope)return composer();
   const candidates=all(adapter.composer).filter(element=>visible(element)&&textSendScope(element)===scope);
+  if(!candidates.length){const fallback=composer();return fallback&&textSendScope(fallback)===scope?fallback:null;}
   return candidates.length===1?candidates[0]:candidates.find(element=>element===document.activeElement)||null;
 }
 // Read only on a send gesture. WA's own plugin uses its Enter preference and
@@ -1670,8 +1887,28 @@ function readWhatsAppSendStateInMainWorld(index) {
   if(typeof model.enterIsSend!=='boolean')return null;
   return {composing:false,enterIsSend:model.enterIsSend};
 }
+function readTelegramSendStateInMainWorld(peer) {
+  if(location.origin!=='https://web.telegram.org'||!location.pathname.startsWith('/a/'))return null;
+  const slot=Symbol.for('flyme.telegram.text-send.v1'),service=Object.getOwnPropertyDescriptor(window,Symbol.for('flyme.telegram.native.v1'))?.value;
+  if(typeof service?.load!=='function')return null;
+  let state=Object.getOwnPropertyDescriptor(window,slot)?.value;
+  if(!state||state.service!==service){state={service,api:null,loading:false};Object.defineProperty(window,slot,{value:state,configurable:true});}
+  if(!state.api&&!state.loading){state.loading=true;service.load().then(api=>{state.api=api;},()=>{}).finally(()=>{state.loading=false;});}
+  const api=state.api;if(!api?.capabilities?.context)return null;
+  const global=api.getGlobal(),list=api.getCurrentList(global),owner=global.users?.byId?.[global.currentUserId];
+  const inputs=[...document.querySelectorAll('#editable-message-text[contenteditable="true"]')].filter(node=>node.isConnected&&node.getClientRects().length>0);
+  if(global.auth?.state!=='authorizationStateReady'||owner?.id!==global.currentUserId||owner?.isSelf!==true||list?.chatId!==peer||inputs.length!==1)return null;
+  const sendCombo=global.sharedState?.settings?.messageSendKeyCombo;
+  return ['enter','ctrl-enter'].includes(sendCombo)?{sendCombo,expanded:inputs[0].hasAttribute('data-dropzone')}:null;
+}
 function nativeEnterIntent(event, source) {
-  if(!['whatsapp','whatsapp-pure'].includes(adapterName))return !event.shiftKey&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.isComposing&&event.keyCode!==229;
+  if(adapterName==='telegram-z'){
+    if(event.shiftKey||event.isComposing||event.keyCode===229||composingEditors.has(source))return false;
+    let native;try{native=contextBridge.executeInMainWorld({func:readTelegramSendStateInMainWorld,args:[context.conversationId]});}catch{}
+    if(!native||!['enter','ctrl-enter'].includes(native.sendCombo)||typeof native.expanded!=='boolean')return null;
+    return native.expanded||native.sendCombo==='ctrl-enter'?!!(event.ctrlKey||event.metaKey):true;
+  }
+  if(!whatsAppSendPage())return !event.shiftKey&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.isComposing&&event.keyCode!==229;
   let native;
   try{native=contextBridge.executeInMainWorld({func:readWhatsAppSendStateInMainWorld,args:[all('[contenteditable]').indexOf(source)]});}catch{ /* Native modules may still be loading; handled explicitly by the caller. */ }
   if(native?.composing===true)return false;
@@ -1689,8 +1926,9 @@ const shouldIntercept = element => {
   if(nativeStagedPlatform()&&element!==auxiliaryInput)return !!pending||!!activeCommit||/\p{Script=Han}/u.test(text);
   return true;
 };
-function prepare(event, element, source = element) {
+function prepare(event, element, source = element, sendButton = null) {
   if(inspectionOnly())return;
+  if(holdForWhatsAppPolicy(event,source))return;
   if(whatsappMediaPreview(element,event)){invalidate('附件预览已打开，普通文字发送已暂停');return;}
   // A send command releases pending before awaiting native editing/submit.
   // Keep that in-flight commit as the lock: a second Enter must not create a
@@ -1710,17 +1948,17 @@ function prepare(event, element, source = element) {
   event.preventDefault(); event.stopImmediatePropagation();
   if(event.type==='keydown'&&event.key==='Enter')suppressedEnter=source;
   if(!outgoingTranslationEnabled()){blockedSend('chinese-prohibited','文本含汉字，已阻止发送；请修改内容或关闭“禁止发中文”');return;}
-  if(pending?.stagedNative&&pending.phase==='staged'){commitStaged(event);return;}
+  if(pending?.stagedNative&&pending.phase==='staged'){if(sendButton)pending.sendButton=sendButton;commitStaged(event);return;}
   const text = readDraft(source);
   if (!element) { blockedSend('composer-unavailable', '原网页输入框不可用，草稿已保留'); return; }
   const pause = translationPauseReason();
-  if (pause) { blockedSend(!context.conversationKey || context.conversationType === 'unknown' ? 'unidentified-conversation' : config.conversationKey !== undefined && config.conversationKey !== context.conversationKey ? 'context-loading' : 'group-disabled', pause); return; }
+  if (pause) { blockedSend(!context.conversationKey || context.conversationType === 'unknown' ? unidentifiedConversationCode() : config.conversationKey !== undefined && config.conversationKey !== context.conversationKey ? 'context-loading' : 'group-disabled', pause); return; }
   if (text.length > 12000) { invalidate('草稿超过长度限制'); blockedSend('draft-too-long', '草稿超过 12000 字符，请缩短后再翻译'); return; }
   runtimeReason = '';
   if (pending && validPending(pending)) return;
   const draftId = `${Date.now().toString(36)}-${++sequence}`;
   const inputMode = source === auxiliaryInput ? 'auxiliary' : 'native';
-  pending = { draftId, element, sendScope:textSendScope(element), text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: conversationKey(element), href: location.href, generation, composerRevision };
+  pending = { draftId, element, sendScope:textSendScope(element), sendButton, text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: conversationKey(element), href: location.href, generation, composerRevision };
   send('free:chat:prepare-send', { pageToken, draftId, text, inputMode, emotion:'正常',conversationId: context.conversationId, conversationKey: pending.conversationKey, conversationType: context.conversationType });
   if (auxiliary?.isConnected) renderDoubleInput();
   status();
@@ -1729,7 +1967,7 @@ async function commitStaged(event) {
   event.preventDefault(); event.stopImmediatePropagation();
   const record = pending;
   if (!record || !(record.inputMode==='auxiliary'||record.stagedNative) || record.phase !== 'staged' || !validPending(record)) return;
-  record.phase = 'committing'; renderDoubleInput();
+  record.phase = 'committing'; renderDoubleInput(); renderComposerStatus();
   try {
     const result = await ipcRenderer.invoke('free:chat:commit-staged', { pageToken, draftId: record.draftId, conversationKey: record.conversationKey, ...(record.stagedNative?{text:record.snapshot}:{}) });
     if (!result?.ok) throw new Error('发送未完成，请检查网页聊天记录');
@@ -1800,10 +2038,11 @@ window.addEventListener('keydown', event => {
   if (!event.isTrusted || event.key !== 'Enter' || approved) return;
   const source = eventComposer(event);
   if (!source)return;
+  if(awaitingWhatsAppPolicy){if(nativeEnterIntent(event,source)!==false)holdForWhatsAppPolicy(event,source);return;}
   if(whatsappMediaPreview(source,event)){invalidate('附件预览已打开，普通文字发送已暂停');return;}
   const intent=nativeEnterIntent(event,source);
   if(intent===null){
-    if(!/\p{Script=Han}/u.test(readDraft(source))||!currentSendPolicy(event,source))return;
+    if(!/\p{Script=Han}/u.test(readDraft(source))&&!(adapterName==='telegram-z'&&(pending||activeCommit))||!currentSendPolicy(event,source))return;
     if(outgoingTranslationEnabled()||config.translation?.prohibitChinese){
       event.preventDefault();event.stopImmediatePropagation();suppressedEnter=source;
       blockedSend('send-state-unavailable','无法确认网页回车发送设置，草稿已保留；请等待页面就绪或使用发送按钮');
@@ -1823,10 +2062,18 @@ for (const type of ['keypress', 'keyup']) window.addEventListener(type, event =>
     if (type === 'keyup') suppressedEnter = null;
   }
 }, true);
+function telegramSilentSendButton(button,element) {
+  const footer=element?.closest?.('.middle-column-footer');
+  return adapterName==='telegram-z'&&footer&&visible(button)&&!button.disabled&&button.getAttribute('aria-disabled')!=='true'&&button.closest('.middle-column-footer')===footer&&button.closest('.CustomSendMenu_items .MenuItem')===button&&!!button.querySelector('.icon-mute');
+}
 window.addEventListener('click', event => {
   if(inspectionOnly())return;
   if (!event.isTrusted && !approved) return;
-  const button = all(adapter?.send).find(node=>visible(node)&&within(event,node)) || (['whatsapp','whatsapp-pure'].includes(adapterName)?event.composedPath().find(node=>node?.matches?.('button, [role="button"]')&&node.closest('#main footer')&&(/^(send|发送)$/i.test(node.getAttribute('aria-label')||'')||node.querySelector('[data-icon="send"], [data-icon="wds-ic-send-filled"]'))):null) || resolveSend();
+  if(adapterName==='telegram-z'){
+    const element=composer(),silent=all('.middle-column-footer .CustomSendMenu_items .MenuItem').find(node=>within(event,node)&&telegramSilentSendButton(node,element));
+    if(silent){if(approved?.button!==silent)prepare(event,element,element,silent);return;}
+  }
+  const button = all(awaitingWhatsAppPolicy?adapters.whatsapp.send:adapter?.send).find(node=>visible(node)&&within(event,node)) || (whatsAppSendPage()?event.composedPath().find(node=>node?.matches?.('button, [role="button"]')&&node.closest('#main footer')&&(/^(send|发送)$/i.test(node.getAttribute('aria-label')||'')||node.querySelector('[data-icon="send"], [data-icon="wds-ic-send-filled"]'))):null) || resolveSend();
   if (within(event, button)) { if (!approved || approved.button !== button) prepare(event, composerForSendButton(button)); }
   else if (pending && !within(event, pending.element) && !within(event, pending.sourceElement)) {
     const localTool=event.composedPath().some(node=>node?.closest?.('[data-free-translation], [data-free-contacts], [data-free-voice-ui]')||node?.matches?.('input[type="search"], [role="searchbox"]'));
@@ -2018,7 +2265,7 @@ async function command(payload) {
       if (!(record.inputMode==='auxiliary'&&record.sourceElement===auxiliaryInput||record.stagedNative&&record.sourceElement===record.element) || record.phase !== 'translating' || activeCommit) throw new Error('两步翻译步骤已变化，请重新翻译');
       if (typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > 12000) throw new Error('译文无效或超过 12000 字符');
       commit = { draftId: record.draftId, record, text: payload.text, stageOnly: true, restoreSnapshot: record.snapshot, cancelled: false, submitted: false };
-      activeCommit = commit; record.phase = 'staging';
+      activeCommit = commit; record.phase = 'staging'; renderComposerStatus();
       const editPromise = writeDraft(record.element, payload.text, commandId); commit.editPromise = editPromise;
       await editPromise;
       if (commit.cancelled || pending !== record || stopped || generation !== record.generation || location.href !== record.href || composer() !== record.element || record.composerRevision !== composerRevision || conversationKey() !== record.conversationKey || !record.stagedNative&&readDraft(record.sourceElement) !== record.sourceSnapshot || readDraft(record.element) !== payload.text) throw new Error('翻译填入期间页面、对象或草稿已变化，未发送');
@@ -2040,9 +2287,10 @@ async function command(payload) {
       if (payload.action === 'send') {
         await new Promise(resolve => setTimeout(resolve, 0));
         if (commit.cancelled) throw new Error('本次提交已取消，草稿已保留');
+        if (awaitingWhatsAppPolicy) throw new Error('正在加载 WhatsApp 发送配置，草稿已保留，请稍后再发送');
         if (stopped || pending && pending.draftId !== record.draftId || generation !== record.generation || location.href !== record.href || !record.element.isConnected || composer() !== record.element || record.sendScope!==undefined&&record.sendScope!==textSendScope(record.element) || record.composerRevision !== composerRevision || conversationKey(record.element) !== record.conversationKey || readDraft(record.element) !== payload.text || record.sourceElement !== record.element && (!record.sourceElement?.isConnected || readDraft(record.sourceElement) !== record.sourceSnapshot)) throw new Error('页面、会话或草稿已变化，译文留在输入框中');
         if(whatsappMediaPreview(record.element))throw new Error('附件预览已打开，普通文字发送已暂停');
-        const button = resolveSend(record.element);
+        const button = record.sendButton ? telegramSilentSendButton(record.sendButton,record.element)&&record.sendButton : resolveSend(record.element);
         if (!button) throw new Error('未找到真实发送按钮，本次未发送');
         commit.submitted = true;
         approved = { button };
@@ -2068,7 +2316,13 @@ async function command(payload) {
         catch (restoreError) { error = new Error(`${error.message}；原草稿恢复失败：${restoreError.message}，请核对可见输入框`); }
       }
     }
-    if (commit?.stageOnly && pending === commit.record) invalidate('翻译填入未完成，原文已保留');
+    if (commit?.stageOnly && pending === commit.record) {
+      // Report this command's failure before any cancellation can remove the
+      // host request. A later cleanup of this draft must not touch a new one.
+      const failedDraftId = pending.draftId;
+      pending = null;
+      rememberCommit(failedDraftId, {submitted:false,cancelled:true});
+    }
     runtimeReason = error.message; result = { commandId, ok: false, ...replyContextErrorFields(error), ...(commit ? { submitted: commit.submitted, cancelled: commit.cancelled } : {}) };
   }
   if (commit) {
@@ -2088,8 +2342,34 @@ ipcRenderer.on('free:chat:staged-status', (_event, payload) => {
   if (inspectionOnly() || payload?.pageToken !== pageToken || payload.state !== 'error' || !(pending?.inputMode==='auxiliary'||pending?.stagedNative) || payload.draftId !== pending.draftId) return;
   invalidate('翻译未完成，原文已保留，请重试'); runtimeReason = '翻译未完成，原文已保留，请重试'; renderDoubleInput(); status();
 });
+ipcRenderer.on('free:chat:presentation', (_event,payload) => {
+  if(stopped||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).length!==1||typeof payload.active!=='boolean'||payload.active===presentationActive)return;
+  presentationActive=payload.active;
+  if(!presentationActive)return;
+  // Reuse the normal scan's current-context/draft checks and complete message
+  // recovery once; a queued scan must not repeat this full read immediately.
+  // Background receiving, translation and validation never pause.
+  clearTimeout(scanTimer);scan();renderDoubleInput();updateDoubleInputHeight();
+});
+ipcRenderer.on('free:chat:resume', (_event, payload) => {
+  if(stopped||!payload||Object.keys(payload).length!==2||(payload.pageToken!==pageToken&&payload.pageToken!==resumePageToken)||payload.challenge===resumeChallenge||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;
+  resumePageToken=payload.pageToken;resumeChallenge=payload.challenge;
+  if(whatsAppSendPage())awaitingWhatsAppPolicy=true;
+  invalidate('网页导航已取消，旧的发送确认已失效');generation++;incomingGeneration++;clearMessages();
+  pageToken=crypto.randomUUID();unreadSignature='';telegramArrivalSignature='';lastPageState='';pairingObservation=null;
+  send('free:chat:ready',{pageToken,historyBoundary,resumeChallenge:payload.challenge});
+  refreshContext();send('free:chat:context',context);
+});
 ipcRenderer.on('free:chat:config', (_event, payload) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  if(whatsAppDocument||awaitingWhatsAppPolicy){
+    if(payload.pageToken&&payload.pageToken!==pageToken)return;
+    if(!payload.platform||(['whatsapp','whatsapp-pure'].includes(payload.platform)&&typeof payload.translation?.prohibitChinese!=='boolean')){
+      awaitingWhatsAppPolicy=true;
+      return;
+    }
+    awaitingWhatsAppPolicy=false;
+  }
   // App language changes take effect after restart. Later config messages cannot
   // relabel existing or newly rendered bubbles in this page.
   if (guestButtonLocale === null) guestButtonLocale = ['en-US','vi'].includes(payload.settings?.locale) ? payload.settings.locale : 'zh-CN';
@@ -2119,7 +2399,7 @@ ipcRenderer.on('free:chat:config', (_event, payload) => {
   scheduleScan(); scheduleTelegramArrivals(); status();
 });
 function mutationNeedsScan(record) {
-  const owned = node => (node.nodeType === 1 ? node : node.parentElement)?.closest?.('[data-free-translation], [data-free-draft-controls]');
+  const owned = node => (node.nodeType === 1 ? node : node.parentElement)?.closest?.('[data-free-translation], [data-free-draft-controls], [data-free-composer-status]');
   if (owned(record.target)) return false;
   // Inserting/removing our UI targets the native parent, not the authored node.
   // Inspect both sides of childList so translations do not schedule themselves.
@@ -2144,7 +2424,12 @@ function mutationNeedsScan(record) {
 function start() {
   const observer = new MutationObserver(records => {
     if (!records.some(mutationNeedsScan)) return;
-    checkPending(); scheduleMutationScan(records);
+    // Chromium can deliver editor mutations before the trusted input event.
+    // Let that event update an editable, already-staged native draft first;
+    // the scheduled scan still validates script-only edits, and every send
+    // gesture/command retains its synchronous identity and draft checks.
+    if (!(pending?.stagedNative && pending.phase === 'staged')) checkPending();
+    scheduleMutationScan(records);
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id', 'data-peer-id', 'data-chat-id', 'data-free-conversation', 'data-free-conversation-type', 'aria-selected', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'] });
   // Limited fallback for value assignments and URL changes that emit no DOM/input event.
@@ -2157,7 +2442,7 @@ function start() {
   window.addEventListener('flyme:telegram-context-ready',scheduleScan);
   window.addEventListener('flyme:telegram-context-ready',scheduleTelegramArrivals);
   window.addEventListener('flyme:telegram-arrival',scheduleTelegramArrivals);
-  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();messageReplyRequest=null; stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(telegramArrivalTimer);telegramArrivalTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
+  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();messageReplyRequest=null;clearComposerStatus(); stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(telegramArrivalTimer);telegramArrivalTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
   scheduleScan();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true }); else start();

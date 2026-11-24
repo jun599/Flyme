@@ -72,7 +72,11 @@ Var Transaction
     FileReadUTF16LE $ErrorHandle $HelperError
     FileClose $ErrorHandle
   MessageBox MB_OK|MB_ICONSTOP "${PREFIX}$\r$\n$HelperError" /SD IDOK
-  SetErrorLevel 1
+  ${If} $HelperExit == 23
+    SetErrorLevel 23
+  ${Else}
+    SetErrorLevel 1
+  ${EndIf}
   Quit
 !macroend
 
@@ -85,6 +89,16 @@ Section "安装"
     MessageBox MB_OK|MB_ICONSTOP "已有其他目录的当前用户安装：$OwnedLocation。请先使用该目录的卸载程序；本次不会覆盖其登记或数据。" /SD IDOK
     SetErrorLevel 1
     Quit
+  ${EndIf}
+  ; Released restart updaters launch this setup with /S and keep FLYME_UPDATE_PLAN.
+  ; Give the user a visible installation status while the old window is closed.
+  ReadEnvStr $0 "FLYME_UPDATE_PLAN"
+  ${If} ${Silent}
+  ${AndIf} $0 != ""
+    Banner::show /set 76 "正在安装 Flyme ${PRODUCT_VERSION}，完成后会自动打开。" /set 1030 "如果重新打开了旧版，请退出旧版和托盘。" "Flyme 正在更新"
+    Banner::getWindow
+    Pop $0
+    ShowWindow $0 ${SW_SHOWNOACTIVATE}
   ${EndIf}
   InitPluginsDir
   !insertmacro PayloadFiles "$PLUGINSDIR\payload"
@@ -143,6 +157,11 @@ Section "安装"
     ${EndIf}
     !insertmacro HelperFailure "安装登记失败，且未能完整恢复；请保留事务备份并检查错误。"
   install_done:
+    ReadEnvStr $0 "FLYME_UPDATE_PLAN"
+    ${If} ${Silent}
+    ${AndIf} $0 != ""
+      Banner::destroy
+    ${EndIf}
 SectionEnd
 
 Section "Uninstall"

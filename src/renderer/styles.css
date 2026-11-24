@@ -32,7 +32,6 @@ html:not([lang="zh-CN"]) .original-radio-options{gap:8px 12px;min-width:0}html:n
 .account-item.account-running-current{background:#acdcca;border-color:#2c9d78;color:#174e3b}
 .account-item.account-not-running{background:#f0f2f4;border-color:#d3dae2;color:#4f5b66}
 .account-item.account-not-running.active{border-color:var(--primary-dark);box-shadow:inset 0 -2px var(--primary)}
-.account-item.account-message-paused{box-shadow:inset 0 -2px #b7791f}
 
 /* Keep small Chinese controls readable as the workspace narrows. The query
    follows the available toolbar width, including sidebar and AI panels. */
@@ -50,16 +49,16 @@ html:not([lang="zh-CN"]) .original-radio-options{gap:8px 12px;min-width:0}html:n
 dialog:has(.message-jobs){width:min(1040px,calc(100vw - 40px));max-width:1040px}
 .message-jobs{padding:18px;max-height:calc(100vh - 160px);overflow:auto}
 .message-jobs form>label,.message-job-fields>label,#job-message-list>label{display:flex;flex-direction:column;gap:6px;margin:10px 0}
-.message-jobs input:not([type=checkbox]),.message-jobs textarea,.message-jobs select{padding:8px;border:1px solid var(--border,#dce3e7);border-radius:3px;min-width:0;background:var(--card,#fff);color:inherit}
+.message-jobs input:not([type=checkbox]),.message-jobs textarea,.message-jobs select{padding:8px;border:1px solid var(--line);border-radius:3px;min-width:0;background:var(--surface);color:var(--text)}
 .message-jobs textarea{resize:vertical}
 .message-job-targets{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}
-.message-job-targets fieldset{min-width:0;border:1px solid var(--border,#dce3e7);padding:8px}
+.message-job-targets fieldset{min-width:0;border:1px solid var(--line);padding:8px}
 .message-job-targets [data-target-kind]{max-height:180px;overflow:auto}
 .message-job-targets [data-target-kind]>label{display:block;padding:3px}
 .message-job-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 14px}
-.message-job-record{border-bottom:1px solid var(--border,#dce3e7);padding:14px 0}
+.message-job-record{border-bottom:1px solid var(--line);padding:14px 0}
 .message-job-actions{display:flex;gap:8px;margin:8px 0}
-.message-job-actions button{padding:5px 12px;border:1px solid var(--border,#dce3e7);background:var(--card,#fff);color:inherit;border-radius:3px;cursor:pointer}
+.message-job-actions button{padding:5px 12px;border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:3px;cursor:pointer}
 .message-job-actions button:disabled{cursor:not-allowed}
 .message-jobs[data-kind=broadcast] [data-cron-field]{display:none}
 .message-job-media{min-width:0;margin:14px 0;padding:10px;border:1px dashed var(--line);transition:border-color .12s,background-color .12s}
@@ -91,3 +90,10 @@ dialog:has(.message-jobs){width:min(1040px,calc(100vw - 40px));max-width:1040px}
 .voice-service{border-top:1px solid var(--line);margin-top:22px;padding-top:4px}.voice-service-heading{border-top:0}.voice-service h3{font-size:14px;font-weight:600}.voice-service>.form-note{margin:8px 0 14px;line-height:1.8}.voice-service .form-grid[hidden]{display:none}.voice-service .test-failed{color:var(--danger,#b54735)}
 
 .microphone-permissions{grid-column:1/-1;border-top:1px solid var(--line);padding-top:14px;min-width:0}.microphone-permissions summary{cursor:pointer;font-weight:600;padding:8px 0}.microphone-permissions p{overflow-wrap:anywhere}.microphone-permissions .button-row{flex-wrap:wrap;gap:8px}.microphone-permissions .form-note{line-height:1.7}
+.settings-columns.settings-footer{align-items:stretch}.settings-footer .data-location{flex-wrap:wrap}.settings-footer .data-location code{min-width:0;overflow-wrap:anywhere}
+
+.settings-footer #local-data-card{grid-column:1/-1}
+
+.native-account .browser-statusbar [data-navigate],
+.native-account [data-fill-ai],
+.native-account [data-fill-reply]{display:none}

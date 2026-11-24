@@ -4,6 +4,7 @@ const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const {renameFileSync}=require('./atomic-file.cjs');
 const {AtomicWriter}=require('./atomic-writer.cjs');
+const {validMarker,PROFILE_PLATFORMS}=require('./profile-continuity.cjs');
 const {EMOTIONS}=require('./smart-reply.cjs');
 const {readJSONResponse,completionText}=require('./service-response.cjs');
 const {isGeminiEndpoint,apiProvider,inferProfile}=require('./service-config.js');
@@ -20,7 +21,7 @@ const USER_AGENTS = Object.freeze({
 const PLATFORMS = [
   ['whatsapp-pure','WhatsApp纯净版','https://web.whatsapp.com/','#25d366','W'],
   ['whatsapp','WhatsApp','https://web.whatsapp.com/','#25d366','W'],
-  ['telegram-z','Telegram Z','https://web.telegram.org/z','#29a9eb','T'],
+  ['telegram-z','Telegram A（原 Z）','https://web.telegram.org/a/','#29a9eb','T'],
   ['telegram-k','Telegram K','https://web.telegram.org/k','#29a9eb','T'],
   ['line-business','LINE Business','https://manager.line.biz/','#06c755','L'],
   ['messenger','Messenger','https://www.messenger.com/login/','#5682ff','M'],
@@ -41,13 +42,13 @@ const PLATFORMS = [
   ['demo','离线演示','free-demo://chat','#47beb9','▶']
 ].map(([id,name,url,color,mark]) => ({id,name,url,color,mark}));
 PLATFORMS.find(platform=>platform.id==='custom').userAgent=USER_AGENTS.firefox;
-PLATFORMS.splice(2,0,{id:'signal',name:'Signal',url:'',color:'#3a76f0',mark:'S',available:false,reason:'原生应用与桥接尚未实现；本版本不加载原生组件'});
+PLATFORMS.splice(2,0,{id:'signal',name:'Signal',kind:'native',url:'',color:'#3a76f0',mark:'S',available:false,reason:'Signal 子客户端尚未完成构建验证'});
 PLATFORMS.splice(5,0,{id:'line',name:'LINE',url:'',color:'#06c755',mark:'L',available:false,reason:'原版依赖扩展；本版本不加载原扩展，暂无独立适配'});
 const DEFAULT_SETTINGS = {
   theme:'light', locale:'zh-CN', layout:'horizontal', closeToTray:false, spellcheck:false,
   clientShowType:1, clientCloseType:1, legacyCloseToTray:false,
   historyTranslation:true, doubleInput:false, confirmSend:true, removeEndpoint:true,
-  startMinimized:false, autoLaunch:false, hardwareAcceleration:true, messageSound:true, messageNotice:'background', helperStyle:'panel',
+  startMinimized:false, autoLaunch:false, hardwareAcceleration:true, helperStyle:'panel',
   pauseTransFromSelf:true, tgChinese:false, wsArchive:true, audioModel:'',
   translation:{provider:'google',endpoint:'',model:'',prompt:''},
   translationTool:{from:'auto',to:'zh'},
@@ -56,7 +57,7 @@ const DEFAULT_SETTINGS = {
 };
 const TRANSLATION_PROVIDERS=['default','google','openai','gemini','libretranslate'];
 const TRANSLATION_FIELDS=['incoming','outgoing','prohibitChinese','from','to','outgoingTo','provider','model','group'];
-const BOOLEAN_SETTINGS=['closeToTray','spellcheck','historyTranslation','doubleInput','confirmSend','removeEndpoint','startMinimized','autoLaunch','hardwareAcceleration','messageSound','pauseTransFromSelf','tgChinese','wsArchive'];
+const BOOLEAN_SETTINGS=['closeToTray','spellcheck','historyTranslation','doubleInput','confirmSend','removeEndpoint','startMinimized','autoLaunch','hardwareAcceleration','pauseTransFromSelf','tgChinese','wsArchive'];
 function record(value,name) {
   if (!value || typeof value!=='object' || Array.isArray(value)) throw new Error(`${name}格式无效`);
   return value;
@@ -182,8 +183,8 @@ function platformId(value,allowAll=false) {
   if (!PLATFORMS.some(p=>p.id===value)) throw new Error('请选择有效平台');
   return value;
 }
-function assertAccountPlatformAvailable(account) {
-  const platform=PLATFORMS.find(p=>p.id===account?.platform);
+function assertAccountPlatformAvailable(account,platforms=PLATFORMS) {
+  const platform=platforms.find(p=>p.id===account?.platform);
   if (!platform) throw new Error('请选择有效平台');
   if (platform.available===false) throw Object.assign(new Error(`${platform.name} 暂不可用：${platform.reason}`),{code:'PLATFORM_UNAVAILABLE'});
   return platform;
@@ -228,13 +229,16 @@ function resolveVoiceService(voice,translation,{requireReady=false,requireModel=
 function settingsConfig(input={},previous=DEFAULT_SETTINGS,encode=String,stored=false) {
   record(input,'设置');
   const result=structuredClone(previous);
+  // Retired Flyme notifications: platform pages own their sounds and notices.
+  delete result.messageSound;
+  delete result.messageNotice;
   if(input.translationTool!==undefined){
     const value=record(input.translationTool,'翻译工具语言'),old=result.translationTool;
     result.translationTool={from:language(value.from??old.from,true),to:language(value.to??old.to)};
   }
   if(input.audioModel!==undefined)result.audioModel=text(input.audioModel,'语音转写模型',200);
   for (const key of BOOLEAN_SETTINGS) if (input[key]!==undefined) result[key]=boolean(input[key],key);
-  for (const [key,values] of Object.entries({theme:['light','dark','system'],locale:['zh-CN','en-US','vi'],layout:['horizontal','vertical'],messageNotice:['off','always','background'],helperStyle:['panel','page']})) if (input[key]!==undefined) result[key]=choice(input[key],values,key);
+  for (const [key,values] of Object.entries({theme:['light','dark','system'],locale:['zh-CN','en-US','vi'],layout:['horizontal','vertical'],helperStyle:['panel','page']})) if (input[key]!==undefined) result[key]=choice(input[key],values,key);
   // Old reconstruction profiles always showed both taskbar and tray. Their
   // hide-to-tray close action is retained explicitly, not labelled as Free's
   // distinct "minimize" action. Reading an old profile never rewrites it.
@@ -332,7 +336,8 @@ function replaceOrder(all,subset,ordered) {
   return all.map(item=>subset.includes(item)?ordered[index++]:item);
 }
 class Store {
-  constructor(file, encode=String) {
+  constructor(file, encode=String, {platforms=PLATFORMS}={}) {
+    this.platforms=platforms;
     this.file=file; this.encode=encode; this.state=blankState();this.stateSha256=null;this.navigationFile=file+'.navigation.json';
     this.navigationQueue=Promise.resolve();this.navigationPending=new Set();this.navigationClosing=false;this.navigationCloseTask=null;
     this.navigationWriter=new AtomicWriter(path.dirname(path.resolve(file)));
@@ -410,16 +415,18 @@ class Store {
     const temporary=this.navigationFile+'.tmp';fs.writeFileSync(temporary,JSON.stringify(value,null,2),'utf8');renameFileSync(temporary,this.navigationFile);
     this.state=next;return this.public();
   }
-  async selectNavigationAsync(action,input) {
+  async selectNavigationAsync(action,input,beforeSelect) {
     if(this.navigationClosing)throw Object.assign(new Error('程序正在退出，无法继续切换账号'),{code:'NAVIGATION_CLOSED'});
     record(input,'状态操作');
     if(!['selectAccount','selectPlatform'].includes(action))throw new Error('导航操作无效');
     const queued=action==='selectAccount'?{id:input.id}:{platform:input.platform};
     const task=this.navigationQueue.then(async()=>{
       const previous=this.state,baseStateSha256=this.stateSha256,next=this.navigationState(action,queued);
+      const current=()=>{if(this.state!==previous||this.stateSha256!==baseStateSha256)throw Object.assign(new Error('本地配置已变化，本次导航未保存，请重试'),{code:'NAVIGATION_STATE_CHANGED'});};
+      // Reserve the click's place before waiting for a native window to hide.
+      if(beforeSelect){await beforeSelect();current();}
       if(next.selectedId===previous.selectedId&&next.currentPlatform===previous.currentPlatform&&JSON.stringify(next.currentByPlatform)===JSON.stringify(previous.currentByPlatform))return this.public();
       if(!baseStateSha256)return this.commit(next);
-      const current=()=>{if(this.state!==previous||this.stateSha256!==baseStateSha256)throw Object.assign(new Error('本地配置已变化，本次导航未保存，请重试'),{code:'NAVIGATION_STATE_CHANGED'});};
       const value={version:1,baseStateSha256,selectedId:next.selectedId,currentPlatform:next.currentPlatform,currentByPlatform:next.currentByPlatform};
       await this.navigationWriter.replace(path.resolve(this.navigationFile),JSON.stringify(value,null,2),{primaryFile:path.resolve(this.file)});current();
       this.state=next;return this.public();
@@ -465,6 +472,7 @@ class Store {
     const {aiHistory:_aiHistory,telegramLocalizationIntent:_telegramLocalizationIntent,_storeCommitId:_storeCommitId,...visible}=this.state;
     const result=structuredClone(visible);
     for (const account of result.accounts) {
+      delete account.profileMarker;
       account.proxy.hasPassword=!!account.proxy.passwordEncrypted;
       delete account.proxy.passwordEncrypted;
     }
@@ -472,7 +480,7 @@ class Store {
       config.hasApiKey=!!config.apiKeyEncrypted;
       delete config.apiKeyEncrypted;
     }
-    return {...result,platforms:PLATFORMS,userAgents:USER_AGENTS};
+    return {...result,platforms:this.platforms,userAgents:USER_AGENTS};
   }
   getTelegramLocalizationIntent() {
     if(!this.state.telegramLocalizationIntent&&this.state.settings.tgChinese) {
@@ -492,14 +500,25 @@ class Store {
     this.commit(next);
     return {id:intent.id,revision:intent.revision,bootstrap:true};
   }
+  rememberProfileMarker(id,value) {
+    const next=structuredClone(this.state),account=accountIn(next,id);
+    if(!PROFILE_PLATFORMS.has(account.platform)||!validMarker(value))throw new Error('账号浏览器资料标记无效');
+    if(account.profileMarker){
+      if(account.profileMarker!==value)throw new Error('账号浏览器资料标记已变更');
+      return;
+    }
+    account.profileMarker=value;this.commit(next);
+  }
   saveAccount(input) {
     record(input,'账号设置');
     const next=structuredClone(this.state);
     const previous=input.id ? next.accounts.find(a=>a.id===input.id) : null;
     if (input.id && !previous) throw new Error('账号不存在');
     if (!previous && next.accounts.length>=200) throw new Error('本地账号上限为 200');
-    const platform=assertAccountPlatformAvailable({platform:input.platform??previous?.platform});
+    const platform=assertAccountPlatformAvailable({platform:input.platform??previous?.platform},this.platforms);
     if (previous&&previous.platform!==platform.id) throw new Error('现有账号不能更换平台，请新增独立账号');
+    if(platform.kind==='native'&&input.url!==undefined&&input.url!=='')throw new Error('原生 Signal 账号不使用网页网址');
+    if(platform.kind==='native'&&input.userAgent!==undefined&&input.userAgent!=='')throw new Error('原生 Signal 账号不支持网页 UA 设置');
     if (!previous&&next.accounts.filter(a=>a.platform===platform.id).length>=100) throw new Error('单个平台账号上限为 100');
     const groupId=input.groupId??previous?.groupId??'default';
     groupIn(next,groupId,platform.id);
@@ -507,13 +526,15 @@ class Store {
     if (typeof color!=='string'||!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('账号颜色格式无效');
     const account={id:previous?.id??randomUUID(),platform:platform.id,
       name:text(input.name??previous?.name??platform.name,'账号名称',80,true),
-      url:platform.id==='demo'?'free-demo://chat':(platform.id==='custom'?customWebURL:webURL)(input.url??previous?.url??platform.url),groupId,
+      url:platform.kind==='native'?'':platform.id==='demo'?'free-demo://chat':(platform.id==='custom'?customWebURL:webURL)(input.url??previous?.url??platform.url),groupId,
       userAgent:userAgent(Object.hasOwn(input,'userAgent')?input.userAgent:previous?.userAgent??''),
       color,muted:boolean(input.muted??previous?.muted??false,'账号静音'),isOff:boolean(input.isOff??previous?.isOff??false,'会话关闭状态'),zoomLevel:accountZoom(input.zoomLevel??previous?.zoomLevel??100),
       translation:translationConfig({...(!previous?{incoming:true,outgoing:true,prohibitChinese:true}:previous.translation),...input.translation}),
       chatSettings:previous?.chatSettings??{},
       chatSelectors:chatSelectors(input.chatSelectors??previous?.chatSelectors),
       proxy:proxyConfig(input.proxy??previous?.proxy,previous?.proxy,this.encode)};
+    if(previous?.profileMarker)account.profileMarker=previous.profileMarker;
+    if(platform.kind==='native'&&account.proxy.enabled)throw new Error('Signal 子客户端暂不支持账号代理，请先关闭该账号的代理设置');
     if (previous) next.accounts[next.accounts.indexOf(previous)]=account;
     else {
       next.accounts.push(account);synchronizeOrders(next);
@@ -584,7 +605,7 @@ class Store {
       accountIn(next,input.id).zoomLevel=accountZoom(input.zoomLevel);
     } else if (['resumeAccount','openAccount'].includes(action)) {
       const account=accountIn(next,input.id);
-      assertAccountPlatformAvailable(account);
+      assertAccountPlatformAvailable(account,this.platforms);
       account.isOff=false;next.selectedId=input.id;
     } else if (action==='deleteAccount'||action==='deleteAccounts') {
       const ids=action==='deleteAccount'?[input.id]:input.ids;
@@ -711,7 +732,8 @@ class Store {
       if (typeof color!=='string'||!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('配置账号颜色无效');
       const groupId=next.groups.some(g=>g.id===a.groupId)?a.groupId:'default';
       groupIn(next,groupId,platform.id);
-      return {id:validId(a.id),platform:platform.id,name:text(a.name,'账号名称',80,true),url:platform.id==='demo'?'free-demo://chat':platform.available===false?'':webURL(a.url),userAgent:userAgent(a.userAgent===undefined?'':a.userAgent),color,groupId,muted:boolean(a.muted??false,'账号静音'),isOff:boolean(a.isOff??false,'会话关闭状态'),zoomLevel:accountZoom(a.zoomLevel??100),translation:translationConfig(a.translation),chatSelectors:chatSelectors(a.chatSelectors),chatSettings:chatSettings(a.chatSettings),proxy};
+      if(Object.hasOwn(a,'profileMarker')&&(!PROFILE_PLATFORMS.has(platform.id)||!validMarker(a.profileMarker)))throw new Error('配置账号浏览器资料标记无效');
+      return {id:validId(a.id),platform:platform.id,...(a.profileMarker?{profileMarker:a.profileMarker}:{}),name:text(a.name,'账号名称',80,true),url:platform.id==='demo'?'free-demo://chat':platform.kind==='native'||platform.available===false?'':webURL(a.url),userAgent:userAgent(a.userAgent===undefined?'':a.userAgent),color,groupId,muted:boolean(a.muted??false,'账号静音'),isOff:boolean(a.isOff??false,'会话关闭状态'),zoomLevel:accountZoom(a.zoomLevel??100),translation:translationConfig(a.translation),chatSelectors:chatSelectors(a.chatSelectors),chatSettings:chatSettings(a.chatSettings),proxy};
     });
     next.quickReplies=input.quickReplies.map(q=>({id:validId(q.id),title:text(q.title,'标题',100,true),text:text(q.text,'内容',20000,true),group:text(q.group??'常用','分类',60,true)}));
     next.settings=settingsConfig(input.settings??{},DEFAULT_SETTINGS,this.encode,true);

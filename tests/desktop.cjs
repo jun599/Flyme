@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
 const {createHash}=require('node:crypto');
+const {readSignalRuntime}=require('../src/signal-runtime.cjs');
 const root=path.resolve(__dirname,'..');
 const sourceFiles=fs.readdirSync(path.join(root,'src'),{recursive:true}).filter(file=>/\.(?:cjs|js|html|css|wav)$/i.test(file)).map(file=>'src/'+file.replace(/\\/g,'/')).sort();
 const sourceHashes=()=>Object.fromEntries(sourceFiles.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
@@ -103,7 +104,7 @@ async function main() {
   assert.equal(await page.locator('#page-workspace #toggle-translation-panel').count(),1,'独立翻译工具入口位于账号工作区');
   checks.push('移除原厂云端占位入口，保留原全局设置账号工具、Google与自定义API及独立工作区翻译入口');
   assert.equal(await page.getByTestId('platform-grid').locator('.platform-card').count(),23);
-  assert.equal(await page.getByTestId('platform-signal').getByRole('button').isDisabled(),true);
+  assert.equal(await page.getByTestId('platform-signal').getByRole('button').isDisabled(),!readSignalRuntime(root).available);
   assert.equal(await page.getByTestId('platform-line').getByRole('button').isDisabled(),true);
   await page.getByTestId('platform-search').fill('离线');
   assert.equal(await page.getByTestId('platform-grid').locator('.platform-card').count(),1);
@@ -255,19 +256,11 @@ async function main() {
   assert.equal(await page.getByTestId('reply-list').locator('img').count(),0);
   checks.push('快捷回复保存、默认分组与文本转义');
   await page.getByTestId('nav-settings').click();
-  const notificationBefore=(await page.evaluate(()=>window.free.invoke('getState'))).settings;
-  const themeDraft=notificationBefore.theme==='dark'?'light':'dark';
-  await page.locator('#setting-theme').selectOption(themeDraft);
-  await page.locator('#setting-message-notice').selectOption('off');
-  await until(async()=>(await page.evaluate(()=>window.free.invoke('getState'))).settings.messageNotice==='off');
-  assert.equal((await page.evaluate(()=>window.free.invoke('getState'))).settings.theme,notificationBefore.theme,'独立保存通知不得提交其他设置草稿');
-  assert.equal(await page.locator('#setting-theme').inputValue(),themeDraft,'通知状态刷新不得覆盖未保存主题');
-  assert.match(await page.locator('#setting-message-notice-status').innerText(),/关闭|disabled/i);
-  const notificationStored=JSON.parse(fs.readFileSync(path.join(profile,'state.json'),'utf8'));
-  assert.equal(notificationStored.settings.messageNotice,'off','通知选择后未点击保存也须持久化');
-  await page.locator('#setting-message-notice').selectOption(notificationBefore.messageNotice);
-  await until(async()=>(await page.evaluate(()=>window.free.invoke('getState'))).settings.messageNotice===notificationBefore.messageNotice);
-  checks.push('通知开关立即持久化，独立保存不提交或覆盖其他未保存设置');
+  const settingsBefore=(await page.evaluate(()=>window.free.invoke('getState'))).settings;
+  assert.equal(await page.locator('#setting-message-notice,#setting-message-sound,#system-notification-card').count(),0);
+  assert.equal(Object.hasOwn(settingsBefore,'messageNotice'),false);assert.equal(Object.hasOwn(settingsBefore,'messageSound'),false);
+  assert.equal(await page.locator('#local-data-card').count(),1);
+  checks.push('Flyme额外通知和提示音入口已退役，本地数据与平台未读独立保留');
   await page.locator('#setting-theme').selectOption('dark');
   await page.locator('#setting-translation-provider').selectOption('custom');
   await page.locator('#setting-translation-endpoint').fill(endpoint+'/v1');
@@ -280,6 +273,21 @@ async function main() {
   await page.getByTestId('save-settings').click();
   await until(()=>page.evaluate(()=>document.documentElement.dataset.theme==='dark'&&!settingsDirty));
   await page.screenshot({path:path.join(output,'settings-dark.png')});
+  const footerViewport=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  for(const theme of ['dark','light']){
+    await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
+    for(const width of [1400,850]){
+      await page.setViewportSize({width,height:950});
+      const footer=page.locator('.settings-footer');await footer.scrollIntoViewIfNeeded();
+      const card=await page.locator('#local-data-card').boundingBox(),bounds=await footer.boundingBox();
+      assert.ok(card&&bounds);assert.ok(Math.abs(card.width-bounds.width)<2,'本地数据占满设置底栏');
+      assert.equal(await page.locator('#export-config').isVisible(),true);assert.equal(await page.locator('#clear-translation-cache').isVisible(),true);
+      assert.equal(await footer.evaluate(node=>node.scrollWidth<=node.clientWidth+1),true,'窄窗口没有横向溢出');
+      await footer.screenshot({path:path.join(output,'local-data-'+theme+'-'+width+'.png')});
+    }
+  }
+  await page.setViewportSize(footerViewport);await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  checks.push('本地数据全宽显示，深浅主题与窄窗口操作正常');
   const stored=fs.readFileSync(path.join(profile,'state.json'),'utf8');assert.ok(!stored.includes('fixture-key'));
   const publicState=await page.evaluate(()=>window.free.invoke('getState'));assert.ok(publicState.settings.ai.hasApiKey);assert.equal(publicState.settings.ai.apiKeyEncrypted,undefined);
   checks.push('主题保存、Windows 密钥加密、IPC返回隐藏密钥');

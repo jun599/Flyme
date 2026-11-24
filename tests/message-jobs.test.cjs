@@ -3,6 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const {MessageJobs,normalizeTargets,distributeTargets}=require('../src/message-jobs.cjs');
 const clone=value=>structuredClone(value),flush=()=>new Promise(setImmediate);
 const deferred=()=>{let resolve,reject;const promise=new Promise((done,fail)=>{resolve=done;reject=fail;});return{promise,resolve,reject};};
+const activeScope=(manager,accountId)=>[...manager.active.values()].find(scope=>scope.accountId===accountId);
 const tgBinding=accountId=>({accountId,platform:'telegram-k',ownerId:'public-owner',ready:true});
 const createStarted=(h,input)=>{const job=h.manager.create(input);h.manager.resume(job.id);return job;};
 const input=(extra={})=>({accountId:'a',platform:'whatsapp',ownerId:'public-owner',targets:['one','two'],messageList:['Public A','Public B'],...extra});
@@ -41,7 +42,7 @@ test('账号视图失效在binding等待即可暂停，只释放本账号，不�
   const binding=deferred(),other=deferred(),h=harness({binding:id=>id==='a'?binding.promise:{accountId:id,platform:'whatsapp',ownerId:'public-owner',ready:true},execute:request=>{assert.equal(request.markPreparing(),true);return other.promise;}}),a=createStarted(h,input({targets:['one']})),b=createStarted(h,input({accountId:'b',targets:['two']}));
   t.after(()=>{binding.resolve({accountId:'a',platform:'whatsapp',ownerId:'public-owner',ready:true});other.resolve({submitted:false});h.manager.close();});
   const work=h.manager.tick();await flush();assert.equal(h.calls.length,1);assert.equal(h.calls[0].accountId,'b');
-  assert.equal(await h.manager.accountUnavailable('a'),true);await flush();assert.equal(h.manager.active.has('a'),false);assert.equal(h.manager.active.has('b'),true);assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.job(a.id).status,'paused');assert.equal(h.job(a.id).members[0].submitted,false);assert.equal(h.job(b.id).status,'waitSending');
+  assert.equal(await h.manager.accountUnavailable('a'),true);await flush();assert.equal(!!activeScope(h.manager,'a'),false);assert.equal(!!activeScope(h.manager,'b'),true);assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.job(a.id).status,'paused');assert.equal(h.job(a.id).members[0].submitted,false);assert.equal(h.job(b.id).status,'waitSending');
   const writes=h.writes.length;assert.equal(await h.manager.accountUnavailable('missing'),false);assert.equal(h.writes.length,writes);
   binding.resolve({accountId:'a',platform:'whatsapp',ownerId:'public-owner',ready:true});other.resolve({submitted:false});await work;assert.equal(h.calls.length,1);
 });
@@ -49,10 +50,10 @@ test('账号视图失效在binding等待即可暂停，只释放本账号，不�
 for(const native of ['explicit','legacy'])test('账号视图失效在'+native+'原生handoff后保留未明、已知与迟到媒体ACK，不自动重发',async t=>{
   const gate=deferred(),media=native==='explicit'?[{assetId:'public-one'},{assetId:'public-two'}]:[],h=harness({supportsMedia:true,execute:request=>{if(native==='explicit'){assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);assert.equal(request.recordMediaProgress({index:0,assetId:media[0].assetId,status:'submitted',messageId:'public-known-one'}),true);}return gate.promise;}}),job=createStarted(h,input({targets:['one'],mediaList:media}));
   t.after(()=>{gate.resolve({submitted:true});h.manager.close();});const work=h.manager.tick();await flush();
-  if(native==='legacy'){assert.equal(h.manager.active.get('a').called,true);assert.equal(h.manager.active.get('a').nativeCalled,undefined);}
+  if(native==='legacy'){assert.equal(activeScope(h.manager,'a').called,true);assert.equal(activeScope(h.manager,'a').nativeCalled,undefined);}
   await h.manager.accountUnavailable('a');await work;const state=h.job(job.id);assert.equal(state.status,'paused');assert.equal(state.reasonCode,'account-view-unavailable');assert.equal(state.members[0].status,'uncertain');assert.equal(state.members[0].submitted,null);assert.equal(state.members[0].reasonCode,'account-view-unavailable');assert.equal(h.manager.active.size,0);
   await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.manager.accountBusy('a'),true);assert.throws(()=>h.manager.resume(job.id),/未明|尚未结束/);
-  if(native==='explicit'){assert.equal(state.members[0].mediaResults[0].messageId,'public-known-one');assert.equal(h.calls[0].recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-late-two'}),true);assert.deepEqual(h.job(job.id).members[0].mediaResults.map(value=>value.messageId),['public-known-one','public-late-two']);assert.equal(h.job(job.id).members[0].status,'uncertain');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/未明|尚未结束/);}
+  if(native==='explicit'){assert.equal(state.members[0].mediaResults[0].messageId,'public-known-one');assert.equal(h.calls[0].recordMediaProgress({index:1,assetId:media[1].assetId,status:'submitted',messageId:'public-late-two'}),true);assert.deepEqual(h.job(job.id).members[0].mediaResults.map(value=>value.messageId),['public-known-one','public-late-two']);assert.equal(h.job(job.id).members[0].status,'complete');assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/未明|尚未结束/);}
   gate.resolve({submitted:true,mediaSubmitted:media.length});await flush();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'paused');assert.equal(h.job(job.id).reasonCode,'account-view-unavailable');assert.equal(h.manager.accountBusy('a'),false);await h.manager.tick();assert.equal(h.calls.length,1);
 });
 
@@ -80,10 +81,10 @@ test('账号视图失效早于旧pendingCommit解锁时，先排队的beginSubmi
 
 test('账号视图失效等待旧pendingCommit时scope已更替，不能暂停或abort后来scope',async t=>{
   const gate=deferred();let request;const h=asyncStorageHarness({execute:value=>{request=value;request.markPreparing();return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
-  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();const original=h.manager.active.get('a');h.hold=true;
-  const saving=h.manager.mutate(state=>{state.jobs[0].title='Public prior commit';}),closing=h.manager.accountUnavailable('a'),replacement={jobId:job.id,controller:new AbortController(),called:false};h.manager.active.set('a',replacement);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();const original=activeScope(h.manager,'a');h.hold=true;
+  const saving=h.manager.mutate(state=>{state.jobs[0].title='Public prior commit';}),closing=h.manager.accountUnavailable('a'),replacement={...original,controller:new AbortController(),called:false};h.manager.active.set(original.id,replacement);
   h.hold=false;h.held[0].resolve();await saving;assert.equal(await closing,false);assert.equal(replacement.controller.signal.aborted,false);assert.equal(request.signal.aborted,false);assert.equal(h.manager.find(job.id).status,'waitSending');assert.equal(h.held.length,1);
-  h.manager.active.set('a',original);gate.resolve({submitted:false});await work;
+  h.manager.active.set(original.id,original);gate.resolve({submitted:false});await work;
 });
 
 for(const alreadyHalted of [false,true])test('账号视图失效遇'+(alreadyHalted?'已有halt':'暂停持久化失败')+'仍释放原scope并上抛，保留halt/pendingState',async t=>{
@@ -124,7 +125,7 @@ test('启动只清理全确认的一次性成功历史；未来计划、暂停�
 
 test('开始与提交中保留意图和回执，最后活动释放后才清理一次性全成功任务，后续tick不重发',async()=>{
   const gate=deferred(),h=harness({execute:()=>gate.promise}),job=createStarted(h,input({targets:['one'],stepMin:0,stepMax:0}));
-  const work=h.manager.tick();await flush();assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(h.manager.active.has('a'),true);assert.equal(h.calls.length,1);
+  const work=h.manager.tick();await flush();assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(!!activeScope(h.manager,'a'),true);assert.equal(h.calls.length,1);
   gate.resolve({submitted:true});await work;assert.equal(h.job(job.id),undefined);assert.equal(h.manager.active.size,0);
   assert.ok(h.notifications.some(snapshot=>snapshot.jobs.some(value=>value.id===job.id&&value.status==='complete'&&value.members[0].submitted===true)&&snapshot.runtime.activeAccountIds.includes('a')));
   assert.deepEqual(h.notifications.at(-1).jobs,[]);assert.deepEqual(h.notifications.at(-1).runtime.activeAccountIds,[]);assert.equal(h.notifications.filter(snapshot=>snapshot.jobs.length===0).length,1,'清理commit已经通知，不再额外发同一空列表');await h.manager.tick();assert.equal(h.calls.length,1);h.manager.close();
@@ -223,13 +224,13 @@ test('一个账号原生调用挂起不拖住另一个账号后续目标的定�
   h.manager.create(input({accountId:'a',targets:['one'],stepMin:0,stepMax:0}));const second=h.manager.create(input({accountId:'b',targets:['two','three'],stepMin:0,stepMax:0}));
   for(const job of h.manager.snapshot().jobs)h.manager.resume(job.id);h.manager.start();const pending=h.manager.tick();await flush();await flush();
   const wake=[...h.timers].find(([,timer])=>timer.ms===0);assert.ok(wake,'空闲账号的下一目标应立即唤醒');h.timers.delete(wake[0]);wake[1].fn();await flush();await flush();
-  assert.equal(h.job(second.id),undefined);assert.equal(h.calls.filter(request=>request.accountId==='b').length,2);assert.equal(h.manager.active.has('a'),true);release();await pending;h.manager.close();
+  assert.equal(h.job(second.id),undefined);assert.equal(h.calls.filter(request=>request.accountId==='b').length,2);assert.equal(!!activeScope(h.manager,'a'),true);release();await pending;h.manager.close();
 });
 test('模型按原平台和字段默认，固定/去重目标与随机文本，调用者修改不能改变已保存意图',()=>{
   const h=harness({random:()=>0.9}),original=input({targets:[' one ','one','two']});const created=h.manager.create(original);original.targets.push('three');original.messageList[1]='Changed';created.members[0].text='Changed';
   const job=h.job(created.id);assert.deepEqual(job.members.map(member=>member.uid),['one','two']);assert.deepEqual(job.members.map(member=>member.text),['Public B','Public B']);assert.equal(job.stepMin,10);assert.equal(job.stepMax,20);assert.equal(job.kind,'broadcast');assert.equal(job.status,'paused');assert.equal(job.outTime,1000+40000+1800000);assert.deepEqual(job.progressUids,['one','two']);
   const cron=h.manager.create(input({kind:'cron',execTime:5000}));assert.equal(cron.sendType,'scheduled');assert.equal(cron.stepMin,5);assert.equal(cron.stepMax,15);
-  for(const patch of [{platform:'whatsapp-pure'},{platform:'telegram-z'},{targets:[]},{stepMin:5,stepMax:4},{outTime:0},{messageList:[],mediaList:[]}])assert.throws(()=>h.manager.create(input(patch)));
+  for(const patch of [{platform:'whatsapp-pure'},{platform:'custom'},{targets:[]},{stepMin:5,stepMax:4},{outTime:0},{messageList:[],mediaList:[]}])assert.throws(()=>h.manager.create(input(patch)));
   h.manager.close();
 });
 test('多实例按原尾部分片、不改输入，仅同平台ready实例；零实例及重复实例显式拒绝',()=>{
@@ -297,18 +298,18 @@ test('文字任务34/41后超时，原执行确认结束后只继续剩余目标
   const h=harness({execute:request=>request.uid===targets[34]?held.promise:{submitted:true}}),job=createStarted(h,input({targets,stepMin:1,stepMax:1}));t.after(()=>{held.resolve({submitted:true});h.manager.close();});
   for(let index=0;index<34;index++){await h.manager.tick();h.clock+=1000;}
   const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
-  assert.equal(h.job(job.id).members.filter(member=>member.status==='complete').length,34);assert.equal(h.job(job.id).members[34].status,'uncertain');assert.equal(h.job(job.id).status,'blocked');await h.manager.tick();assert.equal(h.calls.length,35);
+  assert.equal(h.job(job.id).members.filter(member=>member.status==='complete').length,34);assert.equal(h.job(job.id).members[34].status,'uncertain');assert.equal(h.job(job.id).status,'waiting');await h.manager.tick();assert.equal(h.calls.length,35);
   held.resolve({submitted:true});await flush();assert.equal(h.job(job.id).members[34].status,'complete');assert.equal(h.job(job.id).status,'waiting');
   for(let index=35;index<41;index++){h.clock+=1000;await h.manager.tick();}
   assert.deepEqual(h.calls.map(request=>request.uid),targets);assert.equal(h.job(job.id),undefined);assert.equal(h.manager.lateExecutions.size,0);
 });
 
-test('全部附件晚ACK本身不解锁；必须等原execute完整返回',async t=>{
+test('全部附件晚ACK可确认成员完成，但同目标占用保留至原execute完整返回',async t=>{
   const held=deferred(),media=[{assetId:'public-one'},{assetId:'public-two'}];let request;
   const h=harness({supportsMedia:true,execute:value=>{request=value;request.markPreparing();request.beginSubmit();return held.promise;}}),job=createStarted(h,input({mediaList:media}));t.after(()=>{held.resolve({submitted:true,mediaSubmitted:2});h.manager.close();});
   const running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
   for(let index=0;index<2;index++)request.recordMediaProgress({index,assetId:media[index].assetId,status:'submitted',messageId:'public-late-'+index});
-  await h.manager.tick();assert.equal(h.job(job.id).status,'blocked');assert.equal(h.calls.length,1);
+  await h.manager.tick();assert.equal(h.job(job.id).status,'waiting');assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.manager.memberBusy(job.id,'one'),true);assert.equal(h.manager.targetBusy('a','one'),true);assert.equal(h.calls.length,1);
   held.resolve({submitted:true,mediaSubmitted:2});await flush();assert.equal(h.job(job.id).status,'waiting');assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.calls.length,1);
 });
 
@@ -419,20 +420,19 @@ test('暂停与停止保留在途结果且禁止下一个目标；运行中不�
   let release;const h=harness({execute:()=>new Promise(resolve=>release=resolve)}),job=createStarted(h,input());const first=h.manager.tick();await flush();assert.ok(release);assert.throws(()=>h.manager.update(job.id,{targets:['wrong']}),/不可改写/);assert.throws(()=>h.manager.remove(job.id),/尚未结束/);h.manager.pause(job.id);release({submitted:true});await first;assert.equal(h.job(job.id).status,'paused');h.clock+=60000;await h.manager.tick();assert.equal(h.calls.length,1);
   h.manager.resume(job.id);const second=h.manager.tick();await flush();h.manager.stop(job.id);release({submitted:true});await second;assert.equal(h.job(job.id).status,'stopped');assert.equal(h.calls.length,2);assert.throws(()=>h.manager.resume(job.id),/已结束/);h.manager.remove(job.id);assert.equal(h.manager.snapshot().jobs.length,0);h.manager.close();
 });
-test('同账号串行、其他账号可并行；重复tick不重复提交',async()=>{
-  const releases=[];const h=harness({execute:()=>new Promise(resolve=>releases.push(resolve))});createStarted(h,input());createStarted(h,input());createStarted(h,input({accountId:'b'}));const first=h.manager.tick();await flush();assert.equal(h.calls.length,2);await h.manager.tick();assert.equal(h.calls.length,2);for(const resolve of releases)resolve({submitted:true});await first;h.manager.close();
+test('同账号同目标串行、其他账号可并行；重复tick不重复提交',async()=>{
+  const releases=[];const h=harness({execute:()=>new Promise(resolve=>releases.push(resolve))});createStarted(h,input({targets:['shared']}));createStarted(h,input({targets:['shared']}));createStarted(h,input({accountId:'b',targets:['shared']}));const first=h.manager.tick();await flush();assert.equal(h.calls.length,2);await h.manager.tick();assert.equal(h.calls.length,2);for(const resolve of releases)resolve({submitted:true});await first;h.manager.close();
 });
 
-test('同账号已到期任务每次只处理一个目标并公平轮转，不受新建任务插队',async t=>{
+test('同账号独立目标每任务每轮选一个，新旧任务都能取得下一个目标',async t=>{
   const h=harness();t.after(()=>h.manager.close());
   const first=createStarted(h,input({targets:['first-1','first-2','first-3'],stepMin:0,stepMax:0}));
   const second=createStarted(h,input({targets:['second-1','second-2','second-3'],stepMin:0,stepMax:0}));
-  await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.calls[0].jobId,second.id);
+  await h.manager.tick();assert.deepEqual(h.calls.map(request=>request.jobId),[first.id,second.id]);
   const third=createStarted(h,input({targets:['third-1','third-2','third-3'],stepMin:0,stepMax:0}));
-  await h.manager.tick();assert.equal(h.calls.length,2);assert.equal(h.calls[1].jobId,first.id);
-  for(let index=0;index<4;index++)await h.manager.tick();
-  assert.deepEqual(h.calls.map(request=>request.jobId),[second.id,first.id,second.id,third.id,first.id,second.id]);
-  assert.deepEqual(h.calls.filter(request=>request.jobId===first.id).map(request=>request.uid),['first-1','first-2']);
+  await h.manager.tick();assert.deepEqual(h.calls.slice(2).map(request=>request.jobId),[third.id,first.id,second.id]);
+  for(let index=0;index<2;index++)await h.manager.tick();
+  for(const [job,prefix]of [[first,'first'],[second,'second'],[third,'third']])assert.deepEqual(h.calls.filter(request=>request.jobId===job.id).map(request=>request.uid),[1,2,3].map(index=>prefix+'-'+index));
 });
 
 test('持续创建同账号新任务时，已有到期任务仍在有界轮次内取得下个目标',async t=>{
@@ -444,7 +444,7 @@ test('持续创建同账号新任务时，已有到期任务仍在有界轮次�
     await h.manager.tick();
   }
   assert.deepEqual(h.calls.filter(request=>request.jobId===old.id).map(request=>request.uid),['old-1','old-2','old-3']);
-  assert.deepEqual(h.calls.map(request=>request.uid),['old-1','old-2','new-0','old-3','new-1','new-2','new-3']);
+  assert.deepEqual(h.calls.map(request=>request.uid),['old-1','new-0','old-2','new-1','old-3','new-2','new-3','new-4','new-5']);
 });
 
 test('公平轮转保留每任务间隔、定时窗口和暂停停止阻塞条件',async t=>{
@@ -463,23 +463,22 @@ test('公平轮转保留每任务间隔、定时窗口和暂停停止阻塞条�
   assert.equal(h.job(paused.id).status,'paused');assert.equal(h.job(stopped.id).status,'stopped');assert.equal(h.job(blocked.id).status,'blocked');
 });
 
-test('公平队列清理被移除的任务，跨账号仍独立并行且一个账号只有一个在途',async t=>{
+test('公平队列清理被移除任务，同账号不同目标与跨账号均独立在途',async t=>{
   const gates=[],h=harness({execute:()=>{const gate=deferred();gates.push(gate);return gate.promise;}});t.after(()=>{for(const gate of gates)gate.resolve({submitted:true});h.manager.close();});
-  const removed=h.manager.create(input({targets:['removed'],stepMin:0,stepMax:0}));
-  await h.manager.tick();h.manager.remove(removed.id);
+  const removed=h.manager.create(input({targets:['removed'],stepMin:0,stepMax:0}));await h.manager.tick();h.manager.remove(removed.id);
   const a=createStarted(h,input({targets:['a-1','a-2'],stepMin:0,stepMax:0}));
-  createStarted(h,input({targets:['a-new-1','a-new-2'],stepMin:0,stepMax:0}));
+  const aNew=createStarted(h,input({targets:['a-new-1','a-new-2'],stepMin:0,stepMax:0}));
   const b=createStarted(h,input({accountId:'b',targets:['b-1','b-2'],stepMin:0,stepMax:0}));
-  const work=h.manager.tick();await flush();assert.equal(h.calls.length,2);assert.deepEqual(new Set(h.calls.map(request=>request.accountId)),new Set(['a','b']));
-  await h.manager.tick();assert.equal(h.calls.length,2);for(const gate of gates)gate.resolve({submitted:true});await work;
-  const next=h.manager.tick();await flush();
-  assert.equal(h.calls.length,4);assert.equal(h.calls.filter(request=>request.jobId===a.id).length,1);assert.equal(h.calls.filter(request=>request.jobId===b.id).length,2);
-  for(const gate of gates)gate.resolve({submitted:true});await next;
+  const first=h.manager.tick();await flush();assert.equal(h.calls.length,3);assert.deepEqual(new Set(h.calls.map(request=>request.accountId)),new Set(['a','b']));
+  const second=h.manager.tick();await flush();assert.equal(h.calls.length,6);await h.manager.tick();assert.equal(h.calls.length,6);
+  assert.equal(h.manager.runtime().pendingMembers.length,6);assert.ok(!h.manager.dispatchQueue(h.clock).order.includes(removed.id));
+  for(const job of [a,aNew,b])assert.equal(h.calls.filter(request=>request.jobId===job.id).length,2);
+  for(const gate of gates)gate.resolve({submitted:true});await Promise.all([first,second]);
 });
 
 test('重试失败成员不能在同账号其他成员仍提交时改变任务或取消当前成员',async()=>{
  const gate=deferred(),h=harness({execute:async request=>{if(request.uid==='one')return{submitted:false,code:'public-not-submitted'};request.markPreparing();await gate.promise;return{submitted:false,code:'public-not-submitted'};}}),job=createStarted(h,input({stepMin:0,stepMax:0}));let pending;
- try{await h.manager.tick();assert.equal(h.job(job.id).members[0].status,'fail');pending=h.manager.tick();await flush();assert.equal(h.calls.length,2);assert.equal(h.manager.active.has('a'),true);const before=h.manager.snapshot(),writes=h.writes.length;assert.throws(()=>h.manager.retryFailed(job.id,'one'),/当前提交尚未结束/);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);assert.equal(h.calls[1].signal.aborted,false);}
+ try{await h.manager.tick();assert.equal(h.job(job.id).members[0].status,'fail');pending=h.manager.tick();await flush();assert.equal(h.calls.length,2);assert.equal(!!activeScope(h.manager,'a'),true);const before=h.manager.snapshot(),writes=h.writes.length;assert.throws(()=>h.manager.retryFailed(job.id,'one'),/当前提交尚未结束/);assert.deepEqual(h.manager.snapshot(),before);assert.equal(h.writes.length,writes);assert.equal(h.calls[1].signal.aborted,false);}
  finally{gate.resolve();if(pending)await pending;h.manager.close();}
 });
 
@@ -541,6 +540,22 @@ test('异步恢复持久化必须耐久ACK后才重新挂调度计时器',async(
  try{h.hold=true;const failed=h.manager.pause(paused.id);h.held[0].reject(Error('public disk failure'));await assert.rejects(failed,/disk failure/);assert.equal(timers.size,0);const restoring=h.manager.retryPersistence();assert.equal(h.held.length,2);assert.equal(h.manager.halted,true);assert.equal(timers.size,0);assert.equal(h.calls,0);h.hold=false;h.held[1].resolve();await restoring;assert.equal(h.manager.halted,false);assert.ok([...timers.values()].some(timer=>timer.ms===0));assert.equal(h.saved.jobs.find(job=>job.id===paused.id).status,'paused');assert.equal(h.saved.jobs.find(job=>job.id===waiting.id).status,'waiting');assert.equal(h.calls,0);}
  finally{h.hold=false;for(const gate of h.held)gate.resolve();await h.manager.close();}
 });
+test('立即开始每日按首次计划时刻滚动，提前不发且错过多天不补发',async t=>{
+  const at=new Date(2026,9,27,10,0,0).getTime(),dayAt=days=>{const value=new Date(at);value.setDate(value.getDate()+days);return value.getTime();},h=harness({now:at}),job=createStarted(h,input({kind:'cron',sendType:'immediately',dailySend:'everyDay',targets:['one']}));t.after(()=>h.manager.close());
+  await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(job.id).status,'complete');
+  h.clock=dayAt(1)-1;await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(job.id).execTime,dayAt(1));
+  h.clock=dayAt(1);await h.manager.tick();assert.equal(h.calls.length,2);assert.notEqual(h.calls[0].attemptId,h.calls[1].attemptId);
+  h.clock=dayAt(5)+1000;await h.manager.tick();assert.equal(h.calls.length,3);assert.equal(h.job(job.id).execTime,dayAt(5));await h.manager.tick();assert.equal(h.calls.length,3);
+});
+for(const intent of ['pause','stop'])test('立即开始每日保留'+intent+'意图，恢复暂停后仍按原时刻跨日',async t=>{
+  const at=new Date(2026,9,27,10,0,0).getTime(),day=86400000,h=harness({now:at}),job=createStarted(h,input({kind:'cron',sendType:'immediately',dailySend:'everyDay',targets:['one']}));t.after(()=>h.manager.close());
+  h.manager[intent](job.id);h.clock=at+3*day+1000;await h.manager.tick();assert.equal(h.calls.length,0);assert.equal(h.job(job.id).execTime,at);assert.equal(h.job(job.id).status,intent==='pause'?'paused':'stopped');
+  if(intent==='pause'){h.manager.resume(job.id);await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(job.id).execTime,at+3*day);}
+});
+test('立即开始每日的未明发送跨日仍保留attempt，不能滚动后再次发送',async t=>{
+  const at=new Date(2026,9,27,10,0,0).getTime(),h=harness({now:at,execute:async()=>({uncertain:true})}),job=createStarted(h,input({kind:'cron',sendType:'immediately',dailySend:'everyDay',targets:['one']}));t.after(()=>h.manager.close());
+  await h.manager.tick();const attempt=h.job(job.id).members[0].attemptId;h.clock=at+3*86400000;await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(job.id).status,'blocked');assert.equal(h.job(job.id).execTime,at);assert.equal(h.job(job.id).members[0].attemptId,attempt);
+});
 test('指定日期严格执行边界、过期不补发，每日完成后下一天重新冻结待发成员',async()=>{
   const h=harness(),scheduled=createStarted(h,input({kind:'cron',sendType:'scheduled',execTime:2000,outTime:5000,targets:['one'],dailySend:'once'}));h.clock=2000;await h.manager.tick();assert.equal(h.calls.length,0);h.clock=2001;await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.job(scheduled.id),undefined);
   const expired=createStarted(h,input({kind:'cron',sendType:'scheduled',execTime:3000,outTime:5000}));h.clock=5000;await h.manager.tick();assert.equal(h.job(expired.id).status,'outTime');assert.equal(h.calls.length,1);h.manager.close();
@@ -555,7 +570,7 @@ for(const targets of [['one'],['one','two']])test('每日任务过期不滚动�
   }}),job=createStarted(h,input({kind:'cron',dailySend:'everyDay',execTime:2000,outTime:3000,targets,mediaList:media,stepMin:0,stepMax:0}));
   t.after(()=>{gate.resolve();h.manager.close();});const work=h.manager.tick();await entered.promise;
   const attempt=h.job(job.id).members[0].attemptId;h.clock=3001;await h.manager.tick();
-  assert.equal(h.job(job.id).execTime,2000);assert.equal(h.job(job.id).members[0].attemptId,attempt);assert.equal(h.job(job.id).members[0].status,'sending');
+  assert.equal(h.job(job.id).execTime,2000);assert.equal(h.job(job.id).members[0].attemptId,attempt);assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.manager.jobBusy(job.id),true);
   gate.resolve();await work;assert.equal(h.job(job.id).members[0].submitted,true);
   const completed=h.job(job.id);assert.equal(completed.members[0].attemptId,attempt);assert.equal(completed.members[0].mediaResults[0].messageId,'public-ack-before-expiry');
   await h.manager.tick();const rolled=h.job(job.id);assert.ok(rolled.execTime>h.clock);assert.equal(h.calls.length,1);assert.equal(rolled.membersRecord.length,targets.length>1?1:0);
@@ -601,12 +616,15 @@ test('真实隔离文件原子保存/重读，损坏原件不被空列表覆盖'
   const root=path.resolve(__dirname,'../output/tests');fs.mkdirSync(root,{recursive:true});const directory=fs.mkdtempSync(path.join(root,'message-jobs-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));const file=path.join(directory,'jobs.json'),manager=new MessageJobs({file});const job=await manager.create(input());await manager.close();const restored=new MessageJobs({file});assert.equal(restored.snapshot().jobs[0].id,job.id);await restored.close();fs.writeFileSync(file,'{broken');assert.throws(()=>new MessageJobs({file}),/损坏/);assert.equal(fs.readFileSync(file,'utf8'),'{broken');
 });
 
-test('原执行超时仍pending时锁住同账号并拒绝人工改写，settled未知后其他任务继续',async t=>{
-  const held=deferred(),h=harness({execute:request=>request.uid==='first'?held.promise:{submitted:true}});t.after(()=>{held.resolve({uncertain:true});h.manager.close();});
+test('原执行超时仍pending只锁同目标，其他群继续；settled未知允许同目标明确后继任务',async t=>{
+  const held=deferred(),h=harness({execute:request=>request.uid==='first'&&h.calls.filter(value=>value.uid==='first').length===1?held.promise:{submitted:true}});t.after(()=>{held.resolve({uncertain:true});h.manager.close();});
   const first=createStarted(h,input({targets:['first'],stepMin:0,stepMax:0})),running=h.manager.tick();await flush();fireExecutionTimeout(h);await running;
-  const later=createStarted(h,input({targets:['later'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.manager.active.size,0);assert.equal(h.manager.accountBusy('a'),true);assert.equal(h.manager.lateExecutions.size,1);
-  const snapshot=h.manager.snapshot();assert.throws(()=>h.manager.resolveUncertain(first.id,'first','not-submitted'));assert.throws(()=>h.manager.remove(first.id));assert.throws(()=>h.manager.remove(later.id));assert.throws(()=>h.manager.retryFailed(first.id,'first'));assert.deepEqual(h.manager.snapshot(),snapshot);
-  held.resolve({uncertain:true});await flush();assert.equal(h.manager.accountBusy('a'),false);assert.equal(h.job(first.id).members[0].status,'uncertain');await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['first','later']);assert.equal(h.job(later.id),undefined);assert.equal(h.job(first.id).members[0].status,'uncertain');
+  const later=createStarted(h,input({targets:['first'],stepMin:0,stepMax:0})),other=createStarted(h,input({targets:['other'],stepMin:0,stepMax:0}));
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['first','other']);assert.equal(h.job(other.id),undefined);assert.equal(h.manager.lateExecutions.size,1);
+  assert.equal(h.manager.jobBusy(first.id),true);assert.equal(h.manager.memberBusy(first.id,'first'),true);assert.equal(h.manager.targetBusy('a','first'),true);assert.equal(h.manager.jobBusy(later.id),false);
+  const snapshot=h.manager.snapshot();assert.throws(()=>h.manager.resolveUncertain(first.id,'first','not-submitted'));assert.throws(()=>h.manager.remove(first.id));assert.throws(()=>h.manager.retryFailed(first.id,'first'));assert.deepEqual(h.manager.snapshot(),snapshot);
+  held.resolve({uncertain:true});await flush();assert.equal(h.manager.accountBusy('a'),false);assert.equal(h.job(first.id).members[0].status,'uncertain');
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['first','other','first']);assert.equal(h.job(later.id),undefined);assert.equal(h.job(first.id).members[0].status,'uncertain');
 });
 
 test('多实例任务一次持久化且默认暂停，任一输入无效不得留部分任务',()=>{
@@ -622,18 +640,18 @@ test('可信preparing阶段pause/stop只在持久成功后abort，零native且�
     const gate=deferred();let native=0;
     const h=harness({binding:tgBinding,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.markPreparing(),false);await gate.promise;if(!request.beginSubmit())return{submitted:false,state:'not-submitted'};native++;return{submitted:true};}});
     const job=createStarted(h,input({platform:'telegram-k',targets:['menu_456']})),work=h.manager.tick();await flush();
-    assert.equal(h.manager.active.get('a').phase,'preparing');assert.equal(h.calls[0].signal.aborted,false);
+    assert.equal(activeScope(h.manager,'a').phase,'preparing');assert.equal(h.calls[0].signal.aborted,false);
     h.manager[action](job.id);assert.equal(h.saved.jobs[0].status,action==='pause'?'paused':'stopped');assert.equal(h.calls[0].signal.aborted,true);await work;
     const member=h.job(job.id).members[0];assert.equal(member.status,'waiting');assert.equal(member.submitted,false);assert.equal(member.reasonCode,'cancelled-before-submit');assert.deepEqual(h.job(job.id).progressUids,['menu_456']);assert.equal(native,0);
     const saved=clone(h.saved);gate.resolve();await flush();assert.equal(native,0);assert.deepEqual(h.saved,saved);assert.equal(h.calls[0].beginSubmit(),false);await h.manager.tick();assert.equal(h.calls.length,1);h.manager.close();
   }
 });
 
-test('preparing暂停后待原执行settled才可resume，新attempt拒绝旧预检晚回执',async()=>{
+test('preparing暂停后可先resume，但原目标settled前不重入且新attempt拒绝旧回调',async()=>{
   const gates=[];let native=0;
   const h=harness({binding:tgBinding,execute:request=>{assert.equal(request.markPreparing(),true);const gate=deferred();gates.push(gate);return gate.promise;}});
   const job=createStarted(h,input({platform:'telegram-k',targets:['menu_456'],stepMin:0,stepMax:0})),first=h.manager.tick();await flush();const old=h.calls[0];h.manager.pause(job.id);await first;
-  assert.equal(h.manager.accountBusy('a'),true);assert.throws(()=>h.manager.resume(job.id),/尚未结束/);assert.deepEqual(h.manager.snapshot().runtime.pendingJobIds,[job.id]);assert.equal(old.beginSubmit(),false);gates[0].resolve({submitted:false,code:'cancelled-before-submit'});await flush();assert.equal(h.manager.accountBusy('a'),false);
+  assert.equal(h.manager.accountBusy('a'),true);h.manager.resume(job.id);await h.manager.tick();assert.equal(h.calls.length,1);assert.deepEqual(h.manager.snapshot().runtime.pendingJobIds,[job.id]);assert.equal(old.beginSubmit(),false);gates[0].resolve({submitted:false,code:'cancelled-before-submit'});await flush();assert.equal(h.manager.accountBusy('a'),false);
   h.manager.resume(job.id);const second=h.manager.tick();await flush();const current=h.calls[1];assert.notEqual(current.attemptId,old.attemptId);assert.equal(h.job(job.id).members[0].attemptId,current.attemptId);
   assert.equal(old.markPreparing(),false);assert.equal(old.beginSubmit(),false);assert.equal(h.job(job.id).members[0].status,'sending');assert.equal(h.job(job.id).members[0].attemptId,current.attemptId);
   if(current.beginSubmit())native++;assert.equal(native,1);const deadline=executionTimer(h)[0];assert.equal(current.beginSubmit(),true);assert.equal(executionTimer(h)[0],deadline);gates[1].resolve({submitted:true});await second;
@@ -643,7 +661,7 @@ test('preparing暂停后待原执行settled才可resume，新attempt拒绝旧预
 test('markPreparing只允许execute同步入口一次，未声明阶段的legacy保持可能已原生',async()=>{
   let request;const gate=deferred();
   const h=harness({execute:value=>{request=value;assert.equal(request.beginSubmit(),false);return gate.promise;}}),job=createStarted(h,input({targets:['one']})),work=h.manager.tick();await flush();
-  assert.equal(request.markPreparing(),false);assert.equal(request.beginSubmit(),false);assert.equal(h.manager.active.get('a').called,true);
+  assert.equal(request.markPreparing(),false);assert.equal(request.beginSubmit(),false);assert.equal(activeScope(h.manager,'a').called,true);
   h.manager.pause(job.id);assert.equal(request.signal.aborted,false);h.manager.close();await work;assert.equal(h.saved.jobs[0].members[0].status,'uncertain');gate.resolve({submitted:true});await flush();assert.equal(h.saved.jobs[0].members[0].status,'uncertain');
 });
 
@@ -652,7 +670,7 @@ test('beginSubmit同步核当前attempt和任务状态；native开始后pause/st
     const gate=deferred();let native=0;
     const h=harness({binding:tgBinding,execute:async request=>{assert.equal(request.markPreparing(),true);assert.equal(request.beginSubmit(),true);native++;const deadline=executionTimer(h)[0];assert.equal(request.beginSubmit(),true);assert.equal(executionTimer(h)[0],deadline);return gate.promise;}});
     const job=createStarted(h,input({platform:'telegram-k',targets:['menu_456']})),work=h.manager.tick();await flush();h.manager[action](job.id);
-    assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.manager.active.has('a'),true);await h.manager.tick();assert.equal(native,1);
+    assert.equal(h.calls[0].signal.aborted,false);assert.equal(!!activeScope(h.manager,'a'),true);await h.manager.tick();assert.equal(native,1);
     if(reject)gate.reject(Error('Public native rejection'));else gate.resolve({submitted:true});await work;
     assert.equal(h.job(job.id).members[0].status,reject?'uncertain':'complete');assert.equal(h.job(job.id).members[0].submitted,reject?null:true);assert.equal(h.job(job.id).status,action==='pause'?'paused':'stopped');await h.manager.tick();assert.equal(native,1);h.manager.close();
   }
@@ -785,4 +803,379 @@ test('归档媒体同步按同attempt更新全部一致镜像，编辑新周期�
   const {h,request}=localSyncFixture(),job=h.manager.state.jobs[0],old=clone(job.members[0]);job.status='paused';job.kind='cron';job.dailySend='everyDay';job.sendType='scheduled';job.members=[{uid:old.uid,status:'waiting'}];job.membersRecord=[{members:[old],mediaList:clone(job.mediaList)},{members:[clone(old)],mediaList:clone(job.mediaList)}];
   h.saved=clone(h.manager.state);h.manager.update(job.id,{targets:[old.uid],mediaList:[{assetId:'public-new-asset'}]});assert.equal(h.job(job.id).membersRecord.length,2);
   const result=h.manager.updateMediaLocalState(request);assert.equal(result.updated,true);assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.job(job.id).members[0].mediaResults,undefined);assert.equal(h.job(job.id).membersRecord.length,0,'两个全确认旧镜像均可清理');h.manager.close();
+});
+
+for(const scenario of [
+  {kind:'broadcast',interval:1000,expectedGap:1000,expectedWait:330,label:'普通群发1秒间隔扣除首次身份核对和完整处理耗时'},
+  {kind:'broadcast',interval:0,expectedGap:670,expectedWait:0,label:'普通群发处理已超过间隔时不追加隐藏等待'},
+  {kind:'cron',interval:1000,expectedGap:1660,expectedWait:990,label:'定时任务保持处理结束后等待完整设定间隔'}
+])test(scenario.label,async t=>{
+  let clock=0,measure=false,bindingCalls=0,saveCalls=0;const executeStarts=[];
+  const manager=new MessageJobs({
+    storage:{load:()=>({version:1,jobs:[]}),save:()=>{if(measure){saveCalls++;clock+=10;}}},
+    now:()=>clock,random:()=>0,setTimer:()=>({unref(){}}),clearTimer(){},onStateChange(){},
+    getBinding:accountId=>{bindingCalls++;clock+=300;return{accountId,platform:'whatsapp',ownerId:'public-owner',ready:true};},
+    execute:async()=>{executeStarts.push(clock);clock+=50;return{submitted:true};}
+  });
+  t.after(()=>manager.close());
+  const job=await manager.create(input({kind:scenario.kind,sendType:'immediately',targets:['one','two','three'],stepMin:scenario.interval/1000,stepMax:scenario.interval/1000}));
+  await manager.resume(job.id);measure=true;
+  await manager.tick();assert.equal(clock,670);assert.equal(bindingCalls,2);assert.equal(saveCalls,2);
+  const remaining=Math.max(0,manager.find(job.id).nextRunAt-clock);assert.equal(remaining,scenario.expectedWait);
+  clock+=remaining;await manager.tick();
+  assert.equal(executeStarts[1]-executeStarts[0],scenario.expectedGap);
+  assert.equal(bindingCalls,4,'每个对象仍在发送状态耐久保存前后分别核对登录身份');
+  assert.equal(saveCalls,4,'每个对象仍保存sending状态与最终提交结果');
+});
+
+test('普通群发按启动间隔并行不同群，乱序完成不能倒退或延长下一启动时间',async t=>{
+  const gates=new Map(),runs=[],h=harness({execute:request=>{const gate=deferred();gates.set(request.uid,gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates.values())gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({targets:['group-a','group-b','group-c'],stepMin:1,stepMax:1}));
+  runs.push(h.manager.tick());await flush();assert.equal(h.calls.length,1);assert.equal(h.job(job.id).nextRunAt,2000);
+  h.clock=1999;await h.manager.tick();assert.equal(h.calls.length,1);
+  h.clock=2000;runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>value.uid),['group-a','group-b']);assert.equal(h.manager.runtime().pendingMembers.length,2);
+  assert.equal(h.job(job.id).nextRunAt,3000);
+  h.clock=2500;gates.get('group-b').resolve({submitted:true});await runs[1];assert.equal(h.job(job.id).running,true);assert.equal(h.job(job.id).status,'waitSending');assert.equal(h.job(job.id).nextRunAt,3000);
+  h.clock=4500;gates.get('group-a').resolve({submitted:true});await runs[0];assert.equal(h.job(job.id).nextRunAt,3000);
+  runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>value.uid),['group-a','group-b','group-c']);assert.equal(new Set(h.calls.map(value=>value.attemptId)).size,3);
+});
+
+test('同群跨任务按开始授权顺序等待，首waiting被占用不阻塞另一群',async t=>{
+  const gates=[],runs=[],h=harness({execute:request=>{const gate=deferred();gates.push({request,...gate});return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0}));
+  const second=createStarted(h,input({targets:['shared','independent'],stepMin:0,stepMax:0}));
+  runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>[value.jobId,value.uid]),[[first.id,'shared'],[second.id,'independent']]);
+  const third=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.length,2);
+  gates[0].resolve({submitted:true});await flush();runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.slice(2).map(value=>[value.jobId,value.uid]),[[second.id,'shared']]);
+  await h.manager.tick();assert.equal(h.calls.length,3);gates.find(value=>value.request.jobId===second.id&&value.request.uid==='shared').resolve({submitted:true});await flush();
+  runs.push(h.manager.tick());await flush();assert.equal(h.calls[3].jobId,third.id);assert.equal(h.calls[3].uid,'shared');
+});
+
+test('每账号20个原生容量只背压且无零延迟忙循环，不限制其他账号',async t=>{
+  const gates=[],runs=[],h=harness({execute:request=>{const gate=deferred();gates.push({request,...gate});return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  createStarted(h,input({targets:Array.from({length:22},(_,index)=>'group-'+index),stepMin:0,stepMax:0}));h.manager.start();
+  for(let index=0;index<20;index++){runs.push(h.manager.tick());await flush();}
+  assert.equal(h.calls.length,20);assert.equal(h.manager.runtime().pendingMembers.length,20);
+  assert.equal((await h.manager.tick()).started,0);h.manager.wake();assert.ok(![...h.timers.values()].some(timer=>timer.ms===0));assert.equal(h.manager.halted,false);
+  createStarted(h,input({accountId:'b',targets:['other-account'],stepMin:0,stepMax:0}));runs.push(h.manager.tick());await flush();assert.equal(h.calls.length,21);assert.equal(h.calls[20].accountId,'b');
+  gates[0].resolve({submitted:true});await runs[0];h.manager.wake();assert.ok([...h.timers.values()].some(timer=>timer.ms===0));
+  runs.push(h.manager.tick());await flush();assert.equal(h.calls.length,22);assert.equal(h.calls[21].uid,'group-20');assert.equal(h.manager.runtime().pendingMembers.filter(value=>value.accountId==='a').length,20);
+});
+
+test('cron任务内保留完成后间隔和顺序，其他任务独立群仍可并行',async t=>{
+  const gates=new Map(),runs=[],h=harness({execute:request=>{const gate=deferred();gates.set(request.uid,gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates.values())gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({kind:'cron',sendType:'immediately',targets:['cron-a','cron-b'],stepMin:1,stepMax:1}));
+  runs.push(h.manager.tick());await flush();h.clock=5000;await h.manager.tick();assert.equal(h.calls.length,1);
+  createStarted(h,input({kind:'cron',sendType:'immediately',targets:['other-cron'],stepMin:0,stepMax:0}));runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>value.uid),['cron-a','other-cron']);
+  gates.get('cron-a').resolve({submitted:true});await flush();assert.equal(h.job(job.id).nextRunAt,6000);
+  h.clock=5999;await h.manager.tick();assert.equal(h.calls.length,2);h.clock=6000;runs.push(h.manager.tick());await flush();assert.equal(h.calls[2].uid,'cron-b');
+});
+
+test('同任务暂停所有准备scope但保留原生在途，继续可处理其余群且不重入旧目标',async t=>{
+  const gates=new Map(),runs=[],h=harness({execute:request=>{request.markPreparing();if(request.uid==='native')request.beginSubmit();const gate=deferred();gates.set(request.uid,gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates.values())gate.resolve({submitted:false});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({targets:['native','preparing','later'],stepMin:0,stepMax:0}));
+  runs.push(h.manager.tick());await flush();runs.push(h.manager.tick());await flush();assert.equal(h.calls.length,2);
+  h.manager.pause(job.id);await runs[1];assert.equal(h.calls[0].signal.aborted,false);assert.equal(h.calls[1].signal.aborted,true);assert.equal(h.job(job.id).status,'paused');assert.equal(h.job(job.id).running,true);
+  h.manager.resume(job.id);runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>value.uid),['native','preparing','later']);assert.equal(h.manager.memberBusy(job.id,'preparing'),true);
+  assert.deepEqual(new Set(h.manager.runtime().pendingMembers.map(value=>value.uid)),new Set(['native','preparing','later']));
+  gates.get('native').resolve({submitted:true});await runs[0];assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).running,true);
+});
+
+test('并行成员持久化失败按各自attempt分类，已原生与纯准备不可混为一项',async t=>{
+  const gates=new Map(),runs=[],h=harness({execute:request=>{request.markPreparing();if(request.uid!=='preparing')request.beginSubmit();const gate=deferred();gates.set(request.uid,gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates.values())gate.resolve({submitted:false});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({targets:['native-a','preparing','native-b'],stepMin:0,stepMax:0}));
+  for(let index=0;index<3;index++){runs.push(h.manager.tick());await flush();}
+  h.fail=true;assert.throws(()=>h.manager.pause(job.id),/disk failure/);assert.equal(h.manager.halted,true);
+  const pending=h.manager.pendingState.jobs.find(value=>value.id===job.id);assert.deepEqual(pending.members.map(value=>value.status),['uncertain','waiting','uncertain']);assert.equal(pending.status,'blocked');assert.equal(pending.running,false);
+  assert.deepEqual(pending.members.map(value=>value.attemptId),h.calls.map(value=>value.attemptId));assert.equal((await h.manager.tick()).started,0);
+});
+
+test('完整耐久媒体ACK先确认完成，原生drain超时仍占同群且不能降为未明或重发',async t=>{
+  const gate=deferred(),runs=[];let original;
+  const h=harness({supportsMedia:true,execute:request=>{request.markPreparing();request.beginSubmit();if(!original){original=request;request.recordMediaProgress({index:0,assetId:'public-asset',status:'submitted',messageId:'public-accepted'});return gate.promise;}return{submitted:true};}});
+  t.after(async()=>{gate.resolve({uncertain:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:['shared'],mediaList:[{assetId:'public-asset'}],stepMin:0,stepMax:0}));runs.push(h.manager.tick());await flush();
+  assert.equal(h.job(first.id).members[0].status,'complete');assert.equal(h.job(first.id).status,'complete');assert.equal(h.manager.targetBusy('a','shared'),true);
+  fireExecutionTimeout(h);await runs[0];assert.equal(original.signal.aborted,false);assert.equal(h.job(first.id).members[0].status,'complete');assert.equal(h.manager.lateExecutions.size,1);
+  const later=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0})),other=createStarted(h,input({targets:['other'],stepMin:0,stepMax:0}));await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['shared','other']);assert.equal(h.job(other.id),undefined);
+  assert.equal(h.manager.targetBusy('a','shared'),true);gate.resolve({uncertain:true});await flush();assert.equal(h.manager.targetBusy('a','shared'),false);assert.equal(h.job(first.id),undefined);
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['shared','other','shared']);assert.equal(h.job(later.id),undefined);
+});
+
+test('关闭并行scope逐成员保存，重启所有已开始项不自动重发',async t=>{
+  const gates=[],runs=[],h=harness({execute:request=>{request.markPreparing();if(request.uid==='native')request.beginSubmit();const gate=deferred();gates.push(gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:false});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({targets:['native','preparing','untouched'],stepMin:0,stepMax:0}));runs.push(h.manager.tick());await flush();runs.push(h.manager.tick());await flush();
+  await h.manager.close();await Promise.all(runs);assert.deepEqual(h.job(job.id).members.map(value=>value.status),['uncertain','waiting','waiting']);assert.equal(h.job(job.id).status,'blocked');
+  const restored=harness({initial:h.saved});t.after(()=>restored.manager.close());await restored.manager.tick();assert.equal(restored.calls.length,0);assert.equal(restored.job(job.id).members[0].status,'uncertain');
+});
+
+for(const action of ['pause','stop'])test('最终状态检查等待落盘后重读，不覆盖排队中的'+action+'意图',async t=>{
+  const h=asyncStorageHarness(),job=await h.manager.create(input({targets:['one']}));
+  t.after(()=>{h.hold=false;for(const write of h.held)write.resolve();return h.manager.close();});
+  await h.manager.resume(job.id);
+  await h.manager.mutate(state=>{const current=state.jobs[0];current.members[0].status='fail';current.members[0].submitted=false;current.progressUids=[];});
+  h.hold=true;const prior=h.manager.mutate(state=>{state.jobs[0].updatedAt++;});
+  const intent=h.manager[action](job.id),finishing=h.manager.finishJob(job.id);
+  h.held[0].resolve();await prior;await flush();assert.equal(h.held.length,2);
+  h.hold=false;h.held[1].resolve();await intent;await finishing;
+  assert.equal(h.manager.find(job.id).status,action==='pause'?'paused':'stopped');
+  assert.equal(h.manager.find(job.id).membersRecord.length,0);
+});
+
+test('最终成员已落盘而任务终态未保存时，重启只收尾不会停留waiting或再次执行',async t=>{
+  const seed=harness(),created=seed.manager.create(input({targets:['one']}));
+  const initial=clone(seed.saved);seed.manager.close();const job=initial.jobs[0];
+  job.status='waiting';job.progressUids=[];job.members[0]={uid:'one',status:'complete',submitted:true,attemptId:'public-completed-attempt'};
+  const h=harness({initial});t.after(()=>h.manager.close());await h.manager.tick();
+  assert.equal(h.calls.length,0);assert.equal(h.job(created.id),undefined);
+});
+
+test('同任务两个超时scope独立接收乱序迟到结果，单成员核对不覆盖另一在途成员',async t=>{
+  const gates=new Map(),runs=[],h=harness({execute:request=>{const gate=deferred();gates.set(request.uid,gate);return gate.promise;}});
+  t.after(async()=>{for(const gate of gates.values())gate.resolve({uncertain:true});await Promise.allSettled(runs);await h.manager.close();});
+  const job=createStarted(h,input({targets:['one','two','three'],stepMin:0,stepMax:0}));
+  runs.push(h.manager.tick());await flush();fireExecutionTimeout(h);await runs[0];
+  runs.push(h.manager.tick());await flush();fireExecutionTimeout(h);await runs[1];
+  runs.push(h.manager.tick());await flush();assert.equal(h.manager.runtime().pendingMembers.length,3);
+  gates.get('two').resolve({submitted:true});await flush();
+  assert.deepEqual(h.job(job.id).members.map(member=>member.status),['uncertain','complete','sending']);assert.equal(h.job(job.id).running,true);
+  gates.get('one').resolve({uncertain:true});await flush();
+  h.manager.resolveUncertain(job.id,'one','submitted');assert.equal(h.job(job.id).running,true);assert.equal(h.manager.memberBusy(job.id,'three'),true);
+  assert.deepEqual(h.manager.runtime().pendingMembers.map(member=>member.uid),['three']);
+  gates.get('three').resolve({submitted:true});await runs[2];assert.equal(h.job(job.id).status,'paused');assert.ok(h.job(job.id).members.every(member=>member.status==='complete'));
+});
+
+test('多目标任务按开始顺序占同群优先权，前任务间隔未到仍不被后任务越过',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const first=createStarted(h,input({targets:['x','y'],messageList:['first'],stepMin:1,stepMax:1}));
+  const second=createStarted(h,input({targets:['y','z'],messageList:['second'],stepMin:0,stepMax:0}));h.manager.start();
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>[value.uid,value.text]),[['x','first'],['z','second']]);
+  h.clock=1999;assert.equal((await h.manager.tick()).started,0);h.manager.wake();assert.ok(![...h.timers.values()].some(timer=>timer.ms===0));
+  h.clock=2000;await h.manager.tick();assert.deepEqual(h.calls.map(value=>[value.uid,value.text]),[['x','first'],['z','second'],['y','first']]);
+  await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['first','second']);assert.equal(h.job(first.id),undefined);assert.equal(h.job(second.id),undefined);
+});
+
+test('暂停让出未开始群的优先权，恢复进入队尾但不释放原生在途目标',async t=>{
+  const gate=deferred(),runs=[],h=harness({execute:request=>request.uid==='x'?gate.promise:{submitted:true}});
+  t.after(async()=>{gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:['x','y'],messageList:['first'],stepMin:0,stepMax:0}));
+  const second=createStarted(h,input({targets:['y','z'],messageList:['second'],stepMin:0,stepMax:0}));
+  runs.push(h.manager.tick());await flush();h.manager.pause(first.id);assert.equal(h.manager.targetBusy('a','x'),true);
+  await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['second']);assert.equal(h.job(second.id),undefined);
+  createStarted(h,input({targets:['y'],messageList:['third'],stepMin:0,stepMax:0}));h.manager.resume(first.id);
+  await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['second','third']);assert.equal(h.manager.targetBusy('a','x'),true);
+  await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['second','third','first']);assert.equal(h.calls.filter(value=>value.uid==='x').length,1);
+});
+
+test('多目标前任务同群执行超时后仍等真实Promise，settled未知才放行明确后继任务',async t=>{
+  const gate=deferred(),runs=[],h=harness({execute:request=>request.text==='first'&&request.uid==='y'?gate.promise:{submitted:true}});
+  t.after(async()=>{gate.resolve({uncertain:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:['x','y'],messageList:['first'],stepMin:0,stepMax:0}));createStarted(h,input({targets:['y','z'],messageList:['second'],stepMin:0,stepMax:0}));
+  await h.manager.tick();runs.push(h.manager.tick());await flush();fireExecutionTimeout(h);await runs[0];
+  assert.equal(h.job(first.id).members.find(value=>value.uid==='y').status,'uncertain');await h.manager.tick();assert.equal(h.calls.filter(value=>value.uid==='y').length,1);
+  createStarted(h,input({targets:['independent'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.at(-1).uid,'independent');
+  gate.resolve({uncertain:true});await flush();await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['first','second']);assert.equal(h.job(first.id).members.find(value=>value.uid==='y').status,'uncertain');
+});
+
+test('20槽满载后释放的槽轮流给独立任务，队首大任务不能永久抢占',async t=>{
+  const gates=[],runs=[],h=harness({execute:request=>{const gate=deferred();gates.push({request,...gate});return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:Array.from({length:23},(_,index)=>'first-'+index),stepMin:0,stepMax:0}));
+  for(let index=0;index<20;index++){runs.push(h.manager.tick());await flush();}
+  const second=createStarted(h,input({targets:['second'],stepMin:0,stepMax:0})),third=createStarted(h,input({targets:['third'],stepMin:0,stepMax:0}));
+  assert.equal((await h.manager.tick()).started,0);gates[0].resolve({submitted:true});await runs[0];runs.push(h.manager.tick());await flush();assert.equal(h.calls.at(-1).jobId,second.id);
+  gates[1].resolve({submitted:true});await runs[1];runs.push(h.manager.tick());await flush();assert.equal(h.calls.at(-1).jobId,third.id);
+  gates[2].resolve({submitted:true});await runs[2];runs.push(h.manager.tick());await flush();assert.equal(h.calls.at(-1).jobId,first.id);assert.equal(h.calls.at(-1).uid,'first-20');assert.equal(h.manager.runtime().pendingMembers.length,20);
+});
+
+for(const state of ['future','expired','stopped'])test(state+'前任务不占尚未开始同群的优先权',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const early=createStarted(h,input({kind:state==='stopped'?'broadcast':'cron',targets:['shared'],stepMin:0,stepMax:0,...(state==='future'?{execTime:2000,outTime:5000}:state==='expired'?{execTime:0,outTime:500}:{})}));
+  if(state==='stopped')h.manager.stop(early.id);
+  const later=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0}));await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.jobId),[later.id]);
+});
+
+for(const sameCreatedAt of [false,true])test('重启保留显式开始顺序，不以创建时间'+(sameCreatedAt?'同毫秒':'先后')+'改写同群优先权',async t=>{
+  const seed=harness(),older=seed.manager.create(input({targets:['y','z'],messageList:['second'],stepMin:0,stepMax:0}));
+  if(!sameCreatedAt)seed.clock++;
+  const newer=seed.manager.create(input({targets:['x','y'],messageList:['first'],stepMin:0,stepMax:0}));
+  seed.manager.resume(newer.id);seed.manager.resume(older.id);const saved=clone(seed.saved);seed.manager.close();
+  assert.ok(saved.jobs.find(value=>value.id===newer.id).queueOrder<saved.jobs.find(value=>value.id===older.id).queueOrder);
+  const h=harness({initial:saved,now:1001});t.after(()=>h.manager.close());
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>[value.uid,value.text]),[['x','first'],['z','second']]);
+  await h.manager.tick();await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='y').map(value=>value.text),['first','second']);
+});
+
+test('旧已授权任务稳定迁移调度顺序，非法或重复顺序拒绝载入而非覆盖',async t=>{
+  const seed=harness(),first=createStarted(seed,input({targets:['shared'],messageList:['first'],stepMin:0,stepMax:0})),second=createStarted(seed,input({targets:['shared'],messageList:['second'],stepMin:0,stepMax:0}));
+  const saved=clone(seed.saved);seed.manager.close();for(const job of saved.jobs)delete job.queueOrder;
+  const h=harness({initial:saved});t.after(()=>h.manager.close());assert.ok(h.job(first.id).queueOrder<h.job(second.id).queueOrder);assert.equal(h.writes.length,1);
+  await h.manager.tick();await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.text),['first','second']);
+  for(const bad of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,null,'1']){const corrupt=clone(saved);corrupt.jobs[0].queueOrder=bad;assert.throws(()=>harness({initial:corrupt}),/调度顺序无效/);}
+  const duplicate=clone(saved);for(const job of duplicate.jobs)job.queueOrder=1;assert.throws(()=>harness({initial:duplicate}),/调度顺序无效/);
+});
+
+test('旧每日任务完成周期无queueOrder时仍迁移并按原授权进入下一周期',async t=>{
+  const seed=harness(),job=createStarted(seed,input({kind:'cron',dailySend:'everyDay',execTime:2000,outTime:3000,targets:['group'],stepMin:0,stepMax:0})),initial=clone(seed.saved);seed.manager.close();
+  const stored=initial.jobs[0];delete stored.queueOrder;stored.status='complete';stored.progressUids=[];stored.members[0].status='complete';stored.members[0].submitted=true;
+  const h=harness({initial,now:3001});t.after(()=>h.manager.close());assert.ok(Number.isSafeInteger(h.job(job.id).queueOrder));
+  await h.manager.tick();h.clock=h.job(job.id).execTime+1;await h.manager.tick();assert.equal(h.calls.length,1);assert.equal(h.calls[0].uid,'group');
+});
+
+test('另一账号持续可执行不能重置满槽账号的公平游标',async t=>{
+  const gates=[],runs=[],h=harness({execute:request=>{if(request.accountId==='b')return{submitted:true};const gate=deferred();gates.push({request,...gate});return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const first=createStarted(h,input({targets:Array.from({length:23},(_,index)=>'first-'+index),stepMin:0,stepMax:0}));
+  for(let index=0;index<20;index++){runs.push(h.manager.tick());await flush();}
+  const second=createStarted(h,input({targets:['second'],stepMin:0,stepMax:0}));createStarted(h,input({accountId:'b',targets:['b-1','b-2','b-3'],stepMin:0,stepMax:0}));
+  await h.manager.tick();assert.equal(h.calls.at(-1).accountId,'b');
+  gates[0].resolve({submitted:true});await runs[0];runs.push(h.manager.tick());await flush();
+  assert.equal(h.calls.filter(value=>value.accountId==='a').at(-1).jobId,second.id,'另一账号的调用不能使first继续抢占second的下一个空槽');
+  assert.equal(h.calls.filter(value=>value.jobId===first.id).length,20);
+});
+
+test('未来定时窗口唤醒不被当前同群优先权挡住，到窗口再重新比较授权顺序',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  const early=createStarted(h,input({kind:'cron',targets:['shared'],messageList:['scheduled'],execTime:2000,outTime:3000,stepMin:0,stepMax:0}));
+  createStarted(h,input({targets:['x','shared'],messageList:['broadcast'],stepMin:100,stepMax:100}));h.manager.start();
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),['x']);
+  const timer=h.timers.get(h.manager.timer);assert.equal(timer.ms,1001,'应在execTime+1重算，不能等5秒错过整个短窗口');
+  h.clock=2001;timer.fn();await flush();assert.equal(h.job(early.id),undefined);assert.deepEqual(h.calls.filter(value=>value.uid==='shared').map(value=>value.text),['scheduled']);
+  h.clock=101000;await h.manager.tick();assert.deepEqual(h.calls.filter(value=>value.uid==='shared').map(value=>value.text),['scheduled','broadcast']);
+});
+
+for(const state of ['paused','stopped','expired'])test('未来窗口计时不会唤醒'+state+'任务',async t=>{
+  const h=harness();t.after(()=>h.manager.close());const job=createStarted(h,input({kind:'cron',targets:['shared'],execTime:state==='expired'?0:2000,outTime:state==='expired'?500:3000,stepMin:0,stepMax:0}));
+  if(state==='paused')h.manager.pause(job.id);if(state==='stopped')h.manager.stop(job.id);h.manager.start();
+  assert.equal(h.timers.get(h.manager.timer).ms,5000);await h.manager.tick();assert.equal(h.calls.length,0);assert.equal(h.timers.get(h.manager.timer).ms,5000);
+});
+
+test('高优先定时任务等待间隔超过窗口时，到期及时释放同群给后任务',async t=>{
+  const h=harness({now:2001});t.after(()=>h.manager.close());
+  const early=createStarted(h,input({kind:'cron',targets:['x','shared'],messageList:['scheduled'],execTime:2000,outTime:3000,stepMin:100,stepMax:100}));
+  createStarted(h,input({targets:['shared'],messageList:['broadcast'],stepMin:0,stepMax:0}));h.manager.start();await h.manager.tick();
+  assert.deepEqual(h.calls.map(value=>value.uid),['x']);const timer=h.timers.get(h.manager.timer);assert.equal(timer.ms,999);
+  h.clock=3000;timer.fn();await flush();assert.equal(h.job(early.id).status,'outTime');assert.deepEqual(h.calls.filter(value=>value.uid==='shared').map(value=>value.text),['broadcast']);assert.ok(![...h.timers.values()].some(value=>value.ms===0));
+});
+
+for(const action of ['pause','stop'])test('原生超时保留late后close不能覆盖已耐久'+action+'意图，重启仍不重发',async t=>{
+  const gate=deferred(),h=harness({execute:()=>gate.promise});t.after(()=>{gate.resolve({submitted:true});return h.manager.close();});
+  const original=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0})),work=h.manager.tick();await flush();h.manager[action](original.id);fireExecutionTimeout(h);await work;
+  assert.equal(h.job(original.id).status,action==='pause'?'paused':'stopped');assert.equal(h.manager.lateExecutions.size,1);
+  const later=createStarted(h,input({targets:['shared'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.length,1);
+  await h.manager.close();assert.equal(h.job(original.id).status,action==='pause'?'paused':'stopped');assert.equal(h.job(original.id).members[0].status,'uncertain');
+  const restored=harness({initial:h.saved});t.after(()=>restored.manager.close());await restored.manager.tick();assert.deepEqual(restored.calls.map(value=>value.jobId),[later.id]);assert.equal(restored.job(original.id).status,action==='pause'?'paused':'stopped');
+});
+
+test('按账号的公平游标随已结束清理的任务删除，不积累移除账号',async t=>{
+  const h=harness();t.after(()=>h.manager.close());
+  createStarted(h,input({accountId:'a',targets:['a'],stepMin:0,stepMax:0}));createStarted(h,input({accountId:'b',targets:['b'],stepMin:0,stepMax:0}));h.manager.start();
+  await h.manager.tick();assert.equal(h.manager.state.jobs.length,0);assert.equal(h.manager.lastDispatchedByAccount.size,0);
+  const next=createStarted(h,input({accountId:'a',targets:['next'],stepMin:0,stepMax:0}));await h.manager.tick();assert.equal(h.calls.at(-1).jobId,next.id);assert.equal(h.manager.lastDispatchedByAccount.size,0);
+});
+
+test('首次binding期间窗口已过期，close保留outTime且不提交原生',async t=>{
+  const gate=deferred(),h=harness({binding:()=>gate.promise});t.after(()=>{gate.resolve(null);return h.manager.close();});
+  const job=createStarted(h,input({kind:'cron',execTime:0,outTime:2000,targets:['group'],stepMin:0,stepMax:0})),work=h.manager.tick();await flush();
+  h.clock=2001;await h.manager.tick();assert.equal(h.job(job.id).status,'outTime');
+  await h.manager.close();await work;assert.equal(h.job(job.id).status,'outTime');assert.equal(h.job(job.id).members[0].status,'waiting');assert.equal(h.calls.length,0);
+});
+
+test('Telegram A 不同群并行且同群保序，长ID及显式开始顺序保持',async t=>{
+  const gates=[],runs=[],h=harness({binding:id=>({accountId:id,platform:'telegram-z',ownerId:'public-owner',ready:true}),execute:request=>{const gate=deferred();gates.push({request,...gate});return gate.promise;}});
+  t.after(async()=>{for(const gate of gates)gate.resolve({submitted:true});await Promise.allSettled(runs);await h.manager.close();});
+  const shared='menu_-10012345678901234567',other='menu_-10012345678901234568',platform='telegram-z';
+  const first=createStarted(h,input({platform,targets:[shared],stepMin:0,stepMax:0}));
+  const second=createStarted(h,input({platform,targets:[shared,other],stepMin:0,stepMax:0}));
+  runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.map(value=>[value.jobId,value.uid]),[[first.id,shared],[second.id,other]]);
+  assert.ok(h.calls.every(value=>value.platform===platform));await h.manager.tick();assert.equal(h.calls.length,2);
+  gates[0].resolve({submitted:true});await flush();runs.push(h.manager.tick());await flush();assert.deepEqual(h.calls.slice(2).map(value=>[value.jobId,value.uid]),[[second.id,shared]]);
+});
+
+test('Telegram A 号码引用只属于正用户ID，长ID不经过Number且群不可带号码引用',()=>{
+  const h=harness(),uid='menu_12345678901234567890';
+  const saved=h.manager.create(input({platform:'telegram-z',targets:[uid],targetReferences:{[uid]:'15550101'}}));
+  assert.deepEqual(saved.targetReferences,{[uid]:'15550101'});
+  assert.throws(()=>h.manager.create(input({platform:'telegram-z',targets:['menu_-10012345678901234567'],targetReferences:{'menu_-10012345678901234567':'15550101'}})),/号码引用/);h.manager.close();
+});
+
+const textSubmission=request=>({submitted:true,state:'submitted',ownerId:request.ownerId,targetUid:request.uid,messageId:'public-local-'+request.attemptId});
+const telegramABinding=accountId=>({accountId,platform:'telegram-z',ownerId:'public-owner',ready:true});
+test('Telegram A文字耐久ACK先完成，drain超时保留同群锁且迟到异常不能回退或重发',async t=>{
+  const gate=deferred(),runs=[];let original;
+  const h=harness({binding:telegramABinding,execute:request=>{request.markPreparing();request.beginSubmit();if(!original){original=request;assert.equal(request.recordTextSubmission(textSubmission(request)),true);return gate.promise;}return{submitted:true};}});
+  t.after(async()=>{gate.resolve({uncertain:true});await Promise.allSettled(runs);await h.manager.close();});
+  const platform='telegram-z',shared='menu_-10012345678901234567',first=createStarted(h,input({platform,targets:[shared],stepMin:0,stepMax:0}));runs.push(h.manager.tick());await flush();
+  assert.equal(h.job(first.id).members[0].status,'complete');assert.equal(h.job(first.id).members[0].submitted,true);assert.equal(h.job(first.id).members[0].textReceipt.messageId,textSubmission(original).messageId);assert.equal(h.job(first.id).status,'complete');
+  const writes=h.writes.length;assert.equal(original.recordTextSubmission(textSubmission(original)),true);assert.equal(h.writes.length,writes,'重复同回执不写盘');assert.throws(()=>original.recordTextSubmission({...textSubmission(original),messageId:'conflicting-id'}),/冲突/);
+  fireExecutionTimeout(h);await runs[0];assert.equal(original.signal.aborted,false);assert.equal(h.manager.lateExecutions.size,1);assert.equal(h.job(first.id).members[0].status,'complete');
+  const later=createStarted(h,input({platform,targets:[shared],stepMin:0,stepMax:0})),other=createStarted(h,input({platform,targets:['menu_-1002'],stepMin:0,stepMax:0}));await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.uid),[shared,'menu_-1002']);assert.equal(h.job(other.id),undefined);assert.equal(h.manager.memberBusy(first.id,shared),true);
+  assert.throws(()=>h.manager.remove(first.id),/尚未结束/);gate.reject(Error('public late native failure'));await flush();assert.equal(h.manager.targetBusy('a',shared),false);assert.equal(h.job(first.id),undefined);
+  await h.manager.tick();assert.deepEqual(h.calls.map(value=>value.jobId),[first.id,other.id,later.id]);assert.equal(original.recordTextSubmission(textSubmission(original)),false);
+});
+
+for(const intent of ['close','pause','stop'])test('文字耐久ACK后'+intent+'保留完成证据，重启不能重发已提交成员',async t=>{
+  const gate=deferred();let request;
+  const h=harness({execute:value=>{request=value;request.markPreparing();request.beginSubmit();request.recordTextSubmission(textSubmission(request));return gate.promise;}});
+  t.after(()=>{gate.resolve({submitted:false});return h.manager.close();});
+  const job=createStarted(h,input({stepMin:0,stepMax:0})),work=h.manager.tick();await flush();
+  if(intent!=='close')h.manager[intent](job.id);await h.manager.close();await work;
+  assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).members[0].textReceipt.messageId,textSubmission(request).messageId);assert.equal(h.job(job.id).status,intent==='stop'?'stopped':'paused');
+  const restored=harness({initial:h.saved});t.after(()=>restored.manager.close());await restored.manager.tick();assert.equal(restored.calls.length,0);assert.equal(restored.job(job.id).members[0].status,'complete');
+  if(intent!=='stop'){restored.manager.resume(job.id);await restored.manager.tick();assert.deepEqual(restored.calls.map(value=>value.uid),['two']);}
+});
+
+test('文字ACK仅接纳真实native阶段当前attempt同owner同target，错误字段显式拒绝',async t=>{
+  const gate=deferred();let request;
+  const h=harness({execute:value=>{request=value;request.markPreparing();return gate.promise;}}),job=createStarted(h,input({targets:['one']}));
+  t.after(()=>{gate.resolve({submitted:false});return h.manager.close();});const work=h.manager.tick();await flush();
+  const receipt=textSubmission(request);assert.equal(request.recordTextSubmission(receipt),false);assert.equal(request.beginSubmit(),true);
+  for(const patch of [{submitted:false},{ownerId:'other-owner'},{targetUid:'other-target'},{uncertain:true},{state:'not-submitted'},{messageId:''},{messageId:'x\ny'},{messageId:'x'.repeat(513)}])assert.throws(()=>request.recordTextSubmission({...receipt,...patch}),/文字提交回执/);
+  const attempt=h.manager.state.jobs[0].members[0].attemptId;h.manager.state.jobs[0].members[0].attemptId='other-attempt';assert.equal(request.recordTextSubmission(receipt),false);h.manager.state.jobs[0].members[0].attemptId=attempt;
+  assert.equal(h.job(job.id).members[0].textReceipt,undefined);assert.equal(request.recordTextSubmission(receipt),true);gate.resolve({submitted:false});await work;assert.equal(h.job(job.id),undefined);
+});
+
+test('文字ACK异步持久成功前不发布完成、不允许executor继续drain后返回',async t=>{
+  const gate=deferred();let request,continued=false;
+  const h=asyncStorageHarness({execute:async value=>{request=value;request.markPreparing();await request.beginSubmit();h.hold=true;assert.equal(await request.recordTextSubmission(textSubmission(request)),true);continued=true;return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({uncertain:true});return h.manager.close();});const work=h.manager.tick();await flush();assert.equal(h.held.length,1);assert.equal(continued,false);assert.equal(h.saved.jobs[0].members[0].status,'sending');assert.equal(h.saved.jobs[0].members[0].textReceipt,undefined);
+  h.hold=false;h.held[0].resolve();await flush();assert.equal(continued,true);assert.equal(h.saved.jobs[0].members[0].status,'complete');assert.equal(h.manager.targetBusy('a','one'),true);gate.resolve({uncertain:true});await work;assert.equal(h.manager.snapshot().jobs.length,0);
+});
+
+test('文字ACK持久失败halt并保留回执，恢复后禁止将已知提交改成未提交重发',async t=>{
+  const gate=deferred();let request;
+  const h=asyncStorageHarness({execute:value=>{request=value;request.markPreparing();request.beginSubmit();return gate.promise;}}),job=await h.manager.create(input({targets:['one']}));await h.manager.resume(job.id);
+  t.after(()=>{h.hold=false;for(const item of h.held)item.resolve();gate.resolve({uncertain:true});return h.manager.close();});const work=h.manager.tick();await flush();h.hold=true;
+  const saving=request.recordTextSubmission(textSubmission(request));h.held[0].reject(Error('public text ACK disk failure'));await assert.rejects(saving,/text ACK disk failure/);
+  assert.equal(h.manager.halted,true);assert.equal(h.saved.jobs[0].members[0].textReceipt,undefined);assert.equal(h.manager.pendingState.jobs[0].members[0].textReceipt.messageId,textSubmission(request).messageId);assert.equal(h.manager.pendingState.jobs[0].members[0].status,'uncertain');
+  h.hold=false;gate.resolve({uncertain:true});await work;await h.manager.retryPersistence();assert.equal(h.manager.find(job.id).members[0].textReceipt.messageId,textSubmission(request).messageId);
+  assert.throws(()=>h.manager.resolveUncertain(job.id,'one','not-submitted'),/已有文字明确提交/);await h.manager.tick();assert.equal(h.calls,1);
+  const restarted=harness({initial:h.saved});t.after(()=>restarted.manager.close());await restarted.manager.tick();assert.equal(restarted.calls.length,0);assert.equal(restarted.job(job.id).members[0].textReceipt.messageId,textSubmission(request).messageId);
+});
+
+test('文字耐久回执存储验证拒绝非法ID、媒体混用及无attempt，旧无回执文件兼容',()=>{
+  const seed=harness(),job=seed.manager.create(input({targets:['one']})),saved=clone(seed.saved);seed.manager.close();
+  const unchanged=harness({initial:saved});assert.equal(unchanged.job(job.id).members[0].textReceipt,undefined);unchanged.manager.close();
+  for(const receipt of [null,[],{}, {messageId:''},{messageId:'x\ny'},{messageId:'x'.repeat(513)},{messageId:123},{messageId:'valid',extra:true}]){
+    const state=clone(saved),member=state.jobs[0].members[0];Object.assign(member,{status:'complete',submitted:true,attemptId:'public-attempt',textReceipt:receipt});assert.throws(()=>harness({initial:state}),/文字提交回执/);
+  }
+  for(const change of [member=>{delete member.attemptId;},member=>{member.status='waiting';},(member,current)=>{current.mediaList=[{assetId:'public-media'}];}]){
+    const state=clone(saved),current=state.jobs[0],member=current.members[0];Object.assign(member,{status:'complete',submitted:true,attemptId:'public-attempt',textReceipt:{messageId:'public-valid'}});change(member,current);assert.throws(()=>harness({initial:state}),/文字提交回执状态/);
+  }
+});
+
+test('文字timeout后同attempt迟到ACK可耐久确认，但保留暂停和真实drain占用',async t=>{
+  const gate=deferred();let request;
+  const h=harness({execute:value=>{request=value;request.markPreparing();request.beginSubmit();return gate.promise;}}),job=createStarted(h,input({targets:['one']}));
+  t.after(()=>{gate.resolve({uncertain:true});return h.manager.close();});const work=h.manager.tick();await flush();h.manager.pause(job.id);fireExecutionTimeout(h);await work;
+  assert.equal(h.job(job.id).members[0].status,'uncertain');assert.equal(request.signal.aborted,true);assert.equal(h.manager.memberBusy(job.id,'one'),true);
+  assert.equal(request.recordTextSubmission(textSubmission(request)),true);assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'paused');assert.equal(h.manager.memberBusy(job.id,'one'),true);
+  gate.resolve({submitted:false,state:'not-submitted'});await flush();assert.equal(h.job(job.id).members[0].status,'complete');assert.equal(h.job(job.id).status,'paused');assert.equal(h.manager.memberBusy(job.id,'one'),false);await h.manager.tick();assert.equal(h.calls.length,1);
 });

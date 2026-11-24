@@ -6,7 +6,7 @@ const MAX_SOURCE_BYTES=3*1024*1024;
 function moduleURL(value) {
   if(typeof value!=='string'||value.length>300)throw new Error('Telegram module URL is invalid');
   const url=new URL(value);
-  if(url.origin!=='https://web.telegram.org'||!/^\/a\/assets\/InputText-[A-Za-z0-9_-]+\.js$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('Telegram module URL is not a declared native module');
+  if(url.origin!=='https://web.telegram.org'||!/^\/a\/assets\/(?:InputText|Checkbox)-[A-Za-z0-9_-]+\.js$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('Telegram module URL is not a declared native module');
   return url.href;
 }
 
@@ -43,7 +43,8 @@ class TelegramModuleService {
     finally {clearTimeout(timeout);this.controllers.delete(controller);}
     if(this.closed)throw new Error('Telegram module discovery is closed');
     return new Promise((resolve,reject)=>{
-      const worker=new Worker(path.join(__dirname,'telegram-module-worker.cjs'),{workerData:source});
+      const kind=new URL(url).pathname.startsWith('/a/assets/Checkbox-')?'unread':'store';
+      const worker=new Worker(path.join(__dirname,'telegram-module-worker.cjs'),{workerData:{source,kind}});
       this.workers.add(worker);let finished=false;
       const finish=(error,result)=>{if(finished)return;finished=true;clearTimeout(timer);this.workers.delete(worker);void worker.terminate();if(error)reject(error);else resolve(result);};
       const timer=setTimeout(()=>finish(new Error('Telegram module analysis timed out')),10000);

@@ -9,11 +9,31 @@ function fixture({reject=false}={}){
   const scope={location:{origin:'https://web.whatsapp.com'},Storage:{prototype:{getItem(){return owner;}}},localStorage:{},window:{require(name){loaded.push(name);if(name==='WAWebChatCollection')return{ChatCollection:collection};if(name==='WAWebSendTextMsgChatAction')return action;if(name==='WAWebSendMsgResultAction')return resultModule;if(name==='WAWebSocketModel')return{Socket:socket};if(name==='WAWebWidFactory')return factory;if(name==='WAWebFindChatAction')return find;throw Error('unknown module');}}};
   const invoke=input=>{scope.input={platform:'whatsapp',operationId:'public-operation-123',...input};return vm.runInNewContext('('+runMessagePlatform.toString()+')(input)',scope).then(value=>JSON.parse(JSON.stringify(value)));};
   const run=async input=>{if(input.action!=='submit')return invoke(input);const prepared=await invoke({...input,action:'prepare'});return prepared.prepared?invoke({action:'commit',ownerId:input.ownerId}):prepared;};
-  return{run,invoke,sent,chats,loaded,collection,socket,action,resultModule,emit:name=>{for(const fn of events.get(name)||[])fn();},setOwner:value=>owner=value,setResolver:value=>resolver=value};
+  return{run,invoke,sent,chats,loaded,collection,socket,action,resultModule,scope,emit:name=>{for(const fn of events.get(name)||[])fn();},setOwner:value=>owner=value,setResolver:value=>resolver=value};
 }
 test('固定枚举和绑定只读；单目标只调用已确认原生文本函数，不发回退或任意脚本',async()=>{
   const h=fixture(),targets=await h.run({action:'targets'});assert.equal(targets.ownerId,'123@c.us');assert.deepEqual(targets.targets.map(v=>v.uid),['456@c.us','789@g.us']);assert.equal(h.sent.length,0);
   const result=await h.run({action:'submit',ownerId:'123@c.us',uid:'menu_456@c.us',text:'Public text',mediaList:[]});assert.equal(result.submitted,true);assert.equal(result.state,'submitted');assert.equal(h.sent.length,1);assert.deepEqual(JSON.parse(JSON.stringify(h.sent[0].options)),{quotedMsg:null,mentionedJidList:[],groupMentions:[],quotedMsgAdminGroupJid:null,botMsgBodyType:null});
+});
+
+test('WA准备返回实际canonical目标及会话，15秒到期后只接受重新准备',async()=>{
+  const h=fixture();let clock=100000;h.scope.Date={now:()=>clock};
+  const prepared=await h.invoke({action:'prepare',ownerId:'123@c.us',uid:'menu_789@g.us',text:'Public canonical group',mediaList:[]});
+  assert.equal(prepared.targetUid,'789@g.us');assert.equal(prepared.sessionId,'1:0');assert.equal(prepared.ownerId,'123@c.us');assert.equal(prepared.operationId,'public-operation-123');assert.equal(h.sent.length,0);
+  clock+=15001;assert.equal((await h.invoke({action:'commit',ownerId:'123@c.us'})).submitted,false);assert.equal(h.sent.length,0);
+  assert.equal((await h.invoke({action:'prepare',ownerId:'123@c.us',uid:prepared.targetUid,text:'Public fresh turn',mediaList:[]})).prepared,true);
+  assert.equal((await h.invoke({action:'commit',ownerId:'123@c.us'})).submitted,true);assert.equal(h.sent.length,1);
+});
+
+test('WA只读解析不占20个发送槽，发送满载仍可解析且重复ID和容量错误有别',async()=>{
+  const h=fixture();let release,entered;const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
+  h.setResolver(async()=>{entered();await gate;return{chat:h.chats[0]};});
+  const resolving=h.invoke({action:'resolve-targets',operationId:'public-resolve-pending',ownerId:'123@c.us',targets:['1234']});await started;
+  for(let index=0;index<20;index++)assert.equal((await h.invoke({action:'prepare',operationId:'public-prepared-'+index,ownerId:'123@c.us',uid:'789@g.us',text:'Public capacity check',mediaList:[]})).prepared,true);
+  assert.equal((await h.invoke({action:'prepare',operationId:'public-prepared-extra',ownerId:'123@c.us',uid:'789@g.us',text:'Public capacity overflow',mediaList:[]})).code,'native-operation-capacity');
+  assert.equal((await h.invoke({action:'resolve-targets',operationId:'public-resolve-pending',ownerId:'123@c.us',targets:['789@g.us']})).code,'invalid-operation');
+  const listed=await h.invoke({action:'resolve-targets',operationId:'public-resolve-at-full',ownerId:'123@c.us',targets:['789@g.us']});assert.equal(listed.resolved,true);assert.deepEqual(listed.targets,['789@g.us']);
+  release();assert.equal((await resolving).resolved,true);assert.equal(h.scope.window[Symbol.for('free.rebuild.message.whatsapp.v2')].operations.size,20);assert.equal(h.sent.length,0);
 });
 
 test('WA群按确认的g.us身份分类，群资料延迟及联系人附带资料不改变类型',async()=>{
@@ -246,8 +266,13 @@ test('LID与电话号码不互相推断，TG K只trim及精确去重，不猜pee
 
 test('目标无效时整体拒绝，不过滤坏项或静默猜测未知原生标识',()=>{
  for(const value of ['',null,'abc','123@unknown','123:4@c.us','1-2@lid','1--2@g.us','menu_menu_123@c.us','123\n456','1'.repeat(201)])assert.throws(()=>normalizeMessageTargets({platform:'whatsapp',targets:['456@c.us',value]}));
- for(const platform of ['whatsapp-pure','telegram-z','custom',undefined])assert.throws(()=>normalizeMessageTargets({platform,targets:['456']}));
+ for(const platform of ['whatsapp-pure','custom',undefined])assert.throws(()=>normalizeMessageTargets({platform,targets:['456']}));
  assert.throws(()=>normalizeMessageTargets({platform:'whatsapp',targets:new Array(10001).fill('456')}));assert.deepEqual(normalizeMessageTargets({platform:'whatsapp',targets:[]}),[]);
+});
+
+test('Telegram A 长群ID保持字符串，入口只精确去重，不猜群或联系人身份',()=>{
+ const group='menu_-10012345678901234567';
+ assert.deepEqual(normalizeMessageTargets({platform:'telegram-z',targets:[group,' '+group+' ','menu_12345678901234567890','+123']}),[group,'menu_12345678901234567890','+123']);
 });
 
 test('规范化后同一联系人只产生一次原生调用，原生s.whatsapp.net模型仍可匹配',async()=>{

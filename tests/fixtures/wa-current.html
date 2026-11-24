@@ -4,8 +4,9 @@
 <section id="main"><header>Fixture chat</header><div id="messages" role="application"></div><footer><div contenteditable="true" data-lexical-editor="true" role="textbox" data-testid="fixture-editor"></div><button aria-label="语音消息" data-tab="11" type="button"><svg viewBox="0 0 24 24" width="20" height="20"></svg></button></footer></section>
 <script>
 const header=document.querySelector('#main > header'),selected=document.querySelector('#pane-side [aria-selected=true]'),editor=document.querySelector('[contenteditable]');
+const selectedList=selected.parentElement;
 let sequence=1,headerChat,selectedChat,getterReads=0,microphoneClicks=0,lexicalBeforeInput=false,syntheticReplacementCount=0,rejectNativeInput=false;
-const sent=[],inputs=[],nativeBeforeInputs=[];
+const sent=[],sentTargets=[],inputs=[],nativeBeforeInputs=[];
 // Public native keyboard boundary for production send-state reads.
 window.require=name=>{
   if(name==='Lexical')return {getNearestEditorFromDOMNode:node=>node===editor?{getRootElement:()=>editor,isComposing:()=>false}:null};
@@ -24,7 +25,7 @@ function identity(user='90001',server='lid',mode='matched'){
 }
 function value(){return editor.innerText;}
 function renderSend(){setTimeout(()=>{const old=document.querySelector('footer button'),next=document.createElement('button');next.setAttribute('aria-label',value().trim()?'发送':'语音消息');next.setAttribute('data-tab','11');next.setAttribute('type','button');next.setAttribute('aria-disabled','false');next.innerHTML='<svg viewBox="0 0 24 24" width="20" height="20"></svg>';next.addEventListener('click',event=>{event.preventDefault();if(next.getAttribute('aria-label')==='发送')commit();else microphoneClicks++;});old.replaceWith(next);},0);}
-function commit(){if(!value().trim())return;sent.push(value());editor.textContent='';editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}
+function commit(){if(!value().trim())return;sentTargets.push({text:value(),peer:headerChat?.__x_id?._serialized});sent.push(value());editor.textContent='';editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}
 const midnight=new Date().setHours(0,0,0,0)/1000;
 function messageModel(id,own,remoteUser,remoteServer,timestamp=midnight+60,star=false){const remote=ownModel(remoteUser,remoteServer).__x_id;return {__x_id:{fromMe:own,remote,id,_serialized:`${own}_${remote._serialized}_${id}`},__x_t:timestamp,__x_star:star,type:'chat'};}
 function setRowModel(row,model,property='msg'){Object.defineProperty(row,'__reactFiber$fixture',{configurable:true,value:fiberChain(7,null)});let cursor=row.__reactFiber$fixture;while(cursor.return)cursor=cursor.return;cursor.memoizedProps={[property]:model};}
@@ -32,7 +33,24 @@ document.querySelector('footer button').addEventListener('click',event=>{event.p
 document.addEventListener('input',()=>{inputs.push(value());renderSend();});
 editor.addEventListener('beforeinput',event=>{if(event.isTrusted&&event.inputType==='insertText'){nativeBeforeInputs.push({trusted:event.isTrusted,inputType:event.inputType,data:event.data,fullSelection:window.getSelection()?.toString()===value()});if(rejectNativeInput){event.preventDefault();return;}}if(lexicalBeforeInput&&!event.isTrusted&&event.inputType==='insertReplacementText'){syntheticReplacementCount++;document.execCommand('insertText',false,event.data||'');event.preventDefault();}});
 document.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();commit();}});
-const fixture={sent,inputs,nativeBeforeInputs,value,identity,
+const fixture={sent,sentTargets,inputs,nativeBeforeInputs,value,identity,
+  // Opt-in only: existing fixtures keep their original header/sidebar contract.
+  editorIdentity(user,server='lid'){
+    delete editor.__reactFiber$archive;
+    if(user===false)return;
+    const chat=typeof user==='string'?ownModel(user,server):headerChat;
+    const root={tag:3,return:null},owner={tag:0,memoizedProps:{chat},return:root},host={tag:5,stateNode:editor,memoizedProps:{},return:owner};
+    root.stateNode={current:root};root.child=owner;owner.child=host;
+    Object.defineProperty(editor,'__reactFiber$archive',{configurable:true,value:host});
+  },
+  archiveShape(mode){
+    selectedList.id='archived-chats';selectedList.hidden=false;selectedList.setAttribute('role','grid');selectedList.append(selected);selected.replaceChildren();selected.setAttribute('aria-selected','true');
+    if(mode==='outside-grid')selectedList.removeAttribute('role');
+    if(mode==='unmounted')selected.remove();
+    if(mode==='hidden')selectedList.hidden=true;
+    if(mode==='nested'){const cell=document.createElement('div');cell.setAttribute('role','gridcell');cell.setAttribute('aria-selected','true');Object.defineProperty(cell,'__reactProps$archive',{value:{chat:selectedChat}});selected.append(cell);}
+    document.querySelector('#main').classList.toggle('public-archive-shape');
+  },
   archived(enabled){const list=selected.parentElement;list.id=enabled?'archived-chats':'pane-side';list.setAttribute('role','grid');},
   lexicalBeforeInput(enabled){lexicalBeforeInput=enabled;},
   syntheticReplacementCount:()=>syntheticReplacementCount,

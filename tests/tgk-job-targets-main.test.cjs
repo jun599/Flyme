@@ -115,7 +115,7 @@ test('WA复制继承原号码引用且二次绑定确认；同owner离开再恢�
 });
 
 test('已选群保留稳定ID且来源字段不落盘，源账号A可明确分配给执行账号B',async()=>{
-  for(const platform of ['whatsapp','telegram-k']){
+  for(const platform of ['whatsapp','telegram-k','telegram-z']){
     const h=harness({platform}),groups=platform==='whatsapp'?['789@g.us','790@g.us']:['menu_-789','menu_-790'];
     await h.scope.actions.saveMessageJob({...form(),accountId:'b',targets:groups,targetSource:{accountId:'a',ownerId:'123'}});
     assert.equal(h.writes.length,1);const saved=h.writes[0].value;
@@ -179,9 +179,25 @@ test('多实例最后检查期间源账号变化不得写入其他账号任务',
 });
 
 test('群回执必须保留所选群ID，合法格式的别群或漏群也不能保存',async t=>{
-  for(const platform of ['whatsapp','telegram-k'])for(const failure of ['replacement','missing','extra-group'])await t.test(platform+' '+failure,async()=>{
+  for(const platform of ['whatsapp','telegram-k','telegram-z'])for(const failure of ['replacement','missing','extra-group'])await t.test(platform+' '+failure,async()=>{
     const h=harness({platform}),groups=platform==='whatsapp'?['789@g.us','790@g.us','791@g.us']:['menu_-789','menu_-790','menu_-791'],person=platform==='whatsapp'?'456@lid':'menu_456';
     h.setIntercept(({action,value})=>action!=='resolve-targets'?value:{...value,targets:failure==='replacement'?[groups[0],groups[2]]:failure==='missing'?[groups[0]]:[groups[0],groups[1],groups[2]],references:{}});
     await assert.rejects(h.scope.actions.saveMessageJob({...form(),targets:[groups[0],groups[1],person]}),/群对象回执/);assert.deepEqual(h.writes,[]);
+  });
+});
+
+test('Telegram A 长目标ID经过保存与多实例分配不丢精度，禁止解析替换已选群',async()=>{
+  const h=harness({platform:'telegram-z'}),group='menu_-10012345678901234567',user='menu_12345678901234567890';
+  await h.scope.actions.saveDistributedMessageJobs({...form(),accountIds:['a','b'],targets:[group,user],targetSource:{accountId:'a',ownerId:'123'}});
+  assert.deepEqual(h.writes[0].value.flatMap(value=>value.targets).sort(),[group,user].sort());
+  assert.ok(h.writes[0].value.every(value=>value.platform==='telegram-z'));
+  const bad=harness({platform:'telegram-z'});bad.setIntercept(({action,value})=>action==='resolve-targets'?{...value,targets:['menu_-10012345678901234568']}:value);
+  await assert.rejects(bad.scope.actions.saveMessageJob({...form(),targets:[group]}),/群对象回执/);assert.deepEqual(bad.writes,[]);
+});
+
+test('Telegram A 解析期间账号会话或页面变化拒绝保存',async t=>{
+  for(const change of ['session','owner','navigation'])await t.test(change,async()=>{
+    const h=harness({platform:'telegram-z'});h.setIntercept(({action,value})=>{if(action==='resolve-targets'){if(change==='navigation')h.views.get('a').navigationRevision++;else h.bindings.get('a')[change==='owner'?'ownerId':'sessionId']='changed';}return value;});
+    await assert.rejects(h.scope.actions.saveMessageJob({...form(),targets:['menu_-10012345678901234567']}),/变化|未保存/);assert.deepEqual(h.writes,[]);
   });
 });

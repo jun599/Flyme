@@ -63,27 +63,26 @@ function refreshAccountIndicators(accountIds){
     const selected=account.id===state.selectedId,presentation=accountPresentation(account);
     toggleClass(item,'active',selected);toggleClass(item,'selected-drag',selectedDragAccounts.has(account.id));
     for(const name of ['account-running','account-running-current','account-not-running'])toggleClass(item,name,name===presentation.className);
-    const detectionPaused=state.runtime?.accountStates?.[account.id]?.messageDetectionPaused===true;
-    toggleClass(item,'account-message-paused',detectionPaused);setAttribute(item,'data-message-detection',detectionPaused?'paused':'not-paused');
     setAttribute(item,'aria-current',selected);setAttribute(item,'data-account-status',presentation.state);
-    setAttribute(item,'title',account.name+' · '+presentation.label+(account.isOff?'':' · 右键管理；Ctrl 点击多选拖动')+(detectionPaused?' · 新消息提醒检测已暂停':'')+(state.runtime?.nativeUnread?.[account.id]?.state==='unavailable'?' · 未读同步暂不可用，不能据此认定没有未读':''));
-    const count=account.isOff?0:accountUnread.get(account.id)||0;let badge=item.querySelector('.unread-badge');
-    if(!count){badge?.remove();continue;}
+    setAttribute(item,'title',account.name+' · '+presentation.label+(account.isOff?'':' · 右键管理；Ctrl 点击多选拖动')+(state.runtime?.nativeUnread?.[account.id]?.state==='unavailable'?' · 未读同步暂不可用，不能据此认定没有未读':''));
+    const count=account.isOff?0:accountUnread.has(account.id)?accountUnread.get(account.id):0;let badge=item.querySelector('.unread-badge');
+    if(count===0){badge?.remove();continue;}
     if(!badge){badge=document.createElement('span');badge.className='unread-badge';item.insertBefore(badge,item.querySelector('[data-close-account],.closed-tab-actions'));}
-    setText(badge,count>99?'99+':count);const label=unreadDescription(account.id,count);setAttribute(badge,'title',label);setAttribute(badge,'aria-label',label);
+    setText(badge,count===null?'?':count>99?'99+':count);const label=unreadDescription(account.id,count);setAttribute(badge,'title',label);setAttribute(badge,'aria-label',label);
   }
 }
 const pendingAccountIndicators=new Set();
-let accountIndicatorFrame=null;
+let accountIndicatorsPending=false;
 let sidebarUnreadChanged=false;
 function scheduleAccountIndicators(id,unreadChanged){
   pendingAccountIndicators.add(id);
   sidebarUnreadChanged ||= unreadChanged;
-  if(accountIndicatorFrame!==null)return;
-  // Only presentation waits for the next frame. Message counts and account
-  // state are already committed synchronously by onView.
-  accountIndicatorFrame=requestAnimationFrame(()=>{
-    accountIndicatorFrame=null;
+  if(accountIndicatorsPending)return;
+  accountIndicatorsPending=true;
+  // A covered host can receive IPC while animation frames are suspended.
+  // Coalesce this task's updates without waiting for the next paint.
+  queueMicrotask(()=>{
+    accountIndicatorsPending=false;
     const ids=[...pendingAccountIndicators],refreshSidebar=sidebarUnreadChanged;
     pendingAccountIndicators.clear();sidebarUnreadChanged=false;
     refreshAccountIndicators(ids);
@@ -93,8 +92,6 @@ function scheduleAccountIndicators(id,unreadChanged){
 const collapsedGroups = new Set();
 const selectedDragAccounts = new Set();
 const accountUnread = new Map();
-let messageSoundContext;
-let messageSoundAudio;
 let dragged = null;
 let aiRequestId = null;
 let aiStreamText = '';
@@ -140,6 +137,7 @@ function run(callback) {
 
 function selectedAccount() { return state.accounts.find(account => account.id === state.selectedId); }
 function getPlatform(id) { return state.platforms.find(platform => platform.id === id) || {id,name:id || '自定义应用',mark:'自',color:'#47beb9',url:''}; }
+function usesNativeWindow(account = selectedAccount()) { return getPlatform(account?.platform).kind === 'native'; }
 function languageLabel(value) { return languages.find(([code]) => code === value)?.[1] || value || '—'; }
 function platformFamily(id) { return id; }
 function isAIPanel() { return state.settings.helperStyle === 'panel' && !!selectedAccount(); }
@@ -254,38 +252,22 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : theme;
 }
 
-function displayUnreadCount(id,observed=state.runtime?.newMessages?.[id]||0) {
+function displayUnreadCount(id) {
   const native=state.runtime?.nativeUnread?.[id];
-  return native?.state==='ready' ? native.count : observed;
+  return native?.state==='ready' && Number.isSafeInteger(native.count) && native.count>=0 ? native.count : null;
 }
 function unreadDescription(id,count) {
   const native=state.runtime?.nativeUnread?.[id];
-  return native?.state==='ready' ? native.source==='telegram-native' ? 'Telegram 未读计数 '+count : 'WhatsApp 未读消息 '+count+' 条' : '本地观察到的 '+count+' 条新消息，非平台官方未读';
+  if(count===null)return native?.state==='unavailable'?'未读同步暂不可用，不能据此认定没有未读':'未读同步中';
+  if(native?.source==='signal-native')return 'Signal 未读消息 '+count+' 条';
+  return native?.source==='telegram-native' ? 'Telegram 未读计数 '+count : 'WhatsApp 未读消息 '+count+' 条';
 }
-function updateNewMessageCount(id, count) {
-  const previous=accountUnread.get(id)||0;
-  const account = state.accounts.find(account => account.id === id);
-  if (!account || account.isOff || !Number.isSafeInteger(count) || count <= 0) accountUnread.delete(id);
+function updateNewMessageCount(id,count) {
+  const previous=accountUnread.has(id)?accountUnread.get(id):0;
+  const account=state.accounts.find(account=>account.id===id);
+  if(!account || account.isOff || !['whatsapp','whatsapp-pure','telegram-k','telegram-z','signal'].includes(account.platform) || count===0)accountUnread.delete(id);
   else accountUnread.set(id,count);
-  return previous!==(accountUnread.get(id)||0);
-}
-
-async function playMessageSound(event) {
-  const allowed = () => event?.type === 'message-sound' && typeof event.accountId === 'string' && state.settings.messageSound === true && state.accounts.some(account => account.id === event.accountId && !account.isOff && !account.muted);
-  if (!allowed()) return;
-  if (!messageSoundContext || messageSoundContext.state === 'closed') {
-    messageSoundAudio?.pause();
-    messageSoundContext = new AudioContext();
-    messageSoundAudio = new Audio('assets/message.wav');
-    messageSoundAudio.preload = 'auto';
-    messageSoundContext.createMediaElementSource(messageSoundAudio).connect(messageSoundContext.destination);
-  }
-  await messageSoundContext.resume();
-  if (!allowed()) return;
-  if (messageSoundContext.state !== 'running') throw new Error('新消息提示音无法播放，请检查声音设备和系统音量');
-  // 固定使用已静态提取的原提示音，不接受网页或事件指定的音频地址。
-  messageSoundAudio.currentTime = 0;
-  await messageSoundAudio.play();
+  return previous!==(accountUnread.has(id)?accountUnread.get(id):0);
 }
 
 function updateState(nextState) {
@@ -302,7 +284,7 @@ function updateState(nextState) {
   state = nextState;
   if(settingsDirty)serviceSettings.fill(state.settings,{preserveDraft:true});
   accountUnread.clear();
-  for (const id of new Set([...Object.keys(state.runtime?.newMessages||{}),...Object.keys(state.runtime?.nativeUnread||{})])) updateNewMessageCount(id,displayUnreadCount(id));
+  for (const account of state.accounts) updateNewMessageCount(account.id,displayUnreadCount(account.id));
   if (activePlatformFamily !== 'all' && !state.accounts.some(account => account.platform === activePlatformFamily)) activePlatformFamily = state.currentPlatform || 'all';
   if(renderChanged('theme',state.settings.theme))applyTheme();
   setText($('#account-count'),state.accounts.length);
@@ -320,8 +302,6 @@ function updateState(nextState) {
   translationServiceKey=nextTranslationServiceKey;
   renderToolLanguages();
   if (!settingsDirty&&renderChanged('settings',[state.settings,state.runtime?.windowPresentation?.error,state.runtime?.dataDir]))fillSettings();
-  const notificationFailure=state.runtime?.notificationFailure;
-  setText($('#setting-message-notice-status'),state.settings.messageNotice==='off' ? '系统通知已关闭；此项选择后立即保存' : notificationFailure ? notificationFailure.code==='HRESULT_803E0114' ? '最近一次系统通知被 Windows 阻止，请检查 Windows 的系统通知设置。' : '最近一次系统通知未能送达，请查看本地日志。' : '选择后立即保存；后台通知仅在未查看对应聊天时显示');
   if(renderChanged('about',[state.runtime?.version,state.runtime?.electron,state.runtime?.chrome,state.runtime?.node]))renderAbout();
   if (blockedChatAction?.scope === 'status' && selectedAccount()?.isOff) blockedChatAction = null;
   if (lastSelectedId !== state.selectedId) {
@@ -335,7 +315,7 @@ function updateState(nextState) {
     $('#browser-address').textContent = account?.url || '尚未选择账号';
     $('#browser-page-title').textContent = account?.name || '账号工作区';
   }
-  if(renderChanged('selected-state',[state.selectedId,selectedAccount(),state.groups,state.sharedStyles,state.settings,currentView,state.runtime?.readOnlyInspection,state.runtime?.translationCacheWarning]))renderSelectedAccount();
+  if(renderChanged('selected-state',[state.selectedId,selectedAccount(),getPlatform(selectedAccount()?.platform),state.groups,state.sharedStyles,state.settings,currentView,state.runtime?.readOnlyInspection,state.runtime?.translationCacheWarning]))renderSelectedAccount();
   microphonePermissions.refresh();
   refreshContextMenu();
   scheduleView();
@@ -347,7 +327,8 @@ function renderSidebarApps() {
   const markup = platforms.map(id => {
     const accounts = state.accounts.filter(account => account.platform === id), platform = getPlatform(id);
     const unread = accounts.reduce((sum,account) => sum + (account.isOff ? 0 : accountUnread.get(account.id) || 0),0);
-    unreadByPlatform.set(id,unread);
+    const pending=accounts.filter(account=>!account.isOff&&accountUnread.has(account.id)&&accountUnread.get(account.id)===null).length;
+    unreadByPlatform.set(id,{count:unread,pending});
     return ui`<button draggable="true" class="sidebar-app" data-platform-family="${escapeHTML(id)}" title="${escapeHTML(t(platform.name))} · ${accounts.length} 个账号 · 拖动排序" aria-label="${escapeHTML(t(platform.name))}账号">${platformIcon(platform)}<span class="sidebar-app-label">${escapeHTML(t(platform.name))}</span></button>`;
   }).join('');
   if(renderChanged('sidebar-markup',markup))rail.innerHTML=markup;
@@ -355,11 +336,11 @@ function renderSidebarApps() {
   for(const button of rail.querySelectorAll('[data-platform-family]')){
     toggleClass(button,'active',currentPage==='workspace'&&activePlatformFamily===button.dataset.platformFamily);
     const unread=unreadByPlatform.get(button.dataset.platformFamily);let badge=button.querySelector('.unread-badge');
-    if(!unread){badge?.remove();continue;}
+    if(!unread.count&&!unread.pending){badge?.remove();continue;}
     if(!badge){badge=document.createElement('small');badge.className='unread-badge';button.append(badge);}
-    setText(badge,Math.min(99,unread));
-    setAttribute(badge,'title',`未读 / 本地新消息 ${unread} 条，按各账号来源汇总`);
-    setAttribute(badge,'aria-label',`未读 / 本地新消息 ${unread} 条`);
+    setText(badge,unread.pending?'?':Math.min(99,unread.count));
+    const label=unread.pending?`未读同步未完成：${unread.pending} 个账号待同步，已同步账号合计 ${unread.count}`:`平台未读合计 ${unread.count}`;
+    setAttribute(badge,'title',label);setAttribute(badge,'aria-label',label);
   }
 }
 
@@ -380,7 +361,7 @@ function renderPlatforms() {
   const cards = list => list.map(platform => {
     const count = state.accounts.filter(account => account.platform === platform.id).length;
     const unavailable = platform.available === false;
-    const kind = unavailable ? escapeHTML(platform.reason || '原生程序 / 扩展运行链尚未接入') : platform.id === 'demo' ? '离线验证 · 非真实平台' : platform.id === 'custom' ? '添加 HTTPS 网页应用' : '自行登录 · 独立会话';
+    const kind = unavailable ? escapeHTML(platform.reason || '原生程序 / 扩展运行链尚未接入') : platform.kind === 'native' ? 'Signal Desktop · 独立会话' : platform.id === 'demo' ? '离线验证 · 非真实平台' : platform.id === 'custom' ? '添加 HTTPS 网页应用' : '自行登录 · 独立会话';
     return ui`<article class="platform-card${unavailable ? ' unavailable' : ''}" data-testid="platform-${escapeHTML(platform.id)}"><div class="platform-card-top">${platformIcon(platform)}<div><h3>${escapeHTML(t(platform.name))}</h3><div class="platform-kind">${kind}</div></div></div><div class="platform-card-footer"><span>${count ? `已添加 ${count} 个账号` : '尚未添加'}</span><button class="button" ${unavailable ? 'disabled title="此平台尚未接入"' : ''} data-add-platform="${escapeHTML(platform.id)}" aria-label="添加${escapeHTML(t(platform.name))}账号">＋ 添加</button></div></article>`;
   }).join('');
   const real = platforms.filter(platform => platform.id !== 'demo');
@@ -403,7 +384,7 @@ function renderAccounts() {
   const structureKey=JSON.stringify([vertical,activePlatformFamily,query,accounts.map(account=>[account.id,account.name,account.platform,account.groupId,account.isOff]),state.groups,state.groupOrder,[...collapsedGroups]]);
   if(structureKey===accountStructureKey&&$('#account-list').querySelectorAll('[data-select-account]').length===accounts.length){refreshAccountIndicators();return;}
   accountStructureKey=structureKey;
-  const tab = account => ui`<div draggable="true" class="account-item${account.id === state.selectedId ? ' active' : ''}${account.isOff ? ' is-off' : ''}${selectedDragAccounts.has(account.id) ? ' selected-drag' : ''}" role="button" tabindex="0" data-select-account="${escapeHTML(account.id)}" data-testid="account-${escapeHTML(account.id)}" aria-label="切换到${escapeHTML(account.name)}" aria-current="${account.id === state.selectedId}" title="${escapeHTML(account.name)} · ${account.isOff ? '会话已关闭' : '右键管理；Ctrl 点击多选拖动'}${state.runtime?.nativeUnread?.[account.id]?.state==='unavailable' ? ' · 未读同步暂不可用，不能据此认定没有未读' : ''}"><span class="account-tab-name">${escapeHTML(account.name)}</span>${account.isOff ? html('<span class="off-label">已关闭</span>') : accountUnread.get(account.id) ? ui`<span class="unread-badge" title="${escapeHTML(unreadDescription(account.id,accountUnread.get(account.id)))}" aria-label="${escapeHTML(unreadDescription(account.id,accountUnread.get(account.id)))}">${accountUnread.get(account.id)>99 ? '99+' : accountUnread.get(account.id)}</span>` : ''}${account.isOff ? ui`<span class="closed-tab-actions"><button type="button" data-resume-account="${escapeHTML(account.id)}" aria-label="打开${escapeHTML(account.name)}会话" title="打开会话">▶ <span>打开会话</span></button><button type="button" data-close-account="${escapeHTML(account.id)}" aria-label="关闭${escapeHTML(account.name)}窗口" title="关闭窗口">× <span>关闭窗口</span></button></span>` : ui`<button class="account-close" data-close-account="${escapeHTML(account.id)}" aria-label="关闭${escapeHTML(account.name)}窗口" title="关闭窗口">${window.FreeUIIcons.icon('close')}</button>`}</div>`;
+  const tab = account => ui`<div draggable="true" class="account-item${account.id === state.selectedId ? ' active' : ''}${account.isOff ? ' is-off' : ''}${selectedDragAccounts.has(account.id) ? ' selected-drag' : ''}" role="button" tabindex="0" data-select-account="${escapeHTML(account.id)}" data-testid="account-${escapeHTML(account.id)}" aria-label="切换到${escapeHTML(account.name)}" aria-current="${account.id === state.selectedId}" title="${escapeHTML(account.name)} · ${account.isOff ? '会话已关闭' : '右键管理；Ctrl 点击多选拖动'}${state.runtime?.nativeUnread?.[account.id]?.state==='unavailable' ? ' · 未读同步暂不可用，不能据此认定没有未读' : ''}"><span class="account-tab-name">${escapeHTML(account.name)}</span>${account.isOff ? html('<span class="off-label">已关闭</span>') : ''}${account.isOff ? ui`<span class="closed-tab-actions"><button type="button" data-resume-account="${escapeHTML(account.id)}" aria-label="打开${escapeHTML(account.name)}会话" title="打开会话">▶ <span>打开会话</span></button><button type="button" data-close-account="${escapeHTML(account.id)}" aria-label="关闭${escapeHTML(account.name)}窗口" title="关闭窗口">× <span>关闭窗口</span></button></span>` : ui`<button class="account-close" data-close-account="${escapeHTML(account.id)}" aria-label="关闭${escapeHTML(account.name)}窗口" title="关闭窗口">${window.FreeUIIcons.icon('close')}</button>`}</div>`;
   let content = accounts.map(tab).join('');
   if (vertical) {
     const platforms = activePlatformFamily === 'all' ? [...new Set(accounts.map(account => account.platform))] : [activePlatformFamily];
@@ -426,21 +407,23 @@ function messageActivityNotice() {
   if(['telegram-k','telegram-z'].includes(account.platform)){
     const activity=currentView.telegramActivity;
     if(!activity||activity.state==='ready')return '';
-    const reasons={'origin-unconfirmed':['网页来源无法确认','the page origin could not be confirmed'],'reader-unavailable':['页面载入后未检测到提醒适配器','the alert adapter was not found after page initialization'],'module-not-declared':['当前 Telegram 网页尚未提供会话模块','the current Telegram page has not provided its conversation module'],'module-load-failed':['Telegram 原生模块加载失败，本页内重试无法恢复','the native Telegram module failed to load and cannot be retried in this document'],'context-contract-unavailable':['当前 Telegram 模块的聊天接口不匹配','the current Telegram module has an unsupported chat interface'],'event-contract-unavailable':['页面初始化后未检测到所需消息监听接口','the required message listener interface was not found after page initialization'],'native-metadata-unavailable':['原生消息元数据暂不可用','native message metadata is temporarily unavailable'],'dedup-capacity-reached':['去重记录达到安全上限','deduplication records reached the safe limit'],'pending-capacity-reached':['待确认消息过多','too many messages are awaiting confirmation'],'event-counter-overflow':['本页来信计数超出可安全表示范围','this page arrival counter exceeded the safe range']};
+    const reasons={'origin-unconfirmed':['网页来源无法确认','the page origin could not be confirmed'],'reader-unavailable':['页面载入后未检测到未读适配器','the unread adapter was not found after page initialization'],'module-not-declared':['当前 Telegram 网页尚未提供会话模块','the current Telegram page has not provided its conversation module'],'module-load-failed':['Telegram 原生模块加载失败，本页内重试无法恢复','the native Telegram module failed to load and cannot be retried in this document'],'context-contract-unavailable':['当前 Telegram 模块的聊天接口不匹配','the current Telegram module has an unsupported chat interface'],'event-contract-unavailable':['页面初始化后未检测到所需消息监听接口','the required message listener interface was not found after page initialization'],'native-metadata-unavailable':['原生消息元数据暂不可用','native message metadata is temporarily unavailable'],'native-unread-unavailable':['平台未读计数暂不可用','native unread counts are temporarily unavailable']};
     if(!Object.hasOwn(reasons,activity.reason))return '';
     const incompatible=['module-not-declared','context-contract-unavailable','event-contract-unavailable'].includes(activity.reason);
-    if(state.settings?.locale==='en-US')return `Telegram new-message alerts are paused: ${reasons[activity.reason][1]}. Save any unsent draft, then refresh this account window to check again.${incompatible?' If this persists, this Telegram page version needs adapter support.':''} Messaging and translation have separate status indicators.`;
-    return `Telegram 新消息提醒检测已暂停：${reasons[activity.reason][0]}。请先保存未发送草稿，再刷新该账号窗口重新检测。${incompatible?'刷新后仍出现时，需要适配当前网页版本。':''}聊天与翻译请以各自状态为准。`;
+    if(state.settings?.locale==='en-US')return `Telegram unread synchronization is unavailable: ${reasons[activity.reason][1]}. Save any unsent draft, then refresh this account window to check again.${incompatible?' If this persists, this Telegram page version needs adapter support.':''} Messaging and translation have separate status indicators.`;
+    return `Telegram 未读同步暂不可用：${reasons[activity.reason][0]}。请先保存未发送草稿，再刷新该账号窗口重新检测。${incompatible?'刷新后仍出现时，需要适配当前网页版本。':''}聊天与翻译请以各自状态为准。`;
   }
-  const activity=currentView.waActivity;
-  if(!account||account.isOff||!['whatsapp','whatsapp-pure'].includes(account.platform)||activity?.state!=='unavailable')return '';
-  const reasons={'dedup-capacity-reached':'去重记录达到安全上限','pending-capacity-reached':'待确认消息过多','event-queue-overflow':'待处理通知过多','initial-collection-unconfirmed':'无法确认初始消息集合','dedup-storage-unavailable':'本地来信去重存储不可用','event-counter-overflow':'本页来信计数超出可安全表示范围'};
-  const reason=Object.hasOwn(reasons,activity.reason)?reasons[activity.reason]:'';
-  if(!reason)return '';
-  const english=state.settings?.locale==='en-US';
-  if(activity.reason==='dedup-storage-unavailable')return english?'New-message alerts are paused: local deduplication storage is unavailable. Check local storage, then refresh this account window. Platform messaging and translation remain available.':'新消息提醒检测已暂停：本地来信去重存储不可用。请检查本地存储后刷新该账号窗口；平台消息收发和翻译仍可使用。';
-  if(activity.reason==='event-counter-overflow')return english?'New-message alerts are paused: this page counter exceeded the safe range. Refresh this account window. Platform messaging and translation remain available.':'新消息提醒检测已暂停：本页来信计数超出可安全表示范围。请刷新该账号窗口；平台消息收发和翻译仍可使用。';
-  return `新消息提醒检测已暂停：${reason}。请在该账号的右键菜单选择“刷新窗口”重新检测。`;
+  return '';
+}
+
+function recoverChatIdentityNotice(view) {
+  if(!blockedChatAction||blockedChatAction.accountId!==state.selectedId||view.accountId!==state.selectedId||!['unidentified-conversation','conversation-conflict','conversation-unavailable','context-loading'].includes(blockedChatAction.code))return;
+  // Only a fresh complete report from this document proves recovery. Unread
+  // deltas and old/other-page reports must not borrow the previous context.
+  if(view.viewId!==currentView.viewId||view.navigationRevision!==currentView.navigationRevision||view.viewId===undefined||view.navigationRevision===undefined)return;
+  if(!view.conversationId||!view.conversationKey||view.conversationId!==blockedChatAction.conversationId||view.conversationKey!==blockedChatAction.conversationKey||!['private','group','channel'].includes(view.conversationType)||view.reason!=='')return;
+  blockedChatAction=null;
+  renderChatActionNotice();
 }
 
 function renderChatActionNotice() {
@@ -471,11 +454,33 @@ function renderAutoTranslationToggle(input, translation) {
   input.setAttribute('aria-checked',String(input.checked));
 }
 
+function renderNativeAccount(account, native) {
+  document.body.classList.toggle('native-account', native);
+  $('.workspace-diagnostics').hidden = native;
+  $('#account-tools .browser-toolbar').hidden = native;
+  const microphone = $('#microphone-permissions');
+  if (native) microphone.open = false;
+  microphone.hidden = native;
+  $('.workspace-smart-reply').hidden = native;
+  $('#signal-account-tools').hidden = !native;
+  $('#guest-loading-label').textContent = native ? '正在启动 Signal…' : '正在载入网页…';
+  if (!native) return;
+  const platform = getPlatform(account.platform);
+  const signal = currentView.signal;
+  const status = platform.available === false ? platform.reason : account.isOff ? '会话已关闭' :
+    currentView.error || (signal?.status === 'ready' ? (signal.linked === null ? '正在确认 Signal 关联状态…' : signal.linked ? 'Signal 已关联，平台连接未验证' : '请在 Signal 中关联设备') :
+      signal?.status === 'stopping' ? '正在关闭 Signal…' : currentView.loading || signal?.status === 'starting' ? '正在启动 Signal…' : 'Signal 会话尚未就绪');
+  setText($('#signal-session-status'), status);
+  $('#signal-restart').disabled = platform.available === false || account.isOff || !!currentView.loading;
+}
+
 function renderSelectedAccount() {
   renderChatActionNotice();
   renderTelegramLocalization();
   const account = selectedAccount(), translation = $('#translation-scope').value === 'conversation' ? effectiveTranslation() : {...account?.translation,...state.sharedStyles?.[account?.platform]};
+  const native = usesNativeWindow(account);
   const context = conversation(), closed = !!account?.isOff, accountTranslationOn = !!(account?.translation?.incoming || account?.translation?.outgoing), accountChineseRequired = account?.translation?.prohibitChinese === true;
+  renderNativeAccount(account,native);
   renderSmartReply();
   $('#workspace-empty').hidden = !!account && !closed;
   $('#workspace-empty h2').textContent = closed ? '该账号会话已关闭' : state.accounts.length ? '选择一个账号，继续对话' : '开启你的第一个对话';
@@ -489,8 +494,10 @@ function renderSelectedAccount() {
   $('#toggle-translation-quickbar').setAttribute('aria-expanded',String(quickbarExpanded));
   $('#translation-scope option[value=conversation]').disabled = !context.id;
   if (!context.id && $('#translation-scope').value === 'conversation') { $('#translation-scope').value = 'account'; return renderSelectedAccount(); }
-  $('#conversation-label').disabled = !context.id;
-  $('#conversation-label').textContent = context.id ? `对象：${context.id.slice(0,50)} · ${{private:'私聊',group:'群聊',channel:'频道',unknown:'类型未知'}[context.kind] || '类型未知'}` : '当前对象无稳定标识，仅可设置账号默认';
+  $('#conversation-label').disabled = native || !context.id;
+  $('#conversation-label').title = native ? '当前 Signal 会话' : '设置当前聊天对象类型';
+  const conversationTitle = native && currentView.conversationTitle || context.id;
+  $('#conversation-label').textContent = context.id ? `对象：${conversationTitle.slice(0,50)} · ${{private:'私聊',group:'群聊',channel:'频道',unknown:'类型未知'}[context.kind] || '类型未知'}` : '当前对象无稳定标识，仅可设置账号默认';
   $('#conversation-reset').hidden = $('#translation-scope').value !== 'conversation' || !account?.chatSettings?.[context.id];
   renderAutoTranslationToggle($('#auto-translation-toggle'),translation);
   renderQuickField('outgoing-to',translation.outgoingTo || 'en',languageOptions(translation.outgoingTo || 'en',false));
@@ -505,7 +512,8 @@ function renderSelectedAccount() {
   const groupPaused = ['group','channel'].includes(context.kind) && !effective.group;
   const translationNote = !account ? '' : !accountTranslationOn ? masterOffNote : groupPaused ? '群组/频道翻译已关闭；当前会话仅显示原文。' : context.id ? `当前聊天自动翻译开关：${effective.incoming || effective.outgoing ? '已开启' : '已关闭'}；账号总开关已开启。` : '账号总开关已开启。';
   const chineseNote = !account ? '' : accountChineseRequired ? '禁止发汉字：账号强制开启，当前聊天不能关闭。' : effective.prohibitChinese ? '禁止发汉字：当前聊天已开启。' : '禁止发汉字：已关闭。';
-  $('#quick-language').textContent = [translationNote,chineseNote].filter(Boolean).join(' ');
+  const nativeSendNote = native && effective.outgoing && !groupPaused ? '需要翻译时，Signal 会先把译文填入草稿，核对后再次发送。' : '';
+  $('#quick-language').textContent = [translationNote,chineseNote,nativeSendNote].filter(Boolean).join(' ');
   $('#quick-language').title = '字号与颜色在同平台账号间共享；通道和语言按所选范围保存。群聊与频道按群翻译开关处理；无法识别来源的消息暂停自动翻译。';
   for (const id of ['auto-translation-toggle','outgoing-to','quick-to','quick-provider','quick-group','quick-prohibit-chinese','quick-font-size','quick-font-color']) $('#'+id).disabled = !account;
   $('#quick-group').disabled = !account || ($('#translation-scope').value === 'conversation' && !account.translation.group);
@@ -514,11 +522,11 @@ function renderSelectedAccount() {
   $('#quick-prohibit-chinese').title = accountChineseRequired && $('#translation-scope').value === 'conversation' ? '账号禁止发汉字总开关已强制开启；请在“账号默认”范围关闭。' : '账号开启后所有聊天强制禁止发汉字；账号关闭时，当前聊天仍可单独开启。';
   $('#auto-translation-toggle').disabled = !account || ($('#translation-scope').value === 'conversation' && !accountTranslationOn);
   $('#auto-translation-toggle').title = !accountTranslationOn ? masterOffNote : $('#translation-scope').value === 'account' ? '账号总开关；关闭后所有聊天仅显示原文，翻译区和入口隐藏。' : '当前聊天的自动翻译偏好；账号总开关关闭时暂停生效。';
-  renderChatStatus();
+  if (!native) renderChatStatus();
   $('#current-account-edit').disabled = !account;
-  $$('[data-navigate]').forEach(button => { button.disabled = !account || closed; });
-  $('#browser-back').disabled = !account || closed || !currentView.canGoBack;
-  $('#browser-forward').disabled = !account || closed || !currentView.canGoForward;
+  $$('[data-navigate]').forEach(button => { button.disabled = native || !account || closed; });
+  $('#browser-back').disabled = native || !account || closed || !currentView.canGoBack;
+  $('#browser-forward').disabled = native || !account || closed || !currentView.canGoForward;
   $('#browser-reload').textContent = currentView.loading ? '×' : '↻'; $('#browser-reload').dataset.navigate = currentView.loading ? 'stop' : 'reload';
   if (closed) $('#guest-loading').hidden = true;
   refreshContextMenu();
@@ -548,7 +556,7 @@ function renderChatStatus() {
   const activityNotice=messageActivityNotice();
   $('#chat-status').dataset.activityState=(['telegram-k','telegram-z'].includes(account?.platform)?currentView.telegramActivity:currentView.waActivity)?.state||'unknown';
   if (!account) { $('#chat-status').textContent = '选择账号后检测聊天页面适配状态。'; summary.textContent = ''; return; }
-  if (!status) { $('#chat-status').textContent = activityNotice||'正在检测聊天页面；请先登录并进入会话。'; summary.textContent = activityNotice?'提醒检测已暂停':'待检测'; return; }
+  if (!status) { $('#chat-status').textContent = activityNotice||'正在检测聊天页面；请先登录并进入会话。'; summary.textContent = activityNotice?'未读同步暂不可用':'待检测'; return; }
   const label = value => value === true ? '可用' : value === false ? '不可用' : '待检测';
   const translatedCount = Number.isFinite(Number(status.translatedCount)) ? Number(status.translatedCount) : 0;
   const translation = effectiveTranslation();
@@ -562,7 +570,7 @@ function renderChatStatus() {
   $('#chat-status').dataset.canRead = String(!!status.canRead);
   $('#chat-status').dataset.canCompose = String(!!status.canCompose);
   summary.textContent = status.canRead || status.canCompose ? `已适配 · ${translatedCount}` : '查看适配';
-  if(activityNotice){$('#chat-status').textContent+=' '+activityNotice;summary.textContent+=' · 提醒检测已暂停';}
+  if(activityNotice){$('#chat-status').textContent+=' '+activityNotice;summary.textContent+=' · 未读同步暂不可用';}
   if(state.settings.voice?.enabled && currentView.voiceStatus?.reason === 'new-voice-unconfirmed') {
     $('#chat-status').textContent += ' 自动语音识别尚未就绪，可点击单条语音翻译；文字翻译不受此状态影响。';
     summary.textContent += ' · 语音可手动翻译';
@@ -603,8 +611,7 @@ function fillSettings(saved=false) {
   $('#setting-theme').value = settings.theme || 'light';
   $('#setting-layout').value = settings.layout || 'horizontal';
   $('#setting-helper-style').value = settings.helperStyle || 'panel';
-  $('#setting-message-notice').value = settings.messageNotice || 'background';
-  for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-confirm-send','confirmSend'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration'],['setting-message-sound','messageSound']]) $('#'+id).checked = settings[key] ?? ['confirmSend','hardwareAcceleration','messageSound'].includes(key);
+  for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-confirm-send','confirmSend'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration']]) $('#'+id).checked = settings[key] ?? ['confirmSend','hardwareAcceleration'].includes(key);
   $('#setting-history-manual').checked = !settings.historyTranslation;
   $('#setting-client-show-type').value=String(settings.clientShowType);
   const closeModes=[['1',t('最小化系统')],['2',t('退出系统')]];
@@ -642,7 +649,7 @@ function renderAppUpdate() {
 function viewPayload() {
   const rect = $('#guest-area').getBoundingClientRect();
   const visible = workspaceVisible() && !!selectedAccount() && !selectedAccount().isOff && !modalActive && !contextMenu?.covered && !document.hidden && rect.width > 0 && rect.height > 0;
-  return {visible,...(visible ? {bounds:{x:Math.round(rect.x),y:Math.round(rect.y),width:Math.max(1,Math.floor(rect.width)),height:Math.max(1,Math.floor(rect.height))}} : {}),...(contextMenu?.covered&&contextMenu.backgroundURL ? {frameScope:{accountId:contextMenu.backgroundId,viewId:contextMenu.backgroundViewId,url:contextMenu.backgroundURL,navigationRevision:contextMenu.backgroundRevision}} : {})};
+  return {visible,...(visible ? {bounds:{x:Math.round(rect.x),y:Math.round(rect.y),width:Math.max(1,Math.floor(rect.width)),height:Math.max(1,Math.floor(rect.height))}} : {}),...(contextMenu?.covered ? {menuAccountId:contextMenu.backgroundId} : {}),...(contextMenu?.covered&&contextMenu.backgroundURL ? {frameScope:{accountId:contextMenu.backgroundId,viewId:contextMenu.backgroundViewId,url:contextMenu.backgroundURL,navigationRevision:contextMenu.backgroundRevision}} : {})};
 }
 
 function syncView() {
@@ -785,9 +792,7 @@ async function handleChatEvent(event) {
   }
   if(event?.inputMode==='auxiliary'||event?.stagedNative){
     if(event.accountId!==state.selectedId||!workspaceVisible())return;
-    if(event.stage==='translating')toast('正在翻译，原文已保留');
-    else if(event.stage==='ready')toast('译文已填入原网页，再按 Enter 发送');
-    else if(event.stage==='error')toast(event.error||'翻译未完成，原文已保留',true);
+    if(event.stage==='error')toast(event.error||'翻译未完成，原文已保留',true);
     else if(event.stage==='cancel-failed')toast(event.error||'无法确认取消结果，请核对网页聊天记录',true);
     return;
   }
@@ -804,7 +809,8 @@ async function handleChatEvent(event) {
   if(event?.stage==='blocked'){
     if(event.accountId!==state.selectedId||!workspaceVisible())return;
     if(event.code?.startsWith('caption-')&&(event.conversationKey!==currentView.conversationKey||event.conversationId!==currentView.conversationId))return;
-    blockedChatAction={accountId:event.accountId,code:event.code,conversationKey:event.conversationKey,error:event.error||'本次未发送，草稿已保留，请检查当前会话的适配状态。'};
+    if((Object.hasOwn(event,'conversationKey')&&event.conversationKey!==(currentView.conversationKey??''))||(Object.hasOwn(event,'conversationId')&&event.conversationId!==(currentView.conversationId??'')))return;
+    blockedChatAction={accountId:event.accountId,code:event.code,conversationId:event.conversationId,conversationKey:event.conversationKey,error:event.error||'本次未发送，草稿已保留，请检查当前会话的适配状态。'};
     renderChatActionNotice();toast(blockedChatAction.error,true);return;
   }
   if(event?.stage==='translating'&&event.accountId===state.selectedId){blockedChatAction=null;renderChatActionNotice();}
@@ -909,6 +915,7 @@ async function accountModal(platformId, accountId, groupId) {
   if (!account && state.accounts.filter(item => item.platform === platform.id).length >= 100) throw new Error('单平台最多添加 100 个账号');
   const translation = {...{incoming:!account,outgoing:!account,from:'auto',to:'zh',outgoingTo:'en',fontSize:16,fontColor:'#18a058',prohibitChinese:!account,provider:'default',model:'',group:false},...account?.translation,...state.sharedStyles?.[platform.id]};
   const selectors = account?.chatSelectors || {}, proxy = account?.proxy || {}, custom = ['custom','custom-app'].includes(platform.id);
+  const native = platform.kind === 'native', legacyProxy = native && proxy.enabled;
   const proxyFields={protocol:'http',host:'',port:''};
   if(proxy.server)try{const url=new URL(proxy.server);proxyFields.protocol=url.protocol.slice(0,-1);proxyFields.host=url.hostname;proxyFields.port=url.port||(url.protocol==='https:'?'443':url.protocol==='http:'?'80':'');}catch{}
   const proxyProtocols=[['http','http'],['https','https'],['socks5','socks5']];
@@ -933,6 +940,7 @@ async function accountModal(platformId, accountId, groupId) {
     ${field(t('窗口名称'),ui`<input name="name" data-testid="account-name" maxlength="80" required value="${escapeHTML(name)}" autocomplete="off">`)}
     ${custom ? field(t('网页地址'),ui`<input name="url" data-testid="account-url" type="text" required value="${escapeHTML(account?.url || platform.url || '')}" placeholder="https://" spellcheck="false">`,true)+field('UA',ui`<select name="userAgent" data-testid="account-user-agent">${options(userAgentOptions,savedUA)}</select>`,true) : ''}
     ${translationFields}
+    ${native ? legacyProxy ? toggle('关闭旧代理','disableLegacyProxy',false,html('<small>Signal 当前连接需要关闭旧代理。保存后保留已填写的服务器和凭据。</small>'),true) : '' : ui`
     ${toggle(t('独立IP代理'),'proxyEnabled',proxy.enabled)}
     <label id="proxy-protocol-field" class="account-setting"${proxy.enabled ? '' : ' hidden'}><span>协议</span><select name="proxyProtocol" data-testid="proxy-protocol">${options(proxyProtocols,proxyFields.protocol)}</select></label>
     <div id="proxy-fields" class="account-proxy-fields account-setting-wide"${proxy.enabled ? '' : ' hidden'}>
@@ -942,12 +950,12 @@ async function accountModal(platformId, accountId, groupId) {
       ${field(t('IP密码'),ui`<input name="proxyPassword" maxlength="2000" type="password" autocomplete="new-password" placeholder="${proxy.hasPassword ? '已保存，留空保留同址密码' : t('如有填此处')}">`)}
       <label class="account-proxy-parse account-setting-wide"><span class="sr-only">自动解析拆分</span><input name="proxyParse" data-testid="proxy-parse" maxlength="3000" autocomplete="off" spellcheck="false" placeholder="自动解析拆分 协议://主机:端口:账号:密码"></label><p id="proxy-parse-error" class="inline-error account-setting-wide" role="alert" hidden></p>
       <p class="form-note account-setting-wide">自动拆分不接受 IPv6 和含冒号的密码，请在独立字段填写。SOCKS5 支持账号密码；SOCKS4 不支持账号密码。修改代理后保存前检测连通性及出口 IP/国家（myip.com）；失败不会改用直连。</p><p id="account-proxy-check-status" class="form-note account-setting-wide" role="status" aria-live="polite"></p>
-    </div></div>
-    <details class="account-advanced account-local-settings"${custom ? ' open' : ''}><summary>更多本地设置</summary><div class="form-grid"><label>账号分组<select name="groupId" data-testid="account-group">${options(groupsFor(platform.id).map(group => [group.id,group.name]),account?.groupId || groupId || 'default')}</select></label><label class="checkbox-field"><input name="muted" type="checkbox"${account?.muted ? ' checked' : ''}>静音此账号</label>${!custom ? ui`<label class="span-two">应用地址<input name="url" data-testid="account-url" type="url" required value="${escapeHTML(account?.url || platform.url || '')}"${platform.id === 'demo' ? ' readonly' : ''}></label>` : ''}<label>标记颜色<input name="color" type="color" value="${safeColor(account?.color || platform.color)}"></label></div></details>
+    </div>`}</div>
+    <details class="account-advanced account-local-settings"${custom ? ' open' : ''}><summary>更多本地设置</summary><div class="form-grid"><label>账号分组<select name="groupId" data-testid="account-group">${options(groupsFor(platform.id).map(group => [group.id,group.name]),account?.groupId || groupId || 'default')}</select></label>${native ? '' : ui`<label class="checkbox-field"><input name="muted" type="checkbox"${account?.muted ? ' checked' : ''}>静音此账号</label>`}${!custom && !native ? ui`<label class="span-two">应用地址<input name="url" data-testid="account-url" type="url" required value="${escapeHTML(account?.url || platform.url || '')}"${platform.id === 'demo' ? ' readonly' : ''}></label>` : ''}<label>标记颜色<input name="color" type="color" value="${safeColor(account?.color || platform.color)}"></label></div></details>
     ${custom ? ui`<details class="account-advanced"><summary>自定义网页 · 高级适配设置</summary><p class="form-note">选择器仅在匹配成功时提供文本识别和草稿填入。未知会话类型下自动翻译按群翻译规则暂停。</p><div class="form-grid"><label class="span-two">接收消息选择器<input name="selectorIncoming" data-testid="account-selector-incoming" maxlength="1000" value="${escapeHTML(selectors.incoming || '')}"></label><label class="span-two">输入框选择器<input name="selectorComposer" data-testid="account-selector-composer" maxlength="1000" value="${escapeHTML(selectors.composer || '')}"></label><label class="span-two">发送按钮选择器<input name="selectorSend" data-testid="account-selector-send" maxlength="1000" value="${escapeHTML(selectors.send || '')}"></label></div></details>` : ''}
     <p class="account-service-note">API 地址与凭据在全局设置管理；通道和模型可按账号或聊天对象选择。字号和颜色在同平台共享。类型未知且群翻译关闭时，自动翻译暂停。</p><div id="modal-error" class="inline-error" role="alert" hidden></div></div><div class="modal-footer"><button class="button primary" type="submit" data-testid="account-save">保存</button></div></form>`,'account')) return;
   const form = $('#account-form'), fields = form.elements;
-  fields.proxyEnabled.dataset.testid = 'proxy-enabled';
+  if (legacyProxy) fields.disableLegacyProxy.dataset.testid = 'signal-disable-legacy-proxy';
   let groupConfirmed = translation.group === true;
   if (!custom) {
     fields.autoTranslation.dataset.testid = 'account-auto-translation';
@@ -970,10 +978,13 @@ async function accountModal(platformId, accountId, groupId) {
     });
     fields.provider.onchange = () => { fields.model.disabled = fields.provider.value === 'google'; }; fields.provider.onchange();
   }
+  let parseProxy, proxyServer;
+  if (!native) {
+  fields.proxyEnabled.dataset.testid = 'proxy-enabled';
   fields.proxyEnabled.onchange = () => { $('#proxy-fields').hidden = !fields.proxyEnabled.checked; $('#proxy-protocol-field').hidden = !fields.proxyEnabled.checked; fields.proxyHost.required = fields.proxyEnabled.checked; fields.proxyPort.required = fields.proxyEnabled.checked; }; fields.proxyEnabled.onchange();
   let proxyParseRevision=0,proxyParseTimer;
   const parseError=$('#proxy-parse-error');
-  const parseProxy=async()=>{
+  parseProxy=async()=>{
     clearTimeout(proxyParseTimer);const value=fields.proxyParse.value,revision=++proxyParseRevision;
     if(!value){parseError.hidden=true;return;}
     const operation=invoke('parseProxyInput',{value});
@@ -986,7 +997,7 @@ async function accountModal(platformId, accountId, groupId) {
   fields.proxyParse.oninput=()=>{clearTimeout(proxyParseTimer);proxyParseRevision++;proxyParseTimer=setTimeout(()=>parseProxy().catch(()=>{}),150);};
   fields.proxyParse.onchange=()=>parseProxy().catch(()=>{});
   for(const field of ['proxyProtocol','proxyHost','proxyPort','proxyUsername','proxyPassword'])fields[field].addEventListener('input',()=>{proxyParseRevision++;clearTimeout(proxyParseTimer);fields.proxyParse.value='';parseError.hidden=true;});
-  const proxyServer=()=>{
+  proxyServer=()=>{
     const protocol=fields.proxyProtocol.value,host=fields.proxyHost.value.trim(),port=fields.proxyPort.value.trim();
     if(protocol===proxyFields.protocol&&host===proxyFields.host&&port===proxyFields.port)return proxy.server||'';
     if(!host&&!port)return '';
@@ -994,13 +1005,31 @@ async function accountModal(platformId, accountId, groupId) {
     const address=host.includes(':')&&!host.startsWith('[')?'['+host+']':host;
     return protocol+'://'+address+':'+port;
   };
+  }
   form.onsubmit = event => { event.preventDefault(); submitModal(form,async () => {
     const serial = ++pageSerial, owner = modalSerial;
-    if(fields.proxyEnabled.checked&&fields.proxyParse.value)await parseProxy();
+    if(legacyProxy && !fields.disableLegacyProxy.checked) {
+      fields.disableLegacyProxy.focus();
+      throw new Error('请确认关闭旧代理后再保存');
+    }
+    if(!native && fields.proxyEnabled.checked && fields.proxyParse.value)await parseProxy();
     if(!form.isConnected||$('#account-form')!==form||!$('#modal').open)return;
-    const payload = {...(account ? {id:account.id} : {}),platform:platform.id,name:fields.name.value.trim(),url:fields.url.value.trim(),...(custom?{userAgent:fields.userAgent.value}:{}),groupId:fields.groupId.value,color:fields.color.value,muted:fields.muted.checked,translation:custom ? translation : {...translation,incoming:fields.autoTranslation.checked,outgoing:fields.autoTranslation.checked,from:'auto',to:fields.to.value,outgoingTo:fields.outgoingTo.value,fontSize:Number(fields.fontSize.value),fontColor:fields.fontColor.value,prohibitChinese:fields.prohibitChinese.checked,group:fields.group.checked,provider:fields.provider.value,model:fields.model.value.trim()},chatSelectors:custom ? {incoming:fields.selectorIncoming.value.trim(),composer:fields.selectorComposer.value.trim(),send:fields.selectorSend.value.trim()} : selectors,proxy:{enabled:fields.proxyEnabled.checked,server:proxyServer(),username:fields.proxyUsername.value,password:fields.proxyPassword.value}};
+    const payload = {
+      ...(account ? {id:account.id} : {}), platform:platform.id, name:fields.name.value.trim(),
+      groupId:fields.groupId.value, color:fields.color.value,
+      translation:custom ? translation : {...translation,incoming:fields.autoTranslation.checked,outgoing:fields.autoTranslation.checked,from:'auto',to:fields.to.value,outgoingTo:fields.outgoingTo.value,fontSize:Number(fields.fontSize.value),fontColor:fields.fontColor.value,prohibitChinese:fields.prohibitChinese.checked,group:fields.group.checked,provider:fields.provider.value,model:fields.model.value.trim()}
+    };
+    if (native) {
+      if (legacyProxy) payload.proxy = {enabled:false};
+    } else {
+      Object.assign(payload, {
+        url:fields.url.value.trim(), ...(custom ? {userAgent:fields.userAgent.value} : {}), muted:fields.muted.checked,
+        chatSelectors:custom ? {incoming:fields.selectorIncoming.value.trim(),composer:fields.selectorComposer.value.trim(),send:fields.selectorSend.value.trim()} : selectors,
+        proxy:{enabled:fields.proxyEnabled.checked,server:proxyServer(),username:fields.proxyUsername.value,password:fields.proxyPassword.value}
+      });
+    }
     if (payload.translation.group && !groupConfirmed) throw new Error('请先确认开启群组与频道翻译');
-    const changedProxy=payload.proxy.enabled&&(!proxy.enabled||payload.proxy.server!==proxy.server||payload.proxy.username!==(proxy.username||'')||!!payload.proxy.password);
+    const changedProxy=!native&&payload.proxy.enabled&&(!proxy.enabled||payload.proxy.server!==proxy.server||payload.proxy.username!==(proxy.username||'')||!!payload.proxy.password);
     if(changedProxy){
       const requestId=crypto.randomUUID(),snapshot=JSON.stringify([...new FormData(form).entries()]),status=$('#account-proxy-check-status');
       form.dataset.proxyCheckRequest=requestId;status.textContent='正在检测代理连通性与出口 IP…';
@@ -1047,6 +1076,11 @@ function closeContextMenu(restoreView = true, restoreFocus = false) {
     const anchor = previous.kind === 'account' ? $('[data-select-account="'+previous.id+'"]') : previous.anchor;
     if (anchor?.isConnected) anchor.focus({preventScroll:true});
   }
+  if (previous.native) {
+    clearContextFrame();
+    invoke('closeNativeContextMenu',{serial:previous.serial}).catch(error=>toast(errorMessage(error),true));
+    return;
+  }
   const closedSerial=menuSerial;
   if (restoreView) syncView().then(()=>{if(!contextMenu&&menuSerial===closedSerial)clearContextFrame();}).catch(error=>{clearContextFrame();toast(errorMessage(error),true);});
   else clearContextFrame();
@@ -1056,29 +1090,44 @@ function clearContextFrame() {
   const frame=$('#context-view-frame'); frame.hidden=true;frame.removeAttribute('src');
 }
 
-async function openContextMenu(target, markup, extra = '') {
+async function openContextMenu(target, markup, extra = '', nativeItems = []) {
   const serial = ++menuSerial;
   contextMenu = {...target,serial,anchor:document.activeElement,covered:false,backgroundId:state.selectedId};
+  const accountId=state.selectedId,current=()=>contextMenu?.serial===serial&&state.selectedId===accountId;
   $('#account-context-menu').hidden = true; $('#account-context-submenu').hidden = true;
   try {
-    // Capture while the native guest is still visible, then decode its in-memory
-    // frame before detaching it so HTML menus can draw above the same picture.
-    await syncView();
-    if (contextMenu?.serial !== serial) return null;
-    const captured=await invoke('captureView',{accountId:state.selectedId});
-    if (contextMenu?.serial !== serial) return null;
+    if (usesNativeWindow() && workspaceVisible() && !modalActive && !selectedAccount()?.isOff) {
+      contextMenu.native=true;
+      clearContextFrame();
+      const choice=await invoke('popupNativeContextMenu',{...target,selectedId:accountId,serial,items:nativeItems});
+      if(!current())return null;
+      if(!choice){closeContextMenu(false);return null;}
+      contextMenu.nativeChoice=choice;
+      return serial;
+    }
+    // The live picture is decoration, not a prerequisite for recovery actions.
+    // Do not activate/wait for an unhealthy guest just to open its account menu.
+    let timer,previewExpired=false;
+    const preview=(async()=>{
+      const captured=await invoke('captureView',{accountId});
+      if(previewExpired||!current()||!captured.frame)return {captured:null};
+      if(captured.accountId!==accountId)throw new Error('当前账号已变化，请重新打开菜单');
+      const image=new Image();image.src=captured.frame;await image.decode();
+      return {captured};
+    })().catch(error=>({error}));
+    let outcome;
+    try{outcome=await Promise.race([preview,new Promise(resolve=>{timer=setTimeout(()=>{previewExpired=true;resolve({error:new Error('网页预览等待超时')});},350);})]);}
+    finally{clearTimeout(timer);}
+    if(!current()){if(contextMenu?.serial===serial)closeContextMenu();return null;}
+    const captured=outcome.captured;
     const frame=$('#context-view-frame');
-    if(captured.frame){
-      if(captured.accountId!==state.selectedId)throw new Error('当前账号已变化，请重新打开菜单');
-      frame.src=captured.frame;await frame.decode();
-      if(contextMenu?.serial!==serial)return null;
+    if(captured?.frame){
+      frame.src=captured.frame;
       contextMenu.backgroundURL=captured.url;contextMenu.backgroundViewId=captured.viewId;contextMenu.backgroundRevision=captured.navigationRevision;frame.hidden=false;
-      await new Promise(resolve=>requestAnimationFrame(resolve));
-      if(contextMenu?.serial!==serial)return null;
     }else clearContextFrame();
     contextMenu.covered=true;await syncView();
-    if (contextMenu?.serial !== serial) return null;
-    const panel = $('#account-context-menu'); panel.innerHTML = markup;
+    if(!current()){if(contextMenu?.serial===serial)closeContextMenu();return null;}
+    const panel = $('#account-context-menu'); panel.innerHTML = markup+(outcome.error?'<p class="context-menu-note" role="status">'+escapeHTML(t('网页预览暂不可用，账号菜单仍可使用。'))+'</p>':'');
     $('#account-context-submenu').innerHTML = extra;
     positionContextPanel(panel,target.x,target.y);
     panel.querySelector('[role=menuitem]:not(:disabled)')?.focus({preventScroll:true});
@@ -1116,17 +1165,54 @@ function refreshContextMenu() {
 
 async function accountMenu(id, position) {
   const account = state.accounts.find(item=>item.id===id); if (!account) return;
+  const native = usesNativeWindow(account), available = getPlatform(account.platform).available !== false;
   const current = id === state.selectedId, layout = state.settings.layout || 'horizontal';
   const peers = platformAccounts(account.platform,layout).filter(item=>layout !== 'vertical' || item.groupId===account.groupId), index = peers.findIndex(item=>item.id===id);
   const anchor = $('[data-select-account="'+id+'"]')?.getBoundingClientRect();
   const point = position || {x:anchor?.right || 60,y:anchor?.bottom || 60};
-  const button = (key,label,disabled = false,attrs = '') => ui`<button type="button" role="menuitem" id="${key}"${disabled ? ' disabled' : ''} ${attrs}>${label}</button>`;
+  const selectedId=state.selectedId,primaryItems=[],extraItems=[];
+  let menuItems=primaryItems;
+  const button = (key,label,disabled = false,attrs = '') => {
+    menuItems.push({id:key,label:key==='menu-local-more'?t('本地功能'):String(label),enabled:!disabled});
+    return ui`<button type="button" role="menuitem" id="${key}"${disabled ? ' disabled' : ''} ${attrs}>${label}</button>`;
+  };
+  const separator=()=>{menuItems.push({type:'separator'});return '<hr>';};
   const zoom = Number(account.zoomLevel || 100);
-  const primary = (current ? button('menu-refresh',t('刷新窗口'),false,'data-current-only') + button('menu-edit',t('修改窗口'),false,'data-current-only') : '') + button('menu-suspend',t('关闭会话'),account.isOff) + button('menu-remove',t('关闭窗口')) + '<hr>' + button('menu-home',t('回到主页'),account.isOff) + button('menu-reload-all',t('刷新全部窗口')) + button('menu-close-all',t('关闭全部窗口')) + button('menu-ip',t('查看窗口IP'),account.isOff) + (current ? '<hr>' + button('menu-logs',t('日志目录'),false,'data-current-only') + button('menu-toggle-translations',t('显隐译文'),account.isOff,'data-current-only data-live-required="true"') + ui`<div class="context-zoom-row"><span id="menu-zoom-label">比例：${zoom} %</span><button type="button" role="menuitem" id="menu-zoom-in" aria-label="放大网页" data-current-only data-live-required="true">＋</button><button type="button" role="menuitem" id="menu-zoom-out" aria-label="缩小网页" data-current-only data-live-required="true">−</button><button type="button" role="menuitem" id="menu-zoom-reset" data-current-only data-live-required="true">重置</button></div>` : '') + '<div class="context-history-row">' + button('menu-back',t('后退'),account.isOff) + button('menu-forward',t('前进'),account.isOff) + '</div><hr>' + button('menu-local-more',html('本地功能 <span aria-hidden="true">›</span>'),false,'aria-haspopup="menu" aria-expanded="false"');
-  const extra = button('menu-environment-templates','网页环境模板') + (['whatsapp','telegram-k'].includes(account.platform)?button('menu-broadcast','群发',account.isOff)+button('menu-timer','定时任务',account.isOff):'') + button('menu-open',account.isOff ? t('打开会话') : '进入账号') + button('menu-up','向前移动',index===0) + button('menu-down','向后移动',index===peers.length-1) + (current ? button('menu-web-tools','账号工具') + button('menu-diagnostics','查看适配检测') + button('menu-manual-translation',t('翻译工具')) + button('menu-smart-reply','智能回复',$('#smart-reply').disabled) : '') + button('menu-manage-groups','管理分组') + ui`<label class="context-move-group">移动到分组<select id="menu-group">${options(groupsFor(account.platform).map(group=>[group.id,group.name]),account.groupId)}</select></label>` + (current ? ui`<p class="context-menu-note">${escapeHTML($('#smart-reply-note').textContent)}</p>` : '');
-  const serial = await openContextMenu({kind:'account',id,platform:account.platform,...point},primary,extra);
+  const primary = (current && (!native || available) ? button('menu-refresh',native ? '重新启动 Signal' : t('刷新窗口'),native && account.isOff,native ? 'data-current-only data-live-required="true"' : 'data-current-only') +
+    button('menu-edit',t('修改窗口'),false,'data-current-only') : '') +
+    button('menu-suspend',t('关闭会话'),account.isOff) + button('menu-remove',t('关闭窗口')) + separator() +
+    (native ? '' : button('menu-home',t('回到主页'),account.isOff) + button('menu-reload-all',t('刷新全部窗口'))) +
+    button('menu-close-all',t('关闭全部窗口')) +
+    (native ? '' : button('menu-ip',t('查看窗口IP'),account.isOff) + (current ? separator() +
+    button('menu-logs',t('日志目录'),false,'data-current-only') + button('menu-toggle-translations',t('显隐译文'),account.isOff,'data-current-only data-live-required="true"') +
+    ui`<div class="context-zoom-row"><span id="menu-zoom-label">比例：${zoom} %</span><button type="button" role="menuitem" id="menu-zoom-in" aria-label="放大网页" data-current-only data-live-required="true">＋</button><button type="button" role="menuitem" id="menu-zoom-out" aria-label="缩小网页" data-current-only data-live-required="true">−</button><button type="button" role="menuitem" id="menu-zoom-reset" data-current-only data-live-required="true">重置</button></div>` : '') +
+    '<div class="context-history-row">' + button('menu-back',t('后退'),account.isOff) + button('menu-forward',t('前进'),account.isOff) + '</div>') +
+    separator() + button('menu-local-more',html('本地功能 <span aria-hidden="true">›</span>'),false,'aria-haspopup="menu" aria-expanded="false"');
+  menuItems=extraItems;
+  const extra = (native ? '' : button('menu-environment-templates','网页环境模板')) +
+    (['whatsapp','telegram-k','telegram-z'].includes(account.platform)?button('menu-broadcast','群发',account.isOff)+button('menu-timer','定时任务',account.isOff):'') +
+    button('menu-open',account.isOff ? t('打开会话') : '进入账号',native && !available) +
+    button('menu-up','向前移动',index===0) + button('menu-down','向后移动',index===peers.length-1) +
+    (current ? (native ? '' : button('menu-web-tools','账号工具') + button('menu-diagnostics','查看适配检测')) +
+    button('menu-manual-translation',t('翻译工具')) + (native ? '' : button('menu-smart-reply','智能回复',$('#smart-reply').disabled)) : '') +
+    button('menu-manage-groups','管理分组') + ui`<label class="context-move-group">移动到分组<select id="menu-group">${options(groupsFor(account.platform).map(group=>[group.id,group.name]),account.groupId)}</select></label>` +
+    (current && !native ? ui`<p class="context-menu-note">${escapeHTML($('#smart-reply-note').textContent)}</p>` : '');
+  extraItems.push({label:t('移动到分组'),submenu:groupsFor(account.platform).map(group=>({id:'menu-group',value:group.id,label:group.name,enabled:group.id!==account.groupId}))});
+  primaryItems[primaryItems.length-1]={label:t('本地功能'),submenu:extraItems};
+  const serial = await openContextMenu({kind:'account',id,platform:account.platform,...point},primary,extra,primaryItems);
   if (!serial || contextMenu?.serial !== serial) return;
-  const bind = (key,action,currentOnly = false) => { const element = $('#'+key); if (element) element.onclick = run(async () => { if (contextMenu?.serial !== serial) return; if (currentOnly) requireCurrentAccount(id); closeContextMenu(); await action(); }); };
+  const handlers=new Map();
+  const bind = (key,action,currentOnly = false) => {
+    const handler=async () => {
+      if (contextMenu?.serial !== serial) return;
+      if(state.selectedId!==selectedId||!state.accounts.some(item=>item.id===id&&item.platform===account.platform))throw new Error('当前账号已变化，请重新打开目标账号菜单');
+      if (currentOnly) requireCurrentAccount(id);
+      closeContextMenu();
+      await action();
+    };
+    handlers.set(key,handler);
+    const element = $('#'+key); if (element) element.onclick = run(handler);
+  };
   bind('menu-refresh',()=>invoke('navigate',{accountId:id,command:'reload'}),true);
   bind('menu-environment-templates',()=>window.FreeEnvironmentTemplates.open({account,accounts:state.accounts,invoke,showModal,confirmAction,escapeHTML,toast}));
   for(const [key,kind]of [['menu-broadcast','broadcast'],['menu-timer','cron']])bind(key,()=>window.FreeMessageJobs.open({account,accounts:state.accounts,kind,invoke,showModal,escapeHTML,toast}));
@@ -1134,27 +1220,52 @@ async function accountMenu(id, position) {
   bind('menu-suspend',()=>mutate('suspendAccount',{id}));
   bind('menu-remove',()=>confirmCloseWindow(id));
   for (const [key,command] of [['menu-home','home'],['menu-back','back'],['menu-forward','forward'],['menu-ip','ip']]) bind(key,()=>invoke('navigate',{accountId:id,command}));
-  bind('menu-reload-all',async()=>{await invoke('accountAction',{command:'reloadAll',platform:account.platform});toast('已刷新本平台打开的网页');});
+  bind('menu-reload-all',async()=>{
+    const result=await invoke('accountAction',{command:'reloadAll',platform:account.platform});
+    if(result.failures.length){const first=result.failures[0];throw new Error(`已刷新 ${result.refreshed} 个窗口，${result.failures.length} 个失败。${first.name}：${first.error}`);}
+    toast(result.refreshed?`已刷新 ${result.refreshed} 个打开的窗口`:'当前平台没有打开的窗口');
+  });
   bind('menu-close-all',()=>confirmCloseAllWindows(account.platform));
   bind('menu-logs',async()=>{const result=await invoke('accountAction',{accountId:id,command:'openLogDir'});const detail=result.collection==='complete'&&result.guestCollected?'网页诊断已采集':result.collection==='not-open'?'网页未打开，未采集网页诊断':'网页诊断未收齐，已保存可用本地日志';toast('日志已保存并打开目录。'+detail);},true);
   bind('menu-toggle-translations',()=>invoke('accountAction',{accountId:id,command:'toggleTranslations'}),true);
   for (const [key,command] of [['menu-zoom-in','zoomIn'],['menu-zoom-out','zoomOut'],['menu-zoom-reset','resetZoom']]) {
     const element = $('#'+key); if (element) element.onclick = run(async()=>{if(contextMenu?.serial!==serial)return;requireCurrentAccount(id);await invoke('navigate',{accountId:id,command});refreshContextMenu();});
   }
-  bind('menu-open',async()=>{const serial=++pageSerial;await mutate(account.isOff ? 'resumeAccount' : 'selectAccount',{id},serial);await showWorkspace(account.platform,serial);});
+  bind('menu-open',async()=>{const serial=++pageSerial;await mutate(state.accounts.find(item=>item.id===id).isOff ? 'resumeAccount' : 'selectAccount',{id},serial);await showWorkspace(account.platform,serial);});
   for (const direction of ['up','down']) bind('menu-'+direction,()=>mutate('moveAccount',{id,direction,layout}));
   bind('menu-web-tools',()=>openWorkspaceTools(id),true); bind('menu-diagnostics',()=>openWorkspaceTools(id,true),true);
   bind('menu-manual-translation',async()=>{setTranslationPanel(true);await setPage('workspace');},true);
   bind('menu-smart-reply',generateSmartReply,true); bind('menu-manage-groups',()=>groupManager(account.platform));
-  $('#menu-group').onchange = run(async event=>{if(contextMenu?.serial!==serial)return;const groupId=event.target.value;closeContextMenu();await mutate('moveAccounts',{ids:[id],groupId});});
+  const moveGroup=async groupId=>{
+    if(contextMenu?.serial!==serial)return;
+    if(state.selectedId!==selectedId||!state.accounts.some(item=>item.id===id&&item.platform===account.platform)||!groupsFor(account.platform).some(group=>group.id===groupId))throw new Error('账号或分组已变化，请重新打开菜单');
+    closeContextMenu();await mutate('moveAccounts',{ids:[id],groupId});
+  };
+  if(contextMenu.native){
+    const choice=contextMenu.nativeChoice;
+    if(choice.id==='menu-group')await moveGroup(choice.value);
+    else {const handler=handlers.get(choice.id);if(!handler)throw new Error('菜单动作无效');await handler();}
+    return;
+  }
+  $('#menu-group').onchange = run(event=>moveGroup(event.target.value));
   $('#menu-local-more').onclick = ()=>showContextSubmenu(true);
   refreshContextMenu();
 }
 
 async function groupContextMenu(id, platform, position) {
   const group = groupsFor(platform).find(item=>item.id===id); if (!group || id==='default') return;
-  const serial = await openContextMenu({kind:'group',id,platform,...position},html('<button type="button" role="menuitem" id="group-menu-edit">修改分组</button><button type="button" role="menuitem" id="group-menu-delete">删除分组</button>'));
+  const selectedId=state.selectedId;
+  const serial = await openContextMenu({kind:'group',id,platform,...position},html('<button type="button" role="menuitem" id="group-menu-edit">修改分组</button><button type="button" role="menuitem" id="group-menu-delete">删除分组</button>'),'',[
+    {id:'group-menu-edit',label:t('修改分组'),enabled:true},{id:'group-menu-delete',label:t('删除分组'),enabled:true}
+  ]);
   if (!serial || contextMenu?.serial!==serial) return;
+  if(contextMenu.native){
+    if(state.selectedId!==selectedId||!groupsFor(platform).some(item=>item.id===id))throw new Error('账号或分组已变化，请重新打开菜单');
+    const choice=contextMenu.nativeChoice.id;closeContextMenu(false);
+    if(choice==='group-menu-edit')return groupModal(platform,id);
+    if(choice==='group-menu-delete')return confirmDeleteGroup(group,platform);
+    throw new Error('菜单动作无效');
+  }
   $('#group-menu-edit').onclick = run(()=>{closeContextMenu();return groupModal(platform,id);});
   $('#group-menu-delete').onclick = run(()=>{closeContextMenu();return confirmDeleteGroup(group,platform);});
 }
@@ -1361,6 +1472,7 @@ function confirmAccountGroupEnable() {
 async function fillDraft(text) {
   const account = selectedAccount(), context = conversation();
   if (!account || account.isOff) throw new Error('请先打开要填入的账号会话');
+  if (usesNativeWindow(account)) throw new Error('请在 Signal 中粘贴草稿');
   if (!context.key) throw new Error('当前聊天对象没有可靠标识，请进入已适配会话后重试');
   const serial = ++pageSerial;
   const result = await invoke('fillChatDraft',{text,accountId:account.id,conversationKey:context.key});
@@ -1372,17 +1484,24 @@ function renderSmartReply() {
   const account = selectedAccount(), context = conversation(), translation = effectiveTranslation();
   const allowed = context.kind === 'private' || (['group','channel'].includes(context.kind) && translation.group);
   const reason = !account || account.isOff ? '请先打开账号会话。' : !context.id || !context.key ? '当前会话缺少可靠标识，暂不可生成。' : context.kind === 'unknown' ? '会话类型未知，请先设置为私聊或群聊。' : !allowed ? '群聊 / 频道需先开启群组翻译。' : '';
-  $('#smart-reply').disabled = smartReplyBusy || !!reason;
+  $('#smart-reply').disabled = usesNativeWindow(account) || smartReplyBusy || !!reason;
   $('#smart-reply').textContent = smartReplyBusy ? '生成中…' : '✧ 智能回复';
-  $('#smart-reply').title = reason || '读取当前会话最近最多 10 条可识别文字，生成回复并填入草稿，不自动发送';
-  $('#smart-reply-note').textContent = '会将当前会话最近最多 10 条可识别文字发送到设置中的 OpenAI 服务；生成草稿，不自动发送。' + (reason ? ' ' + reason : '');
+  $('#smart-reply').title = reason || '读取当前会话最新已加载的最多 10 条原文，按我方语言生成回复并填入草稿，不自动发送';
+  $('#smart-reply-note').textContent = '会将当前会话最新已加载的最多 10 条原文发送到设置中的 AI 助手服务，按我方语言生成草稿，不自动发送。' + (reason ? ' ' + reason : '');
   $('#smart-reply-last').hidden = !smartReplyResult;
   if (smartReplyResult?.contextScope === 'incoming-only') $('#smart-reply-note').textContent += ' 上次结果仅使用可识别来信。' + (smartReplyResult.scopeReason || '');
 }
 
+function retainSmartReplyResult(result,notify=true) {
+  if(typeof result?.text!=='string'||!result.text.trim())throw new Error('AI 助手服务没有返回可用回复');
+  smartReplyResult={text:result.text,filled:result.filled===true,reason:result.reason||'',contextScope:result.contextScope||'',scopeReason:result.scopeReason||'',accountId:result.accountId,accountName:result.accountName||'',conversationKey:result.conversationKey};
+  renderSmartReply();
+  if(notify&&!smartReplyResult.filled)toast('AI 回复已生成，尚未回填；结果已保留，可在“上次结果”查看和复制。');
+}
+
 async function showSmartReplyResult() {
   const result = smartReplyResult; if (!result) return;
-  if (!await showModal(result.filled ? '智能回复已填入草稿' : '回复已生成，尚未填入',ui`<div class="modal-body"><p class="form-note" data-testid="smart-reply-result-reason">${escapeHTML(result.reason || (result.filled ? '已填入生成时的会话草稿，请核对内容后自行发送。' : '会话或输入框状态发生变化，结果已保留，可复制后自行使用。'))}</p><label class="form-grid">生成结果<textarea id="smart-reply-result-text" data-testid="smart-reply-result-text" readonly>${escapeHTML(result.text)}</textarea></label><p class="form-note" data-testid="smart-reply-result-scope">${escapeHTML(result.contextScope === 'incoming-only' ? '本次仅使用最近最多 10 条可识别来信。' + (result.scopeReason || '') : result.scopeReason || '仅基于生成时最近最多 10 条可识别文字；不代表已读取完整聊天历史。')}</p></div><div class="modal-footer"><button id="smart-reply-result-close" type="button" class="button secondary">关闭</button><button id="smart-reply-result-copy" data-testid="smart-reply-result-copy" type="button" class="button primary">复制结果</button></div>`)) return;
+  if (!await showModal(result.filled ? '智能回复已填入草稿' : '回复已生成，尚未填入',ui`<div class="modal-body"><p class="form-note" data-testid="smart-reply-result-source">${escapeHTML('来源账号：'+(result.accountName||result.accountId)+'；会话：'+result.conversationKey+'。仅本次运行保留，新结果会替换上次结果。')}</p><p class="form-note" data-testid="smart-reply-result-reason">${escapeHTML(result.reason || (result.filled ? '已填入生成时的会话草稿，请核对内容后自行发送。' : '会话或输入框状态发生变化，结果已保留，可复制后自行使用。'))}</p><label class="form-grid">生成结果<textarea id="smart-reply-result-text" data-testid="smart-reply-result-text" readonly>${escapeHTML(result.text)}</textarea></label><p class="form-note" data-testid="smart-reply-result-scope">${escapeHTML(result.contextScope === 'incoming-only' ? '本次仅使用最近最多 10 条可识别来信。' + (result.scopeReason || '') : result.scopeReason || '仅基于生成时最近最多 10 条可识别文字；不代表已读取完整聊天历史。')}</p></div><div class="modal-footer"><button id="smart-reply-result-close" type="button" class="button secondary">关闭</button><button id="smart-reply-result-copy" data-testid="smart-reply-result-copy" type="button" class="button primary">复制结果</button></div>`)) return;
   $('#smart-reply-result-close').onclick = closeModal;
   $('#smart-reply-result-copy').onclick = run(() => copy(result.text));
 }
@@ -1393,10 +1512,7 @@ async function generateSmartReply() {
   smartReplyBusy = true; renderSmartReply();
   try {
     const result = await invoke('generateSmartReply',{accountId:account.id,conversationKey:context.key});
-    if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('OpenAI 服务没有返回可用回复');
-    smartReplyResult = {text:result.text,filled:result.filled === true,reason:result.reason || result.error || '',contextScope:result.contextScope || '',scopeReason:result.scopeReason || '',accountId:account.id,conversationKey:context.key};
-    if (smartReplyResult.filled) toast('智能回复已填入生成时的会话草稿，请核对后自行发送。' + (smartReplyResult.contextScope === 'incoming-only' ? '本次仅使用可识别来信。' + smartReplyResult.scopeReason : ''));
-    else await showSmartReplyResult();
+    retainSmartReplyResult(result,false);
   } catch (error) { toast('智能回复未完成：' + errorMessage(error),true); }
   finally { smartReplyBusy = false; renderSmartReply(); }
 }
@@ -1473,6 +1589,7 @@ function setupEvents() {
   $('#sidebar-add').onclick = run(() => setPage('home'));
   $('#close-current-window').onclick = run(() => { const account = selectedAccount(); if (account) return confirmCloseWindow(account.id); });
   $('#workspace-tools-back').onclick = run(() => setPage('workspace'));
+  $('#signal-restart').onclick = run(() => invoke('navigate',{accountId:state.selectedId,command:'reload'}));
   $('#empty-add').onclick = run(async () => { const account = selectedAccount(); if (account?.isOff) { const serial=++pageSerial; await mutate('resumeAccount',{id:account.id},serial); } else await addWorkspaceAccount(); });
   $('#platform-search').oninput = renderPlatforms; $('#account-search').oninput = renderAccounts; $('#reply-search').oninput = renderReplies;
   $('#all-platforms').onclick = () => { addedPlatformsOnly = false; renderPlatforms(); }; $('#added-platforms').onclick = () => { addedPlatformsOnly = true; renderPlatforms(); }; $('#platform-clear').onclick = resetPlatformFilters;
@@ -1575,18 +1692,9 @@ function setupEvents() {
     const remove = event.target.closest('[data-delete-ai]'); if (remove) return confirmAction('删除本条问答','确定删除这条问题和对应回答？',async ({closeIfCurrent}) => { await invoke('deleteAIHistory',{index:Number(remove.dataset.deleteAi)}); await loadAIHistory(); closeIfCurrent(); },{label:'删除问答',danger:true});
   });
   $('#settings-form').oninput = event => {
-    if(!['setting-locale','setting-message-notice'].includes(event.target.id)){settingsDirty=true;settingsEditRevision++;}
+    if(event.target.id!=='setting-locale'){settingsDirty=true;settingsEditRevision++;}
     serviceSettings.handleInput(event);
   };
-  $('#setting-message-notice').onchange=run(async()=>{
-    const control=$('#setting-message-notice'),mode=control.value;control.disabled=true;
-    try{
-      const saved=await mutate('setMessageNotice',{messageNotice:mode});
-      if(saved?.settings?.messageNotice!==mode)throw new Error('通知设置未确认保存');
-      control.value=mode;
-    }catch(error){control.value=state.settings.messageNotice||'background';throw error;}
-    finally{control.disabled=false;}
-  });
   $('#setting-auto-launch').onchange=()=>{autoLaunchTouched=true;};
   $('#setting-locale').onchange=run(async()=>{
     const control=$('#setting-locale'),locale=control.value;control.disabled=true;
@@ -1604,8 +1712,8 @@ function setupEvents() {
     const submittedRevision=settingsEditRevision;
     try {
       const closeMode=$('#setting-client-close-type').value;
-      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,messageNotice:$('#setting-message-notice').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,voice:serviceSettings.read('voice'),translation:serviceSettings.read('translation'),ai:serviceSettings.read('ai')};
-      for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration'],['setting-message-sound','messageSound']]) settings[key] = $('#'+id).checked;
+      const settings = {...window.FreeSettingsIntent.autoLaunchPatch({touched:autoLaunchTouched,checked:$('#setting-auto-launch').checked,persisted:!!state.settings.autoLaunch}),theme:$('#setting-theme').value,layout:$('#setting-layout').value,helperStyle:$('#setting-helper-style').value,clientShowType:Number($('#setting-client-show-type').value),...(closeMode==='legacy'?{}:{clientCloseType:Number(closeMode)}),spellcheck:$('#setting-spellcheck').checked,voice:serviceSettings.read('voice'),translation:serviceSettings.read('translation'),ai:serviceSettings.read('ai')};
+      for (const [id,key] of [['setting-history','historyTranslation'],['setting-double-input','doubleInput'],['setting-remove-endpoint','removeEndpoint'],['setting-start-minimized','startMinimized'],['setting-hardware-acceleration','hardwareAcceleration']]) settings[key] = $('#'+id).checked;
       settings.tgChinese = $('#setting-tg-chinese-on').checked;
       await mutate('saveSettings',settings);
       if(settingsEditRevision===submittedRevision){
@@ -1655,26 +1763,25 @@ async function start() {
     window.free.onState(updateState);
     window.free.onAppUpdate?.(update=>{state.runtime.appUpdate=update;renderAppUpdate();});
     window.free.onAI?.(event => { if (event.requestId !== aiRequestId || !aiLoading) return; if (event.stage === 'delta') { aiStreamText = typeof event.text === 'string' ? event.text : aiStreamText + (event.delta || ''); renderAIMessages(); } });
+    window.free.onSmartReplyResult?.(result=>retainSmartReplyResult(result));
     window.free.onChat?.(event => { handleChatEvent(event).catch(error => toast(errorMessage(error),true)); });
-    window.free.onNotice?.(event => { if(event?.type==='app-error'){toast('本地操作失败：'+(typeof event.error==='string'?event.error.slice(0,2000):'未知错误'),true);return;}playMessageSound(event).catch(error => toast(`新消息提示音播放失败：${errorMessage(error)}`,true)); });
+    window.free.onNotice?.(event => { if(event?.type==='app-error'){toast('本地操作失败：'+(typeof event.error==='string'?event.error.slice(0,2000):'未知错误'),true);return;} });
     window.free.onView(view => {
       if(view.accountId&&Object.hasOwn(view,'nativeUnread')){state.runtime.nativeUnread??={};if(view.nativeUnread)state.runtime.nativeUnread[view.accountId]=view.nativeUnread;else delete state.runtime.nativeUnread[view.accountId];}
       if(view.accountId&&view.accountState){state.runtime.accountStates??={};state.runtime.accountStates[view.accountId]=view.accountState;}
-      if (view.accountId && Object.hasOwn(view,'observedNewMessages')) {
-        state.runtime.newMessages??={};
-        if(view.observedNewMessages>0)state.runtime.newMessages[view.accountId]=view.observedNewMessages;else delete state.runtime.newMessages[view.accountId];
-      }
-      if(view.accountId&&(view.accountState||Object.hasOwn(view,'nativeUnread')||Object.hasOwn(view,'observedNewMessages')))scheduleAccountIndicators(view.accountId,updateNewMessageCount(view.accountId,displayUnreadCount(view.accountId)));
-      if (view.accountId && view.accountId !== state.selectedId) return;
+      if(view.accountId&&(view.accountState||Object.hasOwn(view,'nativeUnread')))scheduleAccountIndicators(view.accountId,updateNewMessageCount(view.accountId,displayUnreadCount(view.accountId)));
+      if (view.kind==='unread' || view.accountId && view.accountId !== state.selectedId) return;
+      recoverChatIdentityNotice(view);
       if(Object.hasOwn(view,'conversationKey')&&view.conversationKey!==currentView.conversationKey&&blockedChatAction?.scope!=='status')blockedChatAction=null;
-      if(contextMenu?.backgroundId===state.selectedId && contextMenu.covered && (Object.hasOwn(view,'viewId')&&view.viewId!==contextMenu.backgroundViewId || view.url&&view.url!==contextMenu.backgroundURL || Object.hasOwn(view,'navigationRevision')&&view.navigationRevision!==contextMenu.backgroundRevision)) closeContextMenu();
+      if(contextMenu?.backgroundId===state.selectedId && contextMenu.covered && contextMenu.backgroundViewId!==undefined && (Object.hasOwn(view,'viewId')&&view.viewId!==contextMenu.backgroundViewId || view.url&&view.url!==contextMenu.backgroundURL || Object.hasOwn(view,'navigationRevision')&&view.navigationRevision!==contextMenu.backgroundRevision)) closeContextMenu();
       if(!Object.hasOwn(view,'selection')&&!renderChanged('selected-view',[state.selectedId,view]))return;
       const documentChanged=['viewId','navigationRevision'].some(key=>Object.hasOwn(view,key)&&view[key]!==currentView[key]);
       if(documentChanged&&blockedChatAction?.scope==='status')blockedChatAction=null;
       currentView = {...currentView,...view,...(documentChanged&&!Object.hasOwn(view,'telegramLocalization')?{telegramLocalization:null}:{})};
       microphonePermissions.refresh();
       if (view.url) $('#browser-address').textContent = view.url;
-      if (view.title) $('#browser-page-title').textContent = view.title;
+      if (view.kind === 'native') $('#browser-page-title').textContent = view.conversationTitle || selectedAccount()?.name || 'Signal';
+      else if (view.title) $('#browser-page-title').textContent = view.title;
       if (Object.hasOwn(view,'error')) { $('#view-error').textContent = view.error || ''; $('#view-error').hidden = !view.error; scheduleView(); }
       $('#guest-loading').hidden = !view.loading;
       renderSelectedAccount();

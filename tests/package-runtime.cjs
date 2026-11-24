@@ -4,10 +4,61 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),net=require('node:net'),assert=require('node:assert/strict'),{createHash}=require('node:crypto'),{execFileSync}=require('node:child_process');
 const {socksServer}=require('./fixtures/socks-server.cjs');
 const {cleanEnvironment,verifyPayload,within}=require('./package.cjs');
+const {nativeState}=require('./signal-desktop.cjs');
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label,timeout=12000){let last;const deadline=Date.now()+timeout;while(Date.now()<deadline){try{const value=await fn();if(value)return value;}catch(error){last=error;}await delay(50);}throw last||Error('便携验收超时：'+label);}
 function protectedProcess(){const value=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','$p=Get-Process -Id 8624 -ErrorAction SilentlyContinue; if($p){[pscustomobject]@{pid=$p.Id;startedAt=$p.StartTime.ToUniversalTime().ToString("o")}|ConvertTo-Json -Compress}else{"null"}'],{encoding:'utf8',windowsHide:true});return JSON.parse(value.trim());}
 async function refused(port){return new Promise(resolve=>{const socket=net.connect({host:'127.0.0.1',port});socket.once('connect',()=>{socket.destroy();resolve(false);});socket.once('error',error=>resolve(error.code==='ECONNREFUSED'));socket.setTimeout(1000,()=>{socket.destroy();resolve(false);});});}
+async function verifySignal(app,page,manifest){
+  const {candidate,profile,signal}=manifest;
+  const parent=await app.evaluate(({BrowserWindow},{candidate,bundles,version})=>{
+    const load=process.mainModule.require.bind(process.mainModule);
+    const path=load('node:path'),fs=load('node:fs'),digest=load('node:crypto');
+    const archive=path.join(candidate,'resources/signal/client/resources/app.asar');
+    const metadata=JSON.parse(fs.readFileSync(path.join(archive,'package.json'),'utf8'));
+    if(metadata.version!==version||metadata.main!=='bundles/main.js')throw Error('打包 Signal 官方入口或版本不符');
+    for(const [name,expected] of Object.entries(bundles)){
+      const actual=digest.createHash('sha256').update(fs.readFileSync(path.join(archive,name))).digest('hex');
+      if(actual!==expected)throw Error('ASAR 中的 Signal JS 与已验证版本不符：'+name);
+    }
+    const handle=BrowserWindow.getAllWindows().find(win=>win.webContents.getURL().startsWith('file:')).getNativeWindowHandle();
+    return {pid:process.pid,handle:(handle.length===8?handle.readBigUInt64LE():handle.readUInt32LE()).toString()};
+  },{candidate,bundles:signal.bundles,version:signal.version});
+  await page.getByTestId('nav-home').click();
+  await page.getByTestId('platform-signal').locator('[data-add-platform="signal"]').click();
+  await page.getByTestId('account-name').fill('Public package verification');
+  await page.getByTestId('account-save').click();
+  // Saving selects the new account and can wait for the first Signal launch.
+  // Surface an actual save error immediately and allow the normal startup deadline.
+  const startupTimeout=100000;
+  await page.waitForFunction(()=>{
+    const error=document.querySelector('#account-form #modal-error');
+    if(error&&!error.hidden&&error.textContent.trim())throw Error(error.textContent.trim());
+    const form=document.querySelector('#account-form');
+    return !form||!form.getClientRects().length;
+  },null,{timeout:startupTimeout});
+  const state=await page.evaluate(()=>free.invoke('getState'));
+  const account=state.accounts.find(item=>item.id===state.selectedId);
+  assert.equal(account?.platform,'signal');
+  await page.getByTestId('nav-workspace').click();
+  await page.waitForFunction(()=>{
+    if(currentView.error)throw Error(currentView.error);
+    return document.querySelector('#signal-session-status')?.textContent==='请在 Signal 中关联设备';
+  },null,{timeout:startupTimeout});
+  const expectedClient=path.join(candidate,'resources/signal/client/Signal.exe'),expectedHelper=path.join(candidate,'resources/signal/SignalWindowHost.exe');
+  const presentation=await until(()=>{
+    const {processes,windows}=nativeState(parent);
+    const fromFile=(item,file)=>item.ExecutablePath&&fs.realpathSync.native(item.ExecutablePath).toLowerCase()===fs.realpathSync.native(file).toLowerCase();
+    const child=processes.find(item=>fromFile(item,expectedClient));
+    const helper=processes.find(item=>fromFile(item,expectedHelper));
+    const window=child&&windows.find(item=>item.pid===child.ProcessId&&item.visible&&item.bounds.width>0&&item.bounds.height>0);
+    return window&&helper&&{child:child.ExecutablePath,childPid:child.ProcessId,helper:helper.ExecutablePath,helperPid:helper.ProcessId,bounds:window.bounds};
+  },'隔离 Flyme 的可见已嵌入 Signal 窗口',20000);
+  const accountProfile=path.join(profile,'signal',createHash('sha256').update(account.id).digest('hex'));
+  assert.ok(fs.statSync(accountProfile).isDirectory());
+  await page.evaluate(id=>free.invoke('suspendAccount',{id}),account.id);
+  return {version:signal.version,bundles:signal.bundles,unlinked:true,accountProfile,...presentation};
+}
 async function main(){
   assert.ok(process.argv[2]&&process.argv[3],'由 tests/package.cjs 提供冻结manifest及独立结果文件');
   const manifest=JSON.parse(fs.readFileSync(path.resolve(process.argv[2]),'utf8')),reportFile=path.resolve(process.argv[3]);
@@ -28,7 +79,7 @@ async function main(){
     const env={...cleanEnvironment(),FREE_REBUILD_DATA_DIR:profile};
     app=await pw._electron.launch({executablePath:path.join(candidate,'Free-Rebuild.exe'),cwd,env,timeout:30000,args:['--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost']});
     const child=app.process();assert.notEqual(child.pid,8624);report.ownPid=child.pid;child.once('exit',code=>exitCode=code);
-    watchdog=setTimeout(()=>{report.runtimeTimedOut=true;if(child.exitCode===null)child.kill();},60000);
+    watchdog=setTimeout(()=>{report.runtimeTimedOut=true;if(child.exitCode===null)child.kill();},manifest.signal?220000:60000);
     app.context().on('response',response=>{const url=new URL(response.url());if([hostname,'127.0.0.1'].includes(url.hostname)&&Number(url.port)===port)responses.push({url:response.url(),status:response.status()});});
     await app.context().route(/^https?:\/\//,route=>{const url=new URL(route.request().url());if([hostname,'127.0.0.1'].includes(url.hostname)&&Number(url.port)===port)return route.continue();blockedRequests.push(url.origin+url.pathname);return route.abort('blockedbyclient');});
     page=await app.firstWindow();page.setDefaultTimeout(12000);page.on('pageerror',error=>errors.push(error.message));await page.getByTestId('platform-custom').waitFor();
@@ -89,6 +140,10 @@ async function main(){
     await delay(250);assert.equal(hits.some(hit=>hit.path?.startsWith('/wrong-')),false,'错误认证不得绕过代理直连已证明可达的环回目标');report.wrongAuthentication={http:failedHTTP,connect:failedCONNECT,noDirectTargetHits:true,directPositiveControl:true};checks.push('wrong-authentication-HTTP-CONNECT-and-native-guest-never-fallback-direct');
     const badPort=await app.evaluate((_electron,id)=>global.__packagedRuntimeFixture.records.get(id).router.configuration(global.__packagedRuntimeFixture.records.get(id).ses).bridge.server.port,badId);assert.notEqual(badPort,bridgeEvidence.port);
     await app.evaluate(()=>global.__packagedRuntimeFixture.restore());originalConfigureRestored=true;
+    if(manifest.signal){
+      report.signal=await verifySignal(app,page,manifest);
+      checks.push('packaged-Signal-matches-verified-bundles-handshakes-and-displays-a-visible-embedded-window-from-external-installation');
+    }
     assert.deepEqual(errors,[]);await app.evaluate(({app})=>app.quit());await until(()=>exitCode!==null,'正常退出');assert.equal(exitCode,0);app=null;
     await until(()=>refused(bridgeEvidence.port),'正确账号代理监听释放');await until(()=>refused(badPort),'错误账号代理监听释放');report.exitCode=exitCode;checks.push('normal-packaged-quit-exits-zero-and-releases-all-session-proxy-listeners');
     for(const [file,digest]of Object.entries({...manifest.source,...manifest.dependencyFiles}))assert.equal(createHash('sha256').update(fs.readFileSync(path.join(candidate,file))).digest('hex'),digest,'运行改写源码或依赖：'+file);

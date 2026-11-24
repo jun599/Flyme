@@ -70,7 +70,7 @@ async function main(){
   server=http.createServer((request,response)=>{network.push({method:request.method,url:request.url});if(request.url==='/sw.js'){response.setHeader('Content-Type','application/javascript');response.end("self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));");return;}response.setHeader('Content-Type','text/html; charset=utf-8');response.end('<!doctype html><body><h1>Local parity fixture</h1><input id="message"></body>');});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));endpoint='http://127.0.0.1:'+server.address().port;
   const env={...process.env,FREE_REBUILD_DATA_DIR:profile};delete env.ELECTRON_RUN_AS_NODE;
   await boot(env);assert.equal(path.resolve((await state()).runtime.dataDir),profile);
-  await page.getByTestId('nav-settings').click();await page.locator('#setting-message-sound').uncheck();await page.locator('#setting-message-notice').selectOption('off');await page.getByTestId('save-settings').click();await until(async()=>(await state()).settings.messageNotice==='off');
+  await page.getByTestId('nav-settings').click();await page.getByTestId('save-settings').click();await until(async()=>!Object.hasOwn((await state()).settings,'messageNotice'));
   const a=await add('demo','Parity A'),b=await add('demo','Parity B'),c=await add('demo','Parity C'),web=await add('custom','Parity web');await family('demo');await select(a.id);
 
   phase='horizontal-toolbar';

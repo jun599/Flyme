@@ -1,0 +1,1096 @@
+diff --git a/app/user_config.main.ts b/app/user_config.main.ts
+index f96fe70..a3e2918 100644
+--- a/app/user_config.main.ts
++++ b/app/user_config.main.ts
+@@ -7,12 +7,15 @@ import { app } from 'electron';
+ 
+ import { start } from './base_config.node.ts';
+ import config from './config.main.ts';
++import { managedLaunch } from '../ts/flyme/managedMode.main.ts';
+ import * as Errors from '../ts/types/errors.std.ts';
+ import OS from '../ts/util/os/osMain.node.ts';
+ 
+ let userData: string | undefined;
+ // Use separate data directory for benchmarks & development
+-if (config.has('storagePath')) {
++if (managedLaunch) {
++  userData = managedLaunch.dataDir;
++} else if (config.has('storagePath')) {
+   userData = String(config.get('storagePath'));
+ } else if (config.has('storageProfile')) {
+   userData = join(
+@@ -28,6 +31,9 @@ if (userData !== undefined) {
+   try {
+     mkdirSync(userData, { recursive: true });
+   } catch (error) {
++    if (managedLaunch) {
++      throw error;
++    }
+     // oxlint-disable-next-line no-console
+     console.error('Failed to create userData', Errors.toLogFormat(error));
+   }
+diff --git a/app/main.main.ts b/app/main.main.ts
+index 4bfc793..80269cc 100644
+--- a/app/main.main.ts
++++ b/app/main.main.ts
+@@ -70,6 +70,8 @@ import {
+ // Very important to put before the single instance check, since it is based on the
+ //   userData directory. (see requestSingleInstanceLock below)
+ import * as userConfig from './user_config.main.ts';
++import { managedLaunch } from '../ts/flyme/managedMode.main.ts';
++import { installFlymeBridge } from '../ts/flyme/FlymeBridge.main.ts';
+ 
+ // We generally want to pull in our own modules after this point, after the user
+ //   data directory has been set.
+@@ -242,7 +244,7 @@ const CLI_LANG = cliOptions.lang as string | undefined;
+ setupCrashReports(log, showDebugLogWindow, FORCE_ENABLE_CRASH_REPORTS);
+ 
+ function showWindow() {
+-  if (!mainWindow) {
++  if (!mainWindow || managedLaunch) {
+     return;
+   }
+ 
+@@ -262,16 +264,16 @@ const gotLock = app.requestSingleInstanceLock();
+ if (!gotLock) {
+   log.info('quitting; we are the second instance');
+-  app.exit();
++  app.exit(managedLaunch ? 75 : 0);
+ } else {
+   app.on('second-instance', (_e: Electron.Event, argv: Array<string>) => {
+     // Workaround to let AllowSetForegroundWindow succeed.
+     // See https://www.npmjs.com/package/@signalapp/windows-dummy-keystroke for a full explanation of why this is needed.
+-    if (OS.isWindows()) {
++    if (OS.isWindows() && !managedLaunch) {
+       sendDummyKeystroke();
+     }
+ 
+     // Someone tried to run a second instance, we should focus our window
+-    if (mainWindow) {
++    if (mainWindow && !managedLaunch) {
+       if (mainWindow.isMinimized()) {
+         mainWindow.restore();
+       }
+@@ -542,7 +544,10 @@ async function handleUrl(rawTarget: string) {
+   }
+ }
+ 
+-async function handleCommonWindowEvents(window: BrowserWindow) {
++async function handleCommonWindowEvents(
++  window: BrowserWindow,
++  getManagedFocus?: () => boolean
++) {
+   window.webContents.on('will-navigate', (event, rawTarget) => {
+     event.preventDefault();
+ 
+@@ -563,7 +568,10 @@ async function handleCommonWindowEvents(window: BrowserWindow) {
+   window.on('closed', () => activeWindows.delete(window));
+ 
+   const setWindowFocus = () => {
+-    window.webContents.send('set-window-focus', window.isFocused());
++    window.webContents.send(
++      'set-window-focus',
++      getManagedFocus?.() ?? window.isFocused()
++    );
+   };
+   window.on('focus', setWindowFocus);
+   window.on('blur', setWindowFocus);
+@@ -709,7 +717,7 @@ async function createWindow() {
+     isTestEnvironment(getEnvironment()) ||
+     systemTraySetting === SystemTraySetting.MinimizeToAndStartInSystemTray;
+ 
+-  const shouldShowWindow = !startInTray;
++  const shouldShowWindow = !startInTray && !managedLaunch;
+ 
+   const windowOptions: Electron.BrowserWindowConstructorOptions = {
+     show: false,
+@@ -777,6 +785,10 @@ async function createWindow() {
+ 
+   // Create the browser window.
+   mainWindow = new BrowserWindow(windowOptions);
++  const entryPage = getEnvironment() === Environment.Test
++    ? prepareFileUrl([rootDir, 'test', 'index.html'])
++    : prepareFileUrl([rootDir, 'background.html']);
++  const getManagedFocus = installFlymeBridge(mainWindow, entryPage);
+ 
+   mainWindow.webContents.on('preload-error', (_event, _preloadPath, error) => {
+     log.error(Errors.toLogFormat(error));
+@@ -797,10 +809,10 @@ async function createWindow() {
+     getResolvedMessagesLocale().i18n,
+     log
+   );
+-  if (!startInTray && windowConfig && windowConfig.maximized) {
++  if (shouldShowWindow && windowConfig && windowConfig.maximized) {
+     mainWindow.maximize();
+   }
+-  if (!startInTray && windowConfig && windowConfig.fullscreen) {
++  if (shouldShowWindow && windowConfig && windowConfig.fullscreen) {
+     mainWindow.setFullScreen(true);
+   }
+   if (systemTrayService) {
+@@ -871,7 +883,7 @@ async function createWindow() {
+     mainWindow.webContents.openDevTools();
+   }
+ 
+-  await handleCommonWindowEvents(mainWindow);
++  await handleCommonWindowEvents(mainWindow, getManagedFocus);
+ 
+   // App dock icon bounce
+   bounce.init(mainWindow);
+@@ -939,10 +951,11 @@ async function createWindow() {
+ 
+     // On Mac, or on other platforms when the tray icon is in use, the window
+     // should be only hidden, not closed, when the user clicks the close button
+-    const usingTrayIcon = shouldMinimizeToSystemTray(
+-      await systemTraySettingCache.get()
+-    );
++    const usingTrayIcon =
++      !managedLaunch &&
++      shouldMinimizeToSystemTray(await systemTraySettingCache.get());
+     if (
++      !managedLaunch &&
+       mainWindow &&
+       !windowState.shouldQuit() &&
+       (usingTrayIcon || OS.isMacOS())
+@@ -1058,12 +1071,7 @@ async function createWindow() {
+     });
+   }
+ 
+-  await safeLoadURL(
+-    mainWindow,
+-    getEnvironment() === Environment.Test
+-      ? prepareFileUrl([rootDir, 'test', 'index.html'])
+-      : prepareFileUrl([rootDir, 'background.html'])
+-  );
++  await safeLoadURL(mainWindow, entryPage);
+ }
+ 
+ // Renderer asks if we are done with the database
+@@ -1248,6 +1256,11 @@ async function readyForUpdates() {
+   // Discard value even if we don't handle a saved URL.
+   macInitialOpenUrlRoute = undefined;
+ 
++  // Flyme manages the pinned child client version.
++  if (managedLaunch) {
++    return;
++  }
++
+   // Second, start checking for app updates
+   try {
+     strictAssert(
+@@ -1281,6 +1294,9 @@ async function readyForUpdates() {
+ }
+ 
+ async function forceUpdate() {
++  if (managedLaunch) {
++    return;
++  }
+   try {
+     updaterLog.info('starting force update');
+     await updater.force();
+@@ -2255,7 +2271,7 @@ app.on('ready', async () => {
+ 
+     ephemeralConfig.set('system-tray-setting', newValue);
+ 
+-    if (OS.isWindows()) {
++    if (OS.isWindows() && !managedLaunch) {
+       log.info('app.ready: enabling open at login');
+       app.setLoginItemSettings({
+         ...(await getDefaultLoginItemSettings()),
+@@ -2270,12 +2286,15 @@ app.on('ready', async () => {
+   settingsChannel.install();
+ 
+   settingsChannel.on('change:systemTraySetting', async rawSystemTraySetting => {
+-    const { openAtLogin } = app.getLoginItemSettings(
+-      await getDefaultLoginItemSettings()
+-    );
++    const { openAtLogin } = managedLaunch
++      ? { openAtLogin: false }
++      : app.getLoginItemSettings(await getDefaultLoginItemSettings());
+ 
+     const systemTraySetting = parseSystemTraySetting(rawSystemTraySetting);
+     systemTraySettingCache.set(systemTraySetting);
++    if (managedLaunch) {
++      return;
++    }
+ 
+     if (systemTrayService) {
+       const isEnabled = shouldMinimizeToSystemTray(systemTraySetting);
+@@ -2382,7 +2401,7 @@ app.on('ready', async () => {
+   drop(
+     // oxlint-disable-next-line promise/prefer-await-to-then, signal-desktop/no-then
+     Promise.race([sqlInitPromise, timeout]).then(async maybeTimeout => {
+-      if (maybeTimeout !== 'timeout') {
++      if (managedLaunch || maybeTimeout !== 'timeout') {
+         return;
+       }
+ 
+@@ -2488,13 +2507,15 @@ app.on('ready', async () => {
+ 
+   setupMenu();
+ 
+-  systemTrayService = new SystemTrayService({
+-    i18n: getResolvedMessagesLocale().i18n,
+-  });
+-  systemTrayService.setMainWindow(mainWindow);
+-  systemTrayService.setEnabled(
+-    shouldMinimizeToSystemTray(await systemTraySettingCache.get())
+-  );
++  if (!managedLaunch) {
++    systemTrayService = new SystemTrayService({
++      i18n: getResolvedMessagesLocale().i18n,
++    });
++    systemTrayService.setMainWindow(mainWindow);
++    systemTrayService.setEnabled(
++      shouldMinimizeToSystemTray(await systemTraySettingCache.get())
++    );
++  }
+ 
+   await ensureFilePermissions([
+     'config.json',
+@@ -2733,7 +2754,7 @@ app.on('window-all-closed', () => {
+ });
+ 
+ app.on('activate', () => {
+-  if (!ready) {
++  if (!ready || managedLaunch) {
+     return;
+   }
+ 
+@@ -2757,27 +2778,29 @@ app.on(
+   }
+ );
+ 
+-if (!app.isDefaultProtocolClient('sgnl')) {
++if (!managedLaunch && !app.isDefaultProtocolClient('sgnl')) {
+   log.info('setting signal as the default app for the sgnl url scheme');
+   app.setAsDefaultProtocolClient('sgnl');
+-} else {
++} else if (!managedLaunch) {
+   log.info(
+     'signal is already registered as the default app for the sgnl url scheme.'
+   );
+ }
+-if (!app.isDefaultProtocolClient('signalcaptcha')) {
++if (!managedLaunch && !app.isDefaultProtocolClient('signalcaptcha')) {
+   log.info(
+     'setting signal as the default app for the signalcaptcha url scheme'
+   );
+   app.setAsDefaultProtocolClient('signalcaptcha');
+-} else {
++} else if (!managedLaunch) {
+   log.info(
+     'signal is already registered as the default app for the sgnl url scheme.'
+   );
+ }
+ 
+ ipc.on('set-badge-count', (_event: Electron.Event, badgeCount: number) => {
+-  app.setBadgeCount(badgeCount);
++  if (!managedLaunch) {
++    app.setBadgeCount(badgeCount);
++  }
+ });
+ 
+ ipc.on('remove-setup-menu-items', () => {
+@@ -3263,11 +3286,17 @@ ipc.handle(
+ );
+ 
+ ipc.handle('get-auto-launch', async () => {
++  if (managedLaunch) {
++    return false;
++  }
+   return app.getLoginItemSettings(await getDefaultLoginItemSettings())
+     .openAtLogin;
+ });
+ 
+ ipc.handle('set-auto-launch', async (_event, value) => {
++  if (managedLaunch) {
++    return;
++  }
+   const openAtLogin = Boolean(value);
+   log.info('set-auto-launch: new value', openAtLogin);
+   app.setLoginItemSettings({
+diff --git a/ts/background.preload.ts b/ts/background.preload.ts
+index 8dfe5d2..6a937d7 100644
+--- a/ts/background.preload.ts
++++ b/ts/background.preload.ts
+@@ -213,6 +213,7 @@ import { MessageSender } from './textsecure/SendMessage.preload.ts';
+ import { onStoryRecipientUpdate } from './util/onStoryRecipientUpdate.preload.ts';
+ import { flushAttachmentDownloadQueue } from './util/attachmentDownloadQueue.preload.ts';
+ import { initializeRedux } from './state/initializeRedux.preload.ts';
++import { observeFlymeClientState, whenFlymeWindowVisible } from './flyme/flymeBridge.preload.ts';
+ import { StartupQueue } from './util/StartupQueue.std.ts';
+ import { showConfirmationDialog } from './util/showConfirmationDialog.dom.tsx';
+ import { onCallEventSync } from './util/onCallEventSync.preload.ts';
+@@ -1295,6 +1296,7 @@ async function startApp(): Promise<void> {
+ 
+   function setupAppState() {
+     initializeRedux(getParametersForRedux());
++    observeFlymeClientState();
+ 
+     window.Whisper.events.on('userChanged', (reconnect = false) => {
+       const newDeviceId = itemStorage.user.getDeviceId();
+@@ -1706,7 +1708,7 @@ async function startApp(): Promise<void> {
+       drop(
+         (async () => {
+           try {
+-            await window.IPC.whenWindowVisible();
++            await whenFlymeWindowVisible(window.IPC.whenWindowVisible());
+           } finally {
+             if (isStandaloneEnabled(window.getVersion())) {
+               window.reduxActions.app.openEntryPoint();
+diff --git a/ts/state/smart/CompositionArea.preload.tsx b/ts/state/smart/CompositionArea.preload.tsx
+index 606b036..0217f24 100644
+--- a/ts/state/smart/CompositionArea.preload.tsx
++++ b/ts/state/smart/CompositionArea.preload.tsx
+@@ -34,7 +34,14 @@
+   getSelectedMessageIds,
+   isMissingRequiredProfileSharing,
+ } from '../selectors/conversations.dom.ts';
+-import { getHasPanelOpen } from '../selectors/nav.std.ts';
++import { getHasPanelOpen, getSelectedConversationId } from '../selectors/nav.std.ts';
++import {
++  getFlymeView,
++  requestFlymeTranslation,
++  useFlymeConfiguration,
++  useFlymeView,
++} from '../../flyme/flymeBridge.preload.ts';
++import { includesRecoveryKey } from '../../flyme/RecoveryKey.std.ts';
+ import { getBubbleColorResolver } from '../selectors/chatColors.std.ts';
+ import { getSharedGroupNames } from '../../util/sharedGroupNames.dom.ts';
+ import {
+@@ -94,6 +101,8 @@
+   const conversation = conversationSelector(id);
+   const isGroup = conversation.type === 'group';
+   strictAssert(conversation, `Conversation id ${id} not found!`);
++  const flymeView = useFlymeView();
++  const flymeConfig = useFlymeConfiguration(id, flymeView);
+ 
+   const i18n = useSelector(getIntl);
+   const theme = useSelector(getTheme);
+@@ -273,18 +282,7 @@
+   const { accountEntropyPool } = items;
+ 
+   const textIncludesRecoveryKey = useCallback(
+-    (text: string) => {
+-      if (!accountEntropyPool) {
+-        return false;
+-      }
+-      const normalizedText = text
+-        .toUpperCase()
+-        .replace(/\s/g, '')
+-        .replace(/#/g, 'O')
+-        .replace(/=/g, '0');
+-
+-      return normalizedText.includes(accountEntropyPool.toUpperCase());
+-    },
++    (text: string) => includesRecoveryKey(text, accountEntropyPool),
+     [accountEntropyPool]
+   );
+ 
+@@ -299,6 +297,28 @@
+ 
+   return (
+     <CompositionArea
++      flyme={flymeView.phase === 'standalone' ? undefined : {
++        view: flymeView,
++        config: flymeConfig,
++        conversationType: isGroup ? 'group' : 'private',
++        isCurrent: () => {
++          const current = window.reduxStore.getState();
++          if (getFlymeView().outgoingGeneration !== flymeView.outgoingGeneration ||
++              getSelectedConversationId(current) !== id ||
++              getUserConversationId(current) !== ourConversationId) {
++            return false;
++          }
++          const latestComposer = getComposerStateForConversationIdSelector(current)(id);
++          const latestConversation = getConversationSelector(current)(id);
++          return latestComposer.attachments === draftAttachments &&
++            latestComposer.quotedMessage === composerState.quotedMessage &&
++            latestComposer.isViewOnce === isViewOnce &&
++            latestComposer.sendCounter === sendCounter &&
++            latestComposer.disabledCounter === disabledCounter &&
++            latestConversation.draftEditMessage === draftEditMessage;
++        },
++        translate: requestFlymeTranslation,
++      }}
+       // Base
+       conversationId={id}
+       draftBodyRanges={hydratedDraftBodyRanges ?? null}
+diff --git a/ts/components/SimpleQuillWrapper.dom.tsx b/ts/components/SimpleQuillWrapper.dom.tsx
+index 22bf96d..3a656bf 100644
+--- a/ts/components/SimpleQuillWrapper.dom.tsx
++++ b/ts/components/SimpleQuillWrapper.dom.tsx
+@@ -12,7 +12,7 @@ export type Props = {
+   defaultValue: Delta | undefined;
+   formats: Array<string>;
+   modules: Record<string, unknown>;
+-  onChange?: () => void;
++  onChange?: (eventName: string) => void;
+   placeholder: string;
+   readOnly: boolean | undefined;
+ };
+diff --git a/ts/components/CompositionInput.dom.tsx b/ts/components/CompositionInput.dom.tsx
+index 65d0589..3145b4b 100644
+--- a/ts/components/CompositionInput.dom.tsx
++++ b/ts/components/CompositionInput.dom.tsx
+@@ -140,6 +140,7 @@ export type InputApi = {
+   ) => void;
+   reset: () => void;
+   submit: () => void;
++  getDraftSnapshot: () => { identity: object; version: number; text: string };
+ };
+ 
+ export type Props = Readonly<{
+@@ -163,6 +164,7 @@ export type Props = Readonly<{
+   placeholder?: string;
+   sortedGroupMembers: ReadonlyArray<ConversationType> | null;
+   onDirtyChange?: (dirty: boolean) => unknown;
++  onDraftChange?: () => void;
+   onEditorStateChange: (options: {
+     bodyRanges: DraftBodyRanges;
+     caretLocation?: number;
+@@ -266,7 +268,7 @@ export function CompositionInput(props: Props): ReactElement {
+     return new Delta(opsWithEmojis);
+   };
+ 
+-  const getTextAndRanges = (): {
++  const getTextAndRanges = useCallback((): {
+     text: string;
+     bodyRanges: DraftBodyRanges;
+   } => {
+@@ -302,7 +304,7 @@ export function CompositionInput(props: Props): ReactElement {
+         throw missingCaseError(range);
+       }),
+     };
+-  };
++  }, []);
+ 
+   const focus = useCallback(() => {
+     const quill = quillRef.current;
+@@ -408,6 +410,13 @@ export function CompositionInput(props: Props): ReactElement {
+     return quillRef.current?.hasFocus() ?? false;
+   }, []);
+ 
++  const draftVersion = useRef(0);
++  const getDraftSnapshot = useCallback(() => ({
++    identity: draftVersion,
++    version: draftVersion.current,
++    text: getTextAndRanges().text,
++  }), [getTextAndRanges]);
++
+   useImperativeHandle(inputApi, () => {
+     return {
+       focus,
+@@ -416,8 +425,9 @@ export function CompositionInput(props: Props): ReactElement {
+       setContents,
+       reset,
+       submit,
++      getDraftSnapshot,
+     };
+-  }, [focus, hasFocus, insertEmoji, reset, setContents, submit]);
++  }, [focus, hasFocus, insertEmoji, reset, setContents, submit, getDraftSnapshot]);
+ 
+   useEffect(() => {
+     propsRef.current = props;
+@@ -664,7 +674,11 @@ export function CompositionInput(props: Props): ReactElement {
+     return true;
+   };
+ 
+-  const onChange = (): void => {
++  const onChange = (eventName: string): void => {
++    if (eventName === Emitter.events.TEXT_CHANGE) {
++      draftVersion.current += 1;
++      propsRef.current.onDraftChange?.();
++    }
+     const quill = quillRef.current;
+ 
+     const { text, bodyRanges } = getTextAndRanges();
+@@ -853,7 +867,7 @@ export function CompositionInput(props: Props): ReactElement {
+       return (
+         <SimpleQuillWrapper
+           className="module-composition-input__quill"
+-          onChange={() => callbacksRef.current.onChange()}
++          onChange={eventName => callbacksRef.current.onChange(eventName)}
+           defaultValue={delta}
+           modules={{
+             toolbar: false,
+diff --git a/ts/components/CompositionArea.dom.tsx b/ts/components/CompositionArea.dom.tsx
+index 29ebb8f..56b0553 100644
+--- a/ts/components/CompositionArea.dom.tsx
++++ b/ts/components/CompositionArea.dom.tsx
+@@ -29,6 +29,8 @@ import type {
+   Props as CompositionInputProps,
+ } from './CompositionInput.dom.tsx';
+ import { CompositionInput } from './CompositionInput.dom.tsx';
++import { useFlymeOutgoing } from '../flyme/useFlymeOutgoing.dom.ts';
++import type { FlymeComposer } from '../flyme/useFlymeOutgoing.dom.ts';
+ import type { Props as MessageRequestActionsProps } from './conversation/MessageRequestActions.dom.tsx';
+ import { MessageRequestActions } from './conversation/MessageRequestActions.dom.tsx';
+ import type { PropsType as GroupV1DisabledActionsPropsType } from './conversation/GroupV1DisabledActions.dom.tsx';
+@@ -171,6 +173,7 @@ export type OwnProps = Readonly<{
+   sendMultiMediaMessage: (
+     conversationId: string,
+     options: {
++      flymeComposerAuthorized?: true;
+       draftAttachments?: ReadonlyArray<AttachmentDraftType>;
+       bodyRanges?: DraftBodyRanges;
+       isViewOnce?: boolean;
+@@ -257,11 +260,13 @@ export type Props = Pick<
+   Pick<GroupV1DisabledActionsPropsType, 'showGV2MigrationDialog'> &
+   Pick<GroupV2PendingApprovalActionsPropsType, 'cancelJoinRequest'> & {
+     pushPanelForConversation: PushPanelForConversationActionType;
++    flyme?: FlymeComposer;
+   } & OwnProps;
+ 
+ export const CompositionArea = memo(function CompositionArea({
+   // Base props
+   addAttachment,
++  flyme,
+   conversationId,
+   convertDraftBodyRangesIntoHydrated,
+   discardEditMessage,
+@@ -395,6 +400,21 @@ export const CompositionArea = memo(function CompositionArea({
+ 
+   const draftEditMessageBody = draftEditMessage?.body;
+   const editedMessageId = draftEditMessage?.targetMessageId;
++  const editHistoryLength = draftEditMessage?.editHistoryLength;
++  const flymeScope = useMemo(() => ({}), [
++    conversationId,
++    sendCounter,
++    ourConversationId,
++    quotedMessageId,
++    draftAttachments,
++    editedMessageId,
++    editHistoryLength,
++    isViewOnce,
++    flyme?.view.outgoingGeneration,
++    flyme?.config?.revision,
++  ]);
++  const { allowSubmit: allowFlymeSubmit, clearDraftConfirmation, blockRepeat, message: flymeStatus } =
++    useFlymeOutgoing(flyme, conversationId, flymeScope, inputApiRef, textIncludesRecoveryKey, i18n.getLocale());
+ 
+   let canSend =
+     // Text or link preview edited
+@@ -420,7 +440,8 @@ export const CompositionArea = memo(function CompositionArea({
+       bodyRanges: DraftBodyRanges,
+       timestamp: number
+     ): boolean => {
+-      if (!canSend) {
++      const plainMessage = !editedMessageId && draftAttachments.length === 0 && !isViewOnce;
++      if (!canSend || !allowFlymeSubmit(message, bodyRanges, plainMessage)) {
+         return false;
+       }
+ 
+@@ -435,6 +456,7 @@ export const CompositionArea = memo(function CompositionArea({
+         });
+       } else {
+         sendMultiMediaMessage(conversationId, {
++          flymeComposerAuthorized: true,
+           draftAttachments,
+           bodyRanges,
+           message,
+@@ -449,6 +471,7 @@ export const CompositionArea = memo(function CompositionArea({
+     [
+       conversationId,
+       canSend,
++      allowFlymeSubmit,
+       draftAttachments,
+       editedMessageId,
+       isViewOnce,
+@@ -1215,7 +1238,18 @@ export const CompositionArea = memo(function CompositionArea({
+   }
+ 
+   return (
+-    <div className="CompositionArea">
++    <div
++      className="CompositionArea"
++      onKeyDownCapture={event => {
++        if (blockRepeat && event.repeat && event.key === 'Enter' && !event.shiftKey &&
++            !event.nativeEvent.isComposing &&
++            (!large || event.ctrlKey || event.metaKey ||
++              (event.target instanceof HTMLElement && event.target.closest('button')))) {
++          event.preventDefault();
++          event.stopPropagation();
++        }
++      }}
++    >
+       {attachmentToEdit &&
+         'url' in attachmentToEdit &&
+         attachmentToEdit.url && (
+@@ -1377,6 +1411,7 @@ export const CompositionArea = memo(function CompositionArea({
+             showRecoveryKeyPasteWarning={textIncludesRecoveryKey}
+             onCloseLinkPreview={onCloseLinkPreview}
+             onDirtyChange={setDirty}
++            onDraftChange={flyme ? clearDraftConfirmation : undefined}
+             onEditorStateChange={onEditorStateChange}
+             onSelectEmoji={onSelectEmoji}
+             onSubmit={handleSubmit}
+@@ -1428,6 +1463,11 @@ export const CompositionArea = memo(function CompositionArea({
+           {dirty || !shouldShowMicrophone ? sendButtonFragment : null}
+         </div>
+       ) : null}
++      {flymeStatus && (
++        <p className="CompositionArea__flyme-status" role="status" data-testid="flyme-outgoing-status">
++          {flymeStatus}
++        </p>
++      )}
+       <CompositionUpload
+         conversationId={conversationId}
+         draftAttachments={draftAttachments}
+diff --git a/ts/components/conversation/MessageBodyReadMore.dom.tsx b/ts/components/conversation/MessageBodyReadMore.dom.tsx
+index 213ccc2..bcae800 100644
+--- a/ts/components/conversation/MessageBodyReadMore.dom.tsx
++++ b/ts/components/conversation/MessageBodyReadMore.dom.tsx
+@@ -35,6 +35,10 @@ export function doesMessageBodyOverflow(str: string): boolean {
+   return str.length > INITIAL_LENGTH + BUFFER;
+ }
+ 
++export function isFullBodyVisible(text: string, displayLimit?: number): boolean {
++  return !graphemeAndLinkAwareSlice(text, displayLimit || INITIAL_LENGTH, BUFFER).hasReadMore;
++}
++
+ export function MessageBodyReadMore({
+   bodyRanges,
+   direction,
+diff --git a/ts/components/conversation/Message.dom.tsx b/ts/components/conversation/Message.dom.tsx
+index d27b5f6..d938184 100644
+--- a/ts/components/conversation/Message.dom.tsx
++++ b/ts/components/conversation/Message.dom.tsx
+@@ -329,6 +329,7 @@ export type PropsData = {
+ 
+ export type PropsHousekeeping = {
+   containerElementRef: RefObject<HTMLElement | null>;
++  incomingTranslation?: ReactNode;
+   containerWidthBreakpoint: WidthBreakpoint;
+   disableScroll?: boolean;
+   getPreferredBadge: PreferredBadgeSelectorType;
+@@ -2432,6 +2433,7 @@ export class Message extends PureComponent<Props, State> {
+             textAttachment={textAttachment}
+           />
+         )}
++        {messageStatusContents == null && text != null && this.props.incomingTranslation}
+         {this.#getMetadataPlacement() === MetadataPlacement.InlineWithText && (
+           <MessageTextMetadataSpacer metadataWidth={metadataWidth} />
+         )}
+diff --git a/ts/components/conversation/TimelineItem.dom.tsx b/ts/components/conversation/TimelineItem.dom.tsx
+index 8f48c82..8c2c9b8 100644
+--- a/ts/components/conversation/TimelineItem.dom.tsx
++++ b/ts/components/conversation/TimelineItem.dom.tsx
+@@ -259,6 +259,7 @@ export type PropsType = PropsLocalType &
+     AllMessageProps,
+     | 'containerWidthBreakpoint'
+     | 'getPreferredBadge'
++    | 'incomingTranslation'
+     | 'renderAudioAttachment'
+     | 'renderReactionPicker'
+     | 'shouldCollapseAbove'
+diff --git a/ts/state/smart/TimelineItem.preload.tsx b/ts/state/smart/TimelineItem.preload.tsx
+index b511999..62fc4cd 100644
+--- a/ts/state/smart/TimelineItem.preload.tsx
++++ b/ts/state/smart/TimelineItem.preload.tsx
+@@ -22,6 +22,7 @@ import {
+ } from '../selectors/conversations.dom.ts';
+ import { getSharedGroupNames } from '../../util/sharedGroupNames.dom.ts';
+ import { useTimelineItem } from '../selectors/timeline.preload.ts';
++import { FlymeIncoming } from '../../flyme/FlymeIncoming.preload.tsx';
+ import {
+   areMessagesInSameGroup,
+   shouldCurrentMessageHideMetadata,
+@@ -261,6 +262,9 @@ export const SmartTimelineItem = memo(function SmartTimelineItem(
+   return (
+     <TimelineItem
+       item={processedTimelineItem}
++      incomingTranslation={processedTimelineItem?.type === 'message' && (
++          <FlymeIncoming message={processedTimelineItem.data} i18n={i18n} />
++        )}
+       id={messageId}
+       containerElementRef={containerElementRef}
+       containerWidthBreakpoint={containerWidthBreakpoint}
+diff --git a/ts/models/conversations.preload.ts b/ts/models/conversations.preload.ts
+index d33bf7e..b0a745b 100644
+--- a/ts/models/conversations.preload.ts
++++ b/ts/models/conversations.preload.ts
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ 
+ import lodash from 'lodash';
++import { assertFlymeComposerBody } from '../flyme/flymeSendPolicy.preload.ts';
+ import { v4 as generateGuid } from 'uuid';
+ import PQueue from 'p-queue';
+ import { ContentHint } from '@signalapp/libsignal-client';
+@@ -4387,6 +4388,7 @@ export class ConversationModel {
+     {
+       dontClearDraft = false,
+       isForwarding = false,
++      flymeComposerAuthorized,
+       sendHQImages,
+       storyId,
+       timestamp,
+@@ -4394,12 +4396,14 @@ export class ConversationModel {
+     }: {
+       dontClearDraft?: boolean;
+       isForwarding?: boolean;
++      flymeComposerAuthorized?: true;
+       sendHQImages?: boolean;
+       storyId?: string;
+       timestamp?: number;
+       extraReduxActions?: () => void;
+     } = {}
+   ): Promise<MessageAttributesType | undefined> {
++    assertFlymeComposerBody(body, flymeComposerAuthorized);
+     if (this.isGroupV1AndDisabled()) {
+       return;
+     }
+diff --git a/ts/state/ducks/composer.preload.ts b/ts/state/ducks/composer.preload.ts
+index efc11e6..58d59b3 100644
+--- a/ts/state/ducks/composer.preload.ts
++++ b/ts/state/ducks/composer.preload.ts
+@@ -646,6 +646,7 @@ function sendEditedMessage(
+ function sendMultiMediaMessage(
+   conversationId: string,
+   options: WithPreSendChecksOptions & {
++    flymeComposerAuthorized?: true;
+     bodyRanges?: DraftBodyRanges;
+     draftAttachments?: ReadonlyArray<AttachmentDraftType>;
+     isViewOnce?: boolean;
+@@ -738,6 +739,7 @@ function sendMultiMediaMessage(
+             isViewOnce,
+           },
+           {
++            flymeComposerAuthorized: options.flymeComposerAuthorized,
+             sendHQImages,
+             timestamp,
+             // We rely on enqueueMessageForSend to call these within redux's batch
+diff --git a/ts/util/maybeForwardMessages.preload.ts b/ts/util/maybeForwardMessages.preload.ts
+index c6096ea..1a8bb93 100644
+--- a/ts/util/maybeForwardMessages.preload.ts
++++ b/ts/util/maybeForwardMessages.preload.ts
+@@ -28,6 +28,7 @@ import {
+   type ForwardMessageData,
+ } from '../types/ForwardDraft.std.ts';
+ import { canForward } from '../state/selectors/message.preload.ts';
++import { assertFlymeComposerBody } from '../flyme/flymeSendPolicy.preload.ts';
+ 
+ const log = createLogger('maybeForwardMessages');
+ 
+@@ -161,6 +162,8 @@ export async function maybeForwardMessages(
+           ),
+         };
+       } else {
++        const body = messageBody || undefined;
++        assertFlymeComposerBody(body);
+         const reusedAttachments = await Promise.all(
+           (attachments || []).map(async item => {
+             return {
+@@ -184,7 +187,7 @@ export async function maybeForwardMessages(
+         );
+ 
+         enqueuedMessage = {
+-          body: messageBody || undefined,
++          body,
+           bodyRanges,
+           attachments: attachmentsToSend,
+           preview: await Promise.all(
+diff --git a/ts/state/smart/ForwardMessagesModal.preload.tsx b/ts/state/smart/ForwardMessagesModal.preload.tsx
+index 2551cfe..e0a0147 100644
+--- a/ts/state/smart/ForwardMessagesModal.preload.tsx
++++ b/ts/state/smart/ForwardMessagesModal.preload.tsx
+@@ -8,6 +8,8 @@ import { createLogger } from '../../logging/log.std.ts';
+ import { ForwardMessagesModal } from '../../components/ForwardMessagesModal.dom.tsx';
+ import { LinkPreviewSourceType } from '../../types/LinkPreview.std.ts';
+ import * as Errors from '../../types/errors.std.ts';
++import { ErrorWithToast } from '../../types/ErrorWithToast.std.ts';
++import { ToastType } from '../../types/Toast.dom.tsx';
+ import { getAllComposableConversations } from '../selectors/conversations.dom.ts';
+ import { getIntl, getTheme, getRegionCode } from '../selectors/user.std.ts';
+ import { getLinkPreview } from '../selectors/linkPreviews.std.ts';
+@@ -193,10 +195,14 @@ function SmartForwardMessagesModalInner({
+           forwardMessagesProps?.onForward?.();
+         }
+       } catch (err) {
++        if (err instanceof ErrorWithToast && err.toastType === ToastType.FlymeComposerOnly) {
++          showToast({ toastType: ToastType.FlymeComposerOnly });
++          return;
++        }
+         log.warn('doForwardMessage', Errors.toLogFormat(err));
+       }
+     },
+-    [forwardMessagesProps, closeModal, linkPreview, linkPreviewForUI]
++    [forwardMessagesProps, closeModal, linkPreview, linkPreviewForUI, showToast]
+   );
+ 
+   if (!drafts.length) {
+diff --git a/ts/state/smart/StoryViewer.preload.tsx b/ts/state/smart/StoryViewer.preload.tsx
+index c8dc101..b3920e3 100644
+--- a/ts/state/smart/StoryViewer.preload.tsx
++++ b/ts/state/smart/StoryViewer.preload.tsx
+@@ -5,6 +5,7 @@ import { memo, useCallback } from 'react';
+ import { useSelector } from 'react-redux';
+ import { StoryViewer } from '../../components/StoryViewer.dom.tsx';
+ import { ToastType } from '../../types/Toast.dom.tsx';
++import { isFlymeComposerBodyRequired } from '../../flyme/flymeSendPolicy.preload.ts';
+ import { useToastActions } from '../ducks/toast.preload.ts';
+ import { getConversationSelector } from '../selectors/conversations.dom.ts';
+ import {
+@@ -113,11 +114,16 @@ export const SmartStoryViewer = memo(function SmartStoryViewer() {
+       timestamp: number,
+       story: StoryViewType
+     ) => {
++      if (isFlymeComposerBodyRequired(message)) {
++        showToast({ toastType: ToastType.FlymeComposerOnly });
++        return false;
++      }
+       const conversationId = storyInfo?.conversationStory?.conversationId;
+       strictAssert(conversationId != null, 'conversationId is required');
+       void replyToStory(conversationId, message, bodyRanges, timestamp, story);
++      return true;
+     },
+-    [storyInfo, replyToStory]
++    [storyInfo, replyToStory, showToast]
+   );
+   const handleTextTooLong = useCallback(() => {
+     showToast({ toastType: ToastType.MessageBodyTooLong });
+diff --git a/ts/components/StoryViewer.dom.tsx b/ts/components/StoryViewer.dom.tsx
+index c83d89c..6ffd9d0 100644
+--- a/ts/components/StoryViewer.dom.tsx
++++ b/ts/components/StoryViewer.dom.tsx
+@@ -989,11 +989,14 @@ export function StoryViewer({
+               setReactionEmoji(emoji);
+             }}
+             onReply={(message, replyBodyRanges, replyTimestamp) => {
++              if (onReplyToStory(message, replyBodyRanges, replyTimestamp, story) === false) {
++                return false;
++              }
+               if (!isGroupStory) {
+                 setCurrentViewTarget(null);
+                 showToast({ toastType: ToastType.StoryReply });
+               }
+-              onReplyToStory(message, replyBodyRanges, replyTimestamp, story);
++              return true;
+             }}
+             onTextTooLong={onTextTooLong}
+             onSelectEmoji={onSelectEmoji}
+diff --git a/ts/components/StoryViewsNRepliesModal.dom.tsx b/ts/components/StoryViewsNRepliesModal.dom.tsx
+index 63216e5..f9c72f4 100644
+--- a/ts/components/StoryViewsNRepliesModal.dom.tsx
++++ b/ts/components/StoryViewsNRepliesModal.dom.tsx
+@@ -275,9 +275,12 @@ export function StoryViewsNRepliesModal({
+               }}
+               onSelectEmoji={onSelectEmoji}
+               onSubmit={(...args) => {
++                if (onReply(...args) === false) {
++                  return false;
++                }
+                 inputApiRef.current?.reset();
+                 shouldScrollToBottomRef.current = true;
+-                onReply(...args);
++                return true;
+               }}
+               onTextTooLong={onTextTooLong}
+               ourConversationId={ourConversationId}
+diff --git a/ts/state/smart/DraftGifMessageSendModal.preload.tsx b/ts/state/smart/DraftGifMessageSendModal.preload.tsx
+index 1b70cca..31156d5 100644
+--- a/ts/state/smart/DraftGifMessageSendModal.preload.tsx
++++ b/ts/state/smart/DraftGifMessageSendModal.preload.tsx
+@@ -12,6 +12,9 @@ import { SmartCompositionTextArea } from './CompositionTextArea.preload.tsx';
+ import { getDraftGifMessageSendModalProps } from '../selectors/globalModals.std.ts';
+ import { useGlobalModalActions } from '../ducks/globalModals.preload.ts';
+ import { useComposerActions } from '../ducks/composer.preload.ts';
++import { useToastActions } from '../ducks/toast.preload.ts';
++import { ToastType } from '../../types/Toast.dom.tsx';
++import { isFlymeComposerBodyRequired } from '../../flyme/flymeSendPolicy.preload.ts';
+ import type { FunGifSelection } from '../../components/fun/panels/FunPanelGifs.dom.tsx';
+ import { drop } from '../../util/drop.std.ts';
+ import { processAttachment } from '../../util/processAttachment.preload.ts';
+@@ -50,6 +53,7 @@ export const SmartDraftGifMessageSendModal = memo(
+ 
+     const { toggleDraftGifMessageSendModal } = useGlobalModalActions();
+     const { sendMultiMediaMessage } = useComposerActions();
++    const { showToast } = useToastActions();
+ 
+     const [draftText, setDraftText] = useState(props.previousComposerDraftText);
+     const [draftBodyRanges, setDraftBodyRanges] = useState(
+@@ -69,6 +73,10 @@ export const SmartDraftGifMessageSendModal = memo(
+     );
+ 
+     const handleSubmit = useCallback(() => {
++      if (isFlymeComposerBodyRequired(draftText)) {
++        showToast({ toastType: ToastType.FlymeComposerOnly });
++        return;
++      }
+       strictAssert(
+         gifDownloadState.loadingState === LoadingState.Loaded,
+         'Gif must be already downloaded'
+@@ -88,6 +96,7 @@ export const SmartDraftGifMessageSendModal = memo(
+       conversationId,
+       toggleDraftGifMessageSendModal,
+       sendMultiMediaMessage,
++      showToast,
+     ]);
+ 
+     const handleClose = useCallback(() => {
+diff --git a/ts/types/Toast.dom.tsx b/ts/types/Toast.dom.tsx
+index 44fdefd..d301fdc 100644
+--- a/ts/types/Toast.dom.tsx
++++ b/ts/types/Toast.dom.tsx
+@@ -17,6 +17,7 @@ export enum ToastType {
+   CaptchaSolved = 'CaptchaSolved',
+   CannotEditMessage = 'CannotEditMessage',
+   CannotForwardEmptyMessage = 'CannotForwardEmptyMessage',
++  FlymeComposerOnly = 'FlymeComposerOnly',
+   CannotMixMultiAndNonMultiAttachments = 'CannotMixMultiAndNonMultiAttachments',
+   CannotOpenGiftBadgeIncoming = 'CannotOpenGiftBadgeIncoming',
+   CannotOpenGiftBadgeOutgoing = 'CannotOpenGiftBadgeOutgoing',
+@@ -134,6 +135,7 @@ export type AnyToast =
+   | { toastType: ToastType.CallQualitySurveySuccess }
+   | { toastType: ToastType.CannotEditMessage }
+   | { toastType: ToastType.CannotForwardEmptyMessage }
++  | { toastType: ToastType.FlymeComposerOnly }
+   | { toastType: ToastType.CannotMixMultiAndNonMultiAttachments }
+   | { toastType: ToastType.CannotOpenGiftBadgeIncoming }
+   | { toastType: ToastType.CannotOpenGiftBadgeOutgoing }
+diff --git a/ts/components/ToastManager.dom.tsx b/ts/components/ToastManager.dom.tsx
+index 2d1e646..9f91d64 100644
+--- a/ts/components/ToastManager.dom.tsx
++++ b/ts/components/ToastManager.dom.tsx
+@@ -14,6 +14,7 @@ import { UsernameMegaphone } from './UsernameMegaphone.dom.tsx';
+ import { assertDev } from '../util/assert.std.ts';
+ import { missingCaseError } from '../util/missingCaseError.std.ts';
+ import { ToastType } from '../types/Toast.dom.tsx';
++import { flymeMessage } from '../flyme/SignalBridge.std.ts';
+ import { MegaphoneType } from '../types/Megaphone.std.ts';
+ import { NavTab, SettingsPage } from '../types/Nav.std.ts';
+ import { AxoSymbol } from '../axo/AxoSymbol.dom.tsx';
+@@ -179,6 +180,15 @@ function renderToast({
+     );
+   }
+ 
++  if (toastType === ToastType.FlymeComposerOnly) {
++    return (
++      <Toast onClose={hideToast}>
++        {flymeMessage(i18n.getLocale(), '请将文字复制到聊天输入框中确认发送。',
++          'Copy the text to the chat composer to confirm sending.')}
++      </Toast>
++    );
++  }
++
+   if (toastType === ToastType.CannotForwardEmptyMessage) {
+     return (
+       <Toast onClose={hideToast}>
+diff --git a/ts/components/ToastManager.dom.stories.tsx b/ts/components/ToastManager.dom.stories.tsx
+index ce0bca3..001bb58 100644
+--- a/ts/components/ToastManager.dom.stories.tsx
++++ b/ts/components/ToastManager.dom.stories.tsx
+@@ -57,6 +57,8 @@ function getToast(toastType: ToastType): AnyToast {
+       return { toastType: ToastType.CallQualitySurveySuccess };
+     case ToastType.CannotEditMessage:
+       return { toastType: ToastType.CannotEditMessage };
++    case ToastType.FlymeComposerOnly:
++      return { toastType: ToastType.FlymeComposerOnly };
+     case ToastType.CannotForwardEmptyMessage:
+       return { toastType: ToastType.CannotForwardEmptyMessage };
+     case ToastType.CannotMixMultiAndNonMultiAttachments:
+diff --git a/stylesheets/_modules.scss b/stylesheets/_modules.scss
+index 36b3c2b..d968672 100644
+--- a/stylesheets/_modules.scss
++++ b/stylesheets/_modules.scss
+@@ -1050,6 +1050,22 @@ $message-padding-horizontal: 12px;
+   }
+ }
+ 
++.module-message__flyme-translation {
++  display: block;
++  margin-block-start: 6px;
++  overflow-wrap: anywhere;
++}
++
++.module-message__flyme-translation--self {
++  padding: 4px 6px;
++  border-radius: 4px;
++}
++
++.module-message__flyme-translation--notice {
++  font-size: 0.8em;
++  opacity: 0.75;
++}
++
+ .module-message__text--incoming {
+   @include mixins.light-theme {
+     color: variables.$color-gray-90;
+diff --git a/stylesheets/components/CompositionArea.scss b/stylesheets/components/CompositionArea.scss
+index a25fa85..7499ea6 100644
+--- a/stylesheets/components/CompositionArea.scss
++++ b/stylesheets/components/CompositionArea.scss
+@@ -10,6 +10,11 @@
+   padding-block: 10px;
+   padding-inline: 0;
+ 
++  &__flyme-status {
++    margin: 4px 12px 0;
++    font-size: 0.85em;
++  }
++
+   &__placeholder {
+     flex-grow: 1;
+     margin-bottom: 6px;
+diff --git a/ts/test-mock/bootstrap.node.ts b/ts/test-mock/bootstrap.node.ts
+index b118cf3..33f9489 100644
+--- a/ts/test-mock/bootstrap.node.ts
++++ b/ts/test-mock/bootstrap.node.ts
+@@ -21,7 +21,7 @@ import {
+   loadCertificates,
+ } from '@signalapp/mock-server';
+ 
+-import type { Page } from 'playwright';
++import type { ElectronApplication, Page } from 'playwright';
+ import type { Device, PrimaryDevice, Proto } from '@signalapp/mock-server';
+ 
+ import { MAX_READ_KEYS as MAX_STORAGE_READ_KEYS } from '../services/storageConstants.std.ts';
+@@ -121,6 +121,7 @@ export type BootstrapOptions = Readonly<{
+ 
+   // Optional. specify a server to use instead of creating and initializing one.
+   server?: Server;
++  onElectronStarted?: (app: ElectronApplication) => Promise<void>;
+ }>;
+ 
+ export type EphemeralBackupType = Readonly<
+@@ -737,6 +738,7 @@ export class Bootstrap {
+         main: ELECTRON_BINARY_PATH,
+         args: [CI_SCRIPT],
+         config,
++        onElectronStarted: this.#options.onElectronStarted,
+       });
+ 
+       try {
+diff --git a/ts/test-mock/playwright.node.ts b/ts/test-mock/playwright.node.ts
+index 818d751..b658ca6 100644
+--- a/ts/test-mock/playwright.node.ts
++++ b/ts/test-mock/playwright.node.ts
+@@ -55,6 +55,7 @@ export type AppOptionsType = Readonly<{
+   main: string;
+   args: ReadonlyArray<string>;
+   config: string;
++  onElectronStarted?: ((app: ElectronApplication) => Promise<void>) | undefined;
+ }>;
+ 
+ const debug = createDebug('playwright.node.ts');
+@@ -87,6 +88,7 @@ export class App extends EventEmitter {
+         timeout: 30 * SECOND,
+       });
+       this.#privApp.on('close', () => this.emit('close'));
++      await this.#options.onElectronStarted?.(this.#privApp);
+ 
+       // wait for the first window to load
+       await pTimeout(
+@@ -305,6 +307,10 @@ export class App extends EventEmitter {
+   }
+ 
+   public async close(): Promise<void> {
++    const child = this.#app.process();
++    if (child.exitCode !== null || child.signalCode !== null) {
++      return;
++    }
+     try {
+       await this.#checkForFatalTestErrors();
+     } finally {

@@ -6,7 +6,7 @@ function cacheDirectory(t){const root=path.resolve(__dirname,'../output/voice-un
 const bytes=new Uint8Array([79,103,103,83,1]);
 function harness(t,platform='whatsapp',callbacks={}) {
   const ipcMain=new EventEmitter(),handlers=new Map();ipcMain.handle=(name,callback)=>handlers.set(name,callback);
-  const contents=new EventEmitter(),sent=[];contents.isDestroyed=()=>false;contents.mainFrame={url:platform==='telegram-k'?'https://web.telegram.org/k/':platform==='telegram-z'?'https://web.telegram.org/a/':'https://web.whatsapp.com/'};contents.send=(name,payload)=>sent.push({name,payload});
+  const contents=new EventEmitter(),sent=[];contents.isDestroyed=()=>false;contents.loading=false;contents.isLoadingMainFrame=()=>contents.loading;contents.mainFrame={url:platform==='telegram-k'?'https://web.telegram.org/k/':platform==='telegram-z'?'https://web.telegram.org/a/':'https://web.whatsapp.com/'};contents.send=(name,payload)=>sent.push({name,payload});
   const context={conversationId:'123456789@lid',conversationKey:platform+':123456789@lid',conversationType:'private'};
   const record={id:'public-account',view:{webContents:contents},chatConfigRevision:1,context},account={id:record.id,platform,isOff:false},views=new Map([[record.id,record]]);
   const config={enabled:true,endpoint:'https://api.example.test/v1',apiKeyEncrypted:'encrypted-fixture',audioModel:'gpt-transcribe'},translation={incoming:true,outgoing:true,from:'auto',to:'zh',fontSize:16,fontColor:'#18a058'},calls=[];
@@ -31,6 +31,24 @@ function anotherVoicePage(h,id) {
   const payload={...h.payload(),pageToken,challenge,automatic:true};
   return {record,event,payload};
 }
+
+test('四平台取消导航后同文档取得新语音nonce，旧任务保持取消且重复stop不重新握手',async t=>{
+ for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+  const h=harness(t,platform),old=h.payload(),request=h.begin(),challenges=()=>h.sent.filter(value=>value.name==='free:voice:challenge').length,count=challenges(),configs=h.sent.filter(value=>value.name==='free:voice:config').length;
+  h.contents.loading=true;h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});assert.equal(h.bridge.requests.size,0);
+  h.contents.emit('did-stop-loading');assert.equal(challenges(),count);h.contents.loading=false;h.contents.emit('did-stop-loading');assert.equal(challenges(),count+1);
+  assert.equal(h.sent.filter(value=>value.name==='free:voice:config').length,configs,'旧文档仅续发nonce，不重复配置以免重置guest历史语音边界');
+  assert.notEqual(h.newChallenge(),old.challenge);h.ready(old.pageToken,old.challenge);assert.throws(()=>h.begin());h.ready();
+  await assert.rejects(h.run(request.requestId));assert.equal(h.calls.length,0);const fresh=h.begin();assert.ok(fresh.requestId);h.contents.emit('did-stop-loading');assert.equal(challenges(),count+1);
+ }
+});
+
+test('语音恢复拒绝新frame/URL/已提交文档及关闭状态，同文档导航不重复发challenge',t=>{
+ for(const change of [h=>{h.contents.mainFrame={url:h.contents.mainFrame.url};},h=>{h.contents.mainFrame.url+='other';},h=>h.contents.emit('did-navigate'),h=>h.contents.emit('dom-ready'),h=>h.bridge.close(),h=>h.readOnly(true),h=>h.account.isOff=true,h=>h.views.clear()]){
+  const h=harness(t);h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});change(h);const count=h.sent.length;h.contents.emit('did-stop-loading');assert.equal(h.sent.length,count);
+ }
+ const h=harness(t),count=h.sent.length;h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:true});h.contents.emit('did-stop-loading');assert.equal(h.sent.length,count);
+});
 
 test('双WA/TGK/TGZ独立能力仅手动begin后接受原生音频，转写→文字翻译，只回文本',async t=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']) {

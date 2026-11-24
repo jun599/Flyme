@@ -2,7 +2,20 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {LocalDiagnostics,normalizeGuestDiagnostics,MAX_LOG_BYTES}=require('../src/diagnostics.cjs');
 const base=path.resolve(__dirname,'../output/tests');fs.mkdirSync(base,{recursive:true});
-const guest={adapter:'demo',supported:true,canRead:true,canCompose:true,conversationType:'unknown',hasStableConversation:false,translatedCount:2,pendingCount:0,observedNewMessages:3,events:[{at:42,kind:'incoming-error',code:'translation-failed'}]};
+const guest={adapter:'demo',supported:true,canRead:true,canCompose:true,conversationType:'unknown',hasStableConversation:false,translatedCount:2,pendingCount:0,events:[{at:42,kind:'incoming-error',code:'translation-failed'}]};
+test('WA 导航与扫码诊断在内存去重，崩溃只持久化该视图最近一代的匿名证据',t=>{
+  const dir=fs.mkdtempSync(path.join(base,'wa-session-evidence-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const logger=new LocalDiagnostics(dir),record={id:'private-account',view:{webContents:{id:5}},navigationRevision:2,session:{storagePath:path.join(dir,'private-path')},waActivity:{connection:{nativeState:'CONNECTED'}},pageState:{connection:{state:'pairing-observed',source:'platform-ui',qr:'private-qr'}},chatStatus:{reason:'private-body'}};
+  logger.observeWhatsApp(record);logger.observeWhatsApp(record);
+  assert.equal(logger.recent.length,1);assert.match(logger.recent[0].partitionFingerprint,/^[a-f0-9]{16}$/);assert.equal(logger.recent[0].nativeState,'CONNECTED');
+  const second={...record,view:{webContents:{id:6}},session:{storagePath:path.join(dir,'private-second')}};logger.observeWhatsApp(second);
+  assert.notEqual(logger.recent[0].partitionFingerprint,logger.recent[1].partitionFingerprint);
+  record.navigationRevision++;record.pageState=null;record.waActivity={connection:{nativeState:'private-value'}};
+  logger.observeWhatsApp(record);assert.equal(fs.existsSync(logger.directory),false);
+  assert.equal(logger.record('error','guest-exited','','crashed',record),true);
+  const raw=fs.readFileSync(path.join(logger.directory,'main.log'),'utf8');assert.doesNotMatch(raw,/private-|CONNECTED|pairing-observed/);
+  const entry=JSON.parse(raw);assert.deepEqual([entry.partitionFingerprint,entry.navigationRevision,entry.nativeState,entry.pageState,entry.viewId],[logger.recent[0].partitionFingerprint,3,'unknown','unknown',5]);
+});
 
 test('主进程全部固定诊断事件能保留原失败代码，任意事件和私密错误仍受限',t=>{
   const dir=fs.mkdtempSync(path.join(base,'main-event-contract-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));const logger=new LocalDiagnostics(dir);
@@ -40,12 +53,6 @@ test('日志写盘失败提供真实失败状态和抛错，不报告已成功�
   assert.throws(()=>logger.writeSnapshot({account:{id:'account-a',platform:'demo'},collection:'not-open'}));
 });
 
-test('通知失败日志接受固定HRESULT码，丢弃自由文本错误',t=>{
-  const dir=fs.mkdtempSync(path.join(base,'notification-log-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const logger=new LocalDiagnostics(dir);assert.equal(logger.record('warn','notification-failed','account-a','HRESULT_803E0114'),true);
-  assert.equal(logger.recent[0].code,'HRESULT_803E0114');assert.equal(logger.record('warn','notification-failed','account-a','private-key'),true);
-  const raw=fs.readFileSync(path.join(logger.directory,'main.log'),'utf8');assert.equal(raw.includes('private-key'),false);assert.equal(logger.recent[1].code,'UNAVAILABLE');
-});
 
 test('后台失败日志使用实际调度事件与固定超时代码，不使错误回调自身抛错',t=>{
   const dir=fs.mkdtempSync(path.join(base,'background-log-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

@@ -43,6 +43,8 @@ const BLOCKED_SEND_MESSAGES=Object.freeze({
   'send-control-unavailable':'未识别当前网页发送按钮，发送已暂停，草稿已保留。',
   'send-state-unavailable':'网页回车发送设置尚未就绪，草稿已保留；请等待页面就绪或使用发送按钮。',
   'unidentified-conversation':'当前聊天对象或会话类型未可靠识别，翻译发送已暂停，草稿已保留。',
+  'conversation-conflict':'聊天对象正在切换或页面中的对象不一致，本次未发送，草稿已保留；请待当前聊天稳定后重试。',
+  'conversation-unavailable':'当前聊天对象识别暂不可用，本次未发送，草稿已保留；请等待页面就绪后重试。',
   'context-loading':'当前聊天对象配置尚未就绪，请稍后重试；草稿已保留。',
   'group-disabled':'当前为群组或频道，群组翻译未开启；发送已暂停，草稿已保留。',
   'draft-too-long':'草稿超过12000字符，发送已暂停；请缩短后重试。',
@@ -79,8 +81,8 @@ const CONTEXT_ACTION_LABELS=Object.freeze({'clear-translations':'清除网页译
 
 // 可信主窗口与隔离聊天 preload 之间的有限消息协议。
 class ChatBridge {
-  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),getVoiceSettings=()=>({voiceEnabled:false,voiceAuto:false}),onMessage=()=>{},onUnread=()=>{},onCacheState=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
-    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,getVoiceSettings,onMessage,onUnread,onCacheState,onSmartReply,getScenePosition,onScenePosition});
+  constructor({ipcMain,views,getAccount,getService,getSelectedId,translate,translateOverride,cacheFile,getCacheIdentity=()=>'',send,report,getTranslation,getSettings=()=>({}),getVoiceSettings=()=>({voiceEnabled:false,voiceAuto:false}),onUnreadRefresh=()=>{},onUnread=()=>{},onCacheState=()=>{},onSmartReply=async()=>{throw new Error('智能回复尚未接入');},getScenePosition=()=>({}),onScenePosition=async()=>{throw new Error('情感控件位置保存尚未接入');}}) {
+    Object.assign(this,{views,getAccount,getService,getSelectedId,translate,translateOverride,send,report,getSettings,getVoiceSettings,onUnreadRefresh,onUnread,onCacheState,onSmartReply,getScenePosition,onScenePosition});
     this.getTranslation=getTranslation??((id)=>getAccount(id).translation);
     this.pending=new Map();this.commands=new Map();this.cache=new Map();this.inflight=new Map();this.supersededIncoming=new WeakSet();this.nativeEditing=new WeakSet();
     this.cacheWriter=cacheFile?new AtomicWriter(path.dirname(path.resolve(cacheFile))):null;
@@ -88,13 +90,19 @@ class ChatBridge {
     this.cacheFile=cacheFile;this.getCacheIdentity=getCacheIdentity;this.translationCaches=new Map([['',this.translationCache]]);this.captionRequests=new Map();
     this.cacheGeneration=0;this.cacheClearTask=null;this.cacheClosing=false;this.cacheCloseTask=null;
     this.cancelling=new Map();this.submitted=new Set();
-    this.closed=false;this.translationQueue=new TranslationQueue({onChange:record=>{record.chatInFlight=this.translationQueue.active(record,'incoming');}});
+    this.closed=false;this.navigationRecoveries=new WeakMap();this.translationQueue=new TranslationQueue({onChange:record=>{record.chatInFlight=this.translationQueue.active(record,'incoming');}});
     ipcMain.on('free:chat:ready',(event,payload)=>{
       const record=this.record(event);if (!record) return;
+      const recovery=this.navigationRecoveries.get(record);
+      if(recovery&&payload?.pageToken===recovery.pageToken)return;
+      if(payload?.resumeChallenge!==undefined){
+        if(!recovery?.sent||recovery.accepted||recovery.frame!==event.senderFrame||payload.resumeChallenge!==recovery.challenge||payload.pageToken===recovery.pageToken||typeof payload.pageToken!=='string'||!/^[-\w]{8,100}$/.test(payload.pageToken))return;
+      }
+      if(recovery)recovery.accepted=true;
       this.translationQueue.cancel(record,'网页已变化，旧翻译已取消');
       this.invalidate(record.id,'网页已更新，旧的发送确认已取消');
       record.context=null;record.chatStatus=null;record.captionAttempt=null;
-      if(record.pageToken!==payload?.pageToken){record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;record.hideTranslations=false;}
+      if(record.pageToken!==payload?.pageToken){record.telegramActivity=null;record.telegramUnreadRevision=0;record.hideTranslations=false;}
       this.resetUnread(record);
       record.pageToken=typeof payload?.pageToken==='string'&&/^[\w-]{8,100}$/.test(payload.pageToken)?payload.pageToken:'';
       const boundary=payload?.historyBoundary,day=new Date(boundary);
@@ -115,24 +123,18 @@ class ChatBridge {
       for (const [id,command] of this.commands) if(command.accountId===record.id&&!command.requestId&&!PAGE_CONTEXT_ACTIONS.has(command.action)) {this.commands.delete(id);clearTimeout(command.timer);command.reject(new Error(`聊天对象已变化，${CONTEXT_ACTION_LABELS[command.action]}已失效`));}
       record.context=context;record.chatStatus=null;record.captionAttempt=null;this.configure(record,{contextOnly:true});this.report(record);
     });
-    ipcMain.on('free:chat:new-message',(event,payload)=>{
-      const record=this.record(event);if (!record||!record.context?.conversationKey||payload?.conversationKey!==record.context.conversationKey||payload.conversationId!==record.context.conversationId) return;
-      if(['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(this.getAccount(record.id).platform))return;
-      this.onMessage(record,{conversationId:payload.conversationId,preview:String(payload.preview??'').slice(0,200)});
-    });
     ipcMain.on('free:chat:telegram-arrival',(event,payload)=>{
       const record=this.record(event),settings=this.getSettings();
-      if(!record||settings.readOnlyInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).length!==7||Object.keys(payload).some(key=>!['pageToken','configRevision','source','state','reason','sequence','audibleSequence'].includes(key))||payload.pageToken!==record.pageToken||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||payload.source!=='telegram-native')return;
+      if(!record||settings.readOnlyInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||Object.keys(payload).length!==6||Object.keys(payload).some(key=>!['pageToken','configRevision','source','state','reason','revision'].includes(key))||payload.pageToken!==record.pageToken||!Number.isSafeInteger(payload.configRevision)||payload.configRevision<1||payload.configRevision!==record.chatConfigRevision||payload.source!=='telegram-native')return;
       const account=this.getAccount(record.id);
       if(account.isOff||!['telegram-k','telegram-z'].includes(account.platform))return;
       try{const url=new URL(event.senderFrame.url);if(url.origin!=='https://web.telegram.org'||!(account.platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/(?:a|z)(?:\/|$)/).test(url.pathname))return;}catch{return;}
-      if(!['ready','waiting','unavailable'].includes(payload.state)||!['','inspection-paused','origin-unconfirmed','event-contract-unavailable','sync-pending','login-required','native-metadata-unavailable','dedup-capacity-reached','pending-capacity-reached','event-counter-overflow','module-loading','reader-loading','reader-unavailable','native-initializing','module-not-declared','module-load-failed','context-contract-unavailable'].includes(payload.reason)||payload.state==='ready'&&payload.reason!==''||!Number.isSafeInteger(payload.sequence)||payload.sequence<0||payload.sequence>1000000000||payload.sequence<(record.telegramArrivalSequence||0)||!Number.isSafeInteger(payload.audibleSequence)||payload.audibleSequence<(record.telegramAudibleSequence||0)||payload.audibleSequence>payload.sequence)return;
-      const count=payload.sequence-(record.telegramArrivalSequence||0);
-      const audible=payload.audibleSequence-(record.telegramAudibleSequence||0);if(audible>count)return;
-      record.telegramArrivalSequence=payload.sequence;record.telegramAudibleSequence=payload.audibleSequence;
+      if(!['ready','waiting','unavailable'].includes(payload.state)||!['','inspection-paused','origin-unconfirmed','event-contract-unavailable','sync-pending','login-required','native-metadata-unavailable','module-loading','reader-loading','reader-unavailable','native-initializing','module-not-declared','module-load-failed','context-contract-unavailable'].includes(payload.reason)||payload.state==='ready'&&payload.reason!==''||!Number.isSafeInteger(payload.revision)||payload.revision<0||payload.revision<(record.telegramUnreadRevision||0))return;
+      const changed=payload.revision!==(record.telegramUnreadRevision||0);
+      record.telegramUnreadRevision=payload.revision;
       const snapshot={state:payload.state,reason:payload.reason};
       if(JSON.stringify(record.telegramActivity)!==JSON.stringify(snapshot)){record.telegramActivity=snapshot;this.report(record);}
-      if(count)this.onMessage(record,{source:'telegram-native',sequence:payload.sequence,count,silent:audible===0});
+      if(changed)this.onUnreadRefresh(record);
     });
     for(const [channel,blocked]of [['free:chat:status-blocked',true],['free:chat:status-attempt',false]])ipcMain.on(channel,(event,payload)=>{
       const record=this.record(event);
@@ -164,8 +166,10 @@ class ChatBridge {
       if(!record||settings.readOnlyInspection&&!settings.metadataInspection||!record.pageToken||!payload||typeof payload!=='object'||Array.isArray(payload)||payload.pageToken!==record.pageToken||Object.keys(payload).some(key=>!['pageToken','pageReady','pageReadySource','connection'].includes(key))||typeof payload.pageReady!=='boolean')return;
       const connection=payload.connection,account=this.getAccount(record.id);
       if(!connection||typeof connection!=='object'||Array.isArray(connection)||Object.keys(connection).some(key=>!['state','source'].includes(key)))return;
-      if(!['unknown','offline','login-required'].includes(connection.state)||!['browser-network','platform-ui'].includes(connection.source))return;
-      if(connection.state==='login-required'&&(!['whatsapp','whatsapp-pure'].includes(account.platform)||connection.source!=='platform-ui'))return;
+      const pairing=['pairing-observed','login-required'].includes(connection.state);
+      if(pairing){
+        if(payload.pageReady||payload.pageReadySource||connection.source!=='platform-ui'||!['whatsapp','whatsapp-pure'].includes(account.platform))return;
+      }else if(!['unknown','offline'].includes(connection.state)||connection.source!=='browser-network')return;
       if(payload.pageReadySource==='application-ui'||connection.source==='platform-ui'){try{if(new URL(event.senderFrame.url).origin!=='https://web.whatsapp.com')return;}catch{return;}}
       if(payload.pageReadySource==='local-demo'&&!event.senderFrame.url.startsWith('file:'))return;
       const source=payload.pageReadySource;
@@ -178,7 +182,7 @@ class ChatBridge {
     ipcMain.on('free:chat:status',(event,payload)=>{
       const record=this.record(event);if (!record||!payload||typeof payload!=='object'||payload.conversationId!==(record.context?.conversationId??'')||payload.conversationKey!==(record.context?.conversationKey??'')||payload.conversationType!==(record.context?.conversationType??'unknown')) return;
       const count=value=>Number.isFinite(value)?Math.max(0,Math.min(100000,Math.round(value))):0;
-      record.chatStatus={...record.context,supported:payload.supported===true,adapter:String(payload.adapter??'').slice(0,80),canRead:payload.canRead===true,canCompose:payload.canCompose===true,reason:String(payload.reason||record.context?.reason||'').slice(0,400),translatedCount:count(payload.translatedCount),pendingCount:count(payload.pendingCount),observedNewMessages:count(payload.observedNewMessages)};
+      record.chatStatus={...record.context,supported:payload.supported===true,adapter:String(payload.adapter??'').slice(0,80),canRead:payload.canRead===true,canCompose:payload.canCompose===true,reason:String(payload.reason||record.context?.reason||'').slice(0,400),translatedCount:count(payload.translatedCount),pendingCount:count(payload.pendingCount)};
       this.report(record);
     });
     ipcMain.handle('free:chat:translate',(event,payload)=>{
@@ -206,7 +210,7 @@ class ChatBridge {
       let result;
       try{result=await this.onSmartReply({accountId:record.id,conversationKey:record.context.conversationKey,replyId:payload.replyId});}
       catch(error){throw smartReplyError(error);}
-      return {filled:result?.filled===true,reason:result?.filled===true?'':smartReplyError({code:result?.code}).message};
+      return {generated:result?.generated===true||result?.filled===true,filled:result?.filled===true,reason:result?.filled===true?'':smartReplyError({code:result?.code}).message};
     });
     ipcMain.handle('free:chat:scene-position',async(event,payload)=>{
       const record=this.localCapability(event,payload,['position']);
@@ -256,7 +260,7 @@ class ChatBridge {
         if(!attempt||typeof payload.attemptId!=='string'||payload.attemptId!==attempt.id||attempt.pageToken!==record.pageToken||attempt.conversationId!==payload.conversationId||attempt.conversationKey!==payload.conversationKey)return;
         if(payload.reason!==undefined&&(typeof payload.reason!=='string'||!Object.hasOwn(CAPTION_FAILURE_REASONS,payload.reason)))return;
         this.blocked(record,payload.code,{attemptId:attempt.id,conversationId:attempt.conversationId,conversationKey:attempt.conversationKey,...(payload.reason===undefined?{}:{reason:payload.reason})});
-      }else this.blocked(record,payload.code,payload.code==='caption-protection-unavailable'?{conversationId:payload.conversationId,conversationKey:payload.conversationKey}:undefined);
+      }else this.blocked(record,payload.code,{conversationId:payload.conversationId,conversationKey:payload.conversationKey});
     });
     ipcMain.on('free:chat:draft-invalidated',(event,payload)=>{
       const record=this.record(event);if (!record) return;
@@ -402,13 +406,13 @@ class ChatBridge {
     })();
     return this.cacheCloseTask;
   }
-  cacheFor(record,conversationId=record?.context?.conversationId,provider) {
+  cacheFor(record,conversationId=record?.context?.conversationId,provider,telegramMessage=false) {
     if(this.cacheClosing)throw new Error('译文缓存已关闭');
     const promptIdentity=this.getCacheIdentity(record.id,conversationId,provider)||'';
     if(promptIdentity!==''&&!/^[a-f0-9]{64}$/.test(promptIdentity))throw new Error('翻译提示词缓存标识无效');
     // Cached results already include output formatting. Legacy namespaces do
     // not identify that setting, so preserve them without reusing their text.
-    const identity=createHash('sha256').update(JSON.stringify(['formatted-translation-v1',promptIdentity,this.getSettings().removeEndpoint===true])).digest('hex');
+    const identity=createHash('sha256').update(JSON.stringify(['formatted-translation-v1',promptIdentity,this.getSettings().removeEndpoint===true,...(telegramMessage?['telegram-scoped-v1']:[])])).digest('hex');
     if(!this.translationCaches.has(identity)){
       const parsed=this.cacheFile?path.parse(this.cacheFile):null;
       const file=parsed?path.join(parsed.dir,parsed.name+'.prompt-'+identity+parsed.ext):undefined;
@@ -422,12 +426,23 @@ class ChatBridge {
   }
   beginNavigation(record) {
     if(this.views.get(record.id)!==record)return;
+    const frame=record.view.webContents.mainFrame,previous=this.navigationRecoveries.get(record);
+    const pageToken=record.pageToken||(previous?.frame===frame?previous.pageToken:'');
+    if(pageToken)this.navigationRecoveries.set(record,{frame,pageToken,challenge:randomUUID(),sent:false});else this.navigationRecoveries.delete(record);
     this.translationQueue.cancel(record,'网页开始跳转，旧翻译已取消');
     this.invalidate(record.id,'网页开始跳转，旧操作已失效');
     this.resetUnread(record);
     record.chatRevision=(record.chatRevision??0)+1;record.contextRevision=(record.contextRevision??0)+1;
-    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;record.captionAttempt=null;record.telegramActivity=null;record.telegramArrivalSequence=0;record.telegramAudibleSequence=0;
+    record.pageToken='';record.context=null;record.chatStatus=null;record.pageState=null;record.captionAttempt=null;record.telegramActivity=null;record.telegramUnreadRevision=0;
     for(const [id,command] of this.commands)if(command.accountId===record.id){clearTimeout(command.timer);this.commands.delete(id);command.reject(new Error('网页开始跳转，旧操作已失效'));}
+  }
+  commitNavigation(record) {this.navigationRecoveries.delete(record);}
+  resumeNavigation(record) {
+    const recovery=this.navigationRecoveries.get(record),contents=record.view.webContents;
+    if(this.closed||this.views.get(record.id)!==record||contents.isDestroyed()||contents.isLoading()||record.pageToken||!recovery||recovery.sent||recovery.frame!==contents.mainFrame)return false;
+    recovery.sent=true;
+    contents.send('free:chat:resume',{pageToken:recovery.pageToken,challenge:recovery.challenge});
+    return true;
   }
   resetUnread(record) {
     if(!record.unreadSnapshot)return;
@@ -494,9 +509,14 @@ class ChatBridge {
     const signature=this.subjectSignature(record,subject);
     const provider=payload.actionSwitchType==='gpt'?'openai':payload.actionSwitchType==='google'?'google':null;
     const displayResult=result=>messageSource?{...result,provider:provider||this.getService(record.id,subject.conversationId).provider}:result;
-    const persistentCache=this.cacheFor(record,subject.conversationId,provider);
+    const persistentCache=this.cacheFor(record,subject.conversationId,provider,telegram);
+    // Telegram's former request cache was scoped to the account, peer and
+    // service. Preserve those boundaries across remounts/restarts without
+    // including transient page/config revisions or stored credentials.
+    const service=telegram?this.getService(record.id,subject.conversationId):null;
+    const cacheText=telegram?createHash('sha256').update(JSON.stringify([platform,record.id,subject.conversationKey,provider,service.provider,service.endpoint||'',service.model||'',service.prompt||'',text])).digest('hex'):text;
     const age=messageAge(platform,payload,record.historyBoundary);
-    const cached=!retry&&wa?persistentCache.get(from,to,text):undefined;
+    const cached=!retry&&(wa||telegram)?persistentCache.get(from,to,cacheText):undefined;
     const action=incomingAction({access,retry,cached:cached!==undefined,self,starred:payload.star===true,pauseSelf:settings.pauseTransFromSelf!==false,age,history:settings.historyTranslation===true});
     if(action==='cached')return displayResult({text:cached});
     if(action==='manual-self')return {code:-999,manual:'manual',text:''};
@@ -520,7 +540,7 @@ class ChatBridge {
       // Once an explicit retry succeeds, a later old HTTP result must not
       // overwrite either the displayed result or the buffered cache.
       if(retry&&!provider){const old=this.inflight.get(automaticKey);if(old&&old!==promise)this.supersededIncoming.add(old);}
-      persistentCache.remember(from,to,text,result.text);
+      persistentCache.remember(from,to,cacheText,result.text);
       if(retry&&!provider)this.cache.set(automaticKey,displayed);
       this.cache.set(key,displayed);while(this.cache.size>500)this.cache.delete(this.cache.keys().next().value);
       return displayed;

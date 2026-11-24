@@ -8,7 +8,7 @@ const source = fs.readFileSync(require.resolve('../src/whatsapp-enhancements-pre
 
 // Unit harness for our own preload only. No Electron, website, login or fixture
 // application is started, and no original Free code is loaded or executed.
-function harness({ mainFrame = true, stored = null } = {}) {
+function harness({ mainFrame = true, stored = null, nativeReady = false } = {}) {
   class Element {
     constructor(name) { this.name = name; this.isConnected = true; this.parentElement = null; this.children = []; this.attributes = new Map(); this.listeners = new Map(); }
     appendChild(child) { child.parentElement = this; child.isConnected = true; this.children.push(child); return child; }
@@ -24,7 +24,7 @@ function harness({ mainFrame = true, stored = null } = {}) {
   parent.previousElementSibling = { firstElementChild: drawer }; parent.appendChild(side);
   parent.setAttribute('style', 'min-width:20px'); drawer.setAttribute('style', 'position:absolute');
   const callbacks = new Map(), events = [], pageEvents = new Map(), listeners = new Map(), storage = new Map(stored ? [['hg-drag-position', stored]] : []);
-  const reads = [], writes = [], worldCalls = [], queries = [], intervals = new Map(); let nextTimer = 0, currentSide = side;
+  const reads = [], writes = [], worldCalls = [], queries = [], intervals = new Map(); let nextTimer = 0, currentSide = side,clock=0,nextToken=0;
   const window = { addEventListener: (name, fn) => pageEvents.set(name, fn) }; window.top = window;
   const document = {
     head, documentElement: head, querySelector: selector => { queries.push(selector); return selector === '#side' ? currentSide : null; },
@@ -33,22 +33,22 @@ function harness({ mainFrame = true, stored = null } = {}) {
     removeEventListener: (name, fn, capture) => { const entry = listeners.get(name); if (entry?.fn === fn && entry.capture === (capture === true)) listeners.delete(name); }
   };
   const context = {
-    window, document, process: { isMainFrame: mainFrame }, crypto: { randomUUID: () => 'unit-page-token' },
+    window, document, performance:{now:()=>clock}, process: { isMainFrame: mainFrame }, crypto: { randomUUID: () => nextToken++ ? 'unit-page-token-'+nextToken : 'unit-page-token' },
     localStorage: { getItem: name => { reads.push(name); return storage.get(name) ?? null; }, setItem: (name, value) => { writes.push({ name, value }); storage.set(name, value); } },
     setInterval: fn => { const id = ++nextTimer; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
     require: name => { assert.equal(name, 'electron'); return {
       ipcRenderer: { on: (name, fn) => callbacks.set(name, fn), send: (channel, payload) => events.push({ channel, payload: JSON.parse(JSON.stringify(payload)) }) },
-      contextBridge: { executeInMainWorld: ({ func, args }) => { worldCalls.push(args[0]); return { pinHook: 'unavailable', listHook: 'unavailable', reasonCodes: ['native-list-shape-unconfirmed'] }; } }
+      contextBridge: { executeInMainWorld: ({ func, args }) => { worldCalls.push(args[0]); return nativeReady?{pinHook:'ready',listHook:'ready',reasonCodes:[]}:{ pinHook: 'unavailable', listHook: 'unavailable', reasonCodes: ['native-list-shape-unconfirmed'] }; } }
     }; }
   };
   vm.runInNewContext(source, context, { timeout: 1000 });
   return { parent, drawer, side, head, listeners, events, reads, writes, worldCalls, queries, intervals, storage,
     presentation: active => callbacks.get('free:chat:presentation')?.({}, { active }),
-    config: (platform, readOnlyInspection) => callbacks.get('free:chat:config')?.({}, { platform, settings: { readOnlyInspection } }),
+    config: (platform, readOnlyInspection, pageToken) => callbacks.get('free:chat:config')?.({}, { platform, pageToken, settings: { readOnlyInspection } }),
     status: () => events.filter(event => event.channel === 'free:wa:enhancements-status').at(-1)?.payload,
     handle: () => parent.children.find(child => child.className === 'hg-drag-cloumn'),
     pagehide: () => pageEvents.get('pagehide')?.(),
-    tick: () => [...intervals.values()].forEach(fn => fn()),
+    tick: () => {clock+=200;[...intervals.values()].forEach(fn => fn());},
     replaceSide: () => { side.isConnected = false; currentSide = null; }
   };
 }
@@ -59,6 +59,29 @@ test('额外preload仅顶层执行，无配置/纯净版/检查模式不注入DO
   h.config('whatsapp', true); h.config('whatsapp-pure', false); h.config('whatsapp', undefined);
   assert.deepEqual(h.worldCalls, []); assert.deepEqual(h.reads, []); assert.deepEqual(h.writes, []); assert.equal(h.head.children.length, 0); assert.equal(h.handle(), undefined);
   assert.equal(h.status().readOnlyInspection, true);
+});
+
+test('首次有效配置补齐可能被导航撤销的增强握手，后续chat恢复不重建功能',()=>{
+  const h=harness({nativeReady:true,stored:'flex:0 0 375px'}),ready=()=>h.events.filter(event=>event.channel==='free:wa:enhancements-ready');
+  const startupToken=ready()[0].payload.pageToken;h.config('whatsapp',false,'public-chat-initial');assert.equal(ready().length,2);assert.notEqual(ready()[1].payload.pageToken,startupToken);
+  const handle=h.handle(),style=h.head.children[0],interval=[...h.intervals.keys()][0],calls=h.worldCalls.length,queries=h.queries.length,reads=h.reads.length;
+  handle.listeners.get('mousedown')();const move=h.listeners.get('mousemove').fn,oldToken=h.status().pageToken,count=h.events.length;
+  h.config('whatsapp',false,'public-chat-initial');assert.equal(h.events.length,count);
+  h.config('whatsapp',false,'public-chat-recovered');assert.equal(ready().length,3);assert.notEqual(ready()[2].payload.pageToken,oldToken);assert.equal(h.status().pageToken,ready()[2].payload.pageToken);assert.equal(h.status().pinHook,'ready');assert.equal(h.status().divider,'ready');
+  assert.equal(h.events.at(-2).channel,'free:wa:enhancements-ready');assert.equal(h.events.at(-1).channel,'free:wa:enhancements-status');assert.equal(h.handle(),handle);assert.equal(h.head.children[0],style);assert.equal(h.listeners.get('mousemove').fn,move);assert.deepEqual([...h.intervals.keys()],[interval]);assert.equal(h.worldCalls.length,calls);assert.equal(h.queries.length,queries);assert.equal(h.reads.length,reads);assert.equal(h.writes.length,0);
+  const recovered=h.events.length;h.config('whatsapp',false,'public-chat-recovered');assert.equal(h.events.length,recovered);h.pagehide();h.config('whatsapp',false,'public-chat-after-close');assert.equal(h.events.length,recovered);
+});
+test('只有普通WA有效主chat令牌轮换触发恢复，检查模式也能重新上报但不启用功能',()=>{
+  const h=harness(),ready=()=>h.events.filter(event=>event.channel==='free:wa:enhancements-ready');
+  h.config('whatsapp',true,'public-chat-initial');for(const token of [undefined,'',42,'invalid token'])h.config('whatsapp',true,token);assert.equal(ready().length,2);
+  h.config('whatsapp-pure',false,'public-chat-other-platform');assert.equal(ready().length,2);
+  h.config('whatsapp',true,'public-chat-recovered');assert.equal(ready().length,3);assert.equal(h.status().readOnlyInspection,true);assert.equal(h.status().pageToken,ready()[2].payload.pageToken);assert.deepEqual(h.worldCalls,[]);assert.equal(h.handle(),undefined);assert.equal(h.intervals.size,0);
+});
+test('已就绪native hooks每秒核对一次，拖线仍200ms协调且切回立即核对；离页后旧配置不能重启',()=>{
+  const h=harness({nativeReady:true});h.config('whatsapp',false);const calls=h.worldCalls.length,queries=h.queries.length;
+  for(let n=0;n<4;n++)h.tick();assert.equal(h.worldCalls.length,calls);assert.equal(h.queries.length,queries+4);h.tick();assert.equal(h.worldCalls.length,calls+1);
+  h.presentation(false);const backgroundQueries=h.queries.length;for(let n=0;n<5;n++)h.tick();assert.equal(h.worldCalls.length,calls+2);assert.equal(h.queries.length,backgroundQueries);
+  h.presentation(true);assert.equal(h.worldCalls.length,calls+3);h.pagehide();const closed=h.worldCalls.length;h.config('whatsapp',false);h.tick();assert.equal(h.worldCalls.length,closed);assert.equal(h.intervals.size,0);
 });
 
 test('普通版拖线精确恢复完整flex，按clientX-left+6拖动并同步本地drawer宽度', () => {
@@ -123,16 +146,27 @@ function nativeHarness({ stored = '{}', shape = 'plain', storageFails = false } 
   function nativeFlatList(props) { var ref = props.ref; void ref; return props; }
   const memo = { $$typeof: Symbol.for('react.memo'), type: nativeFlatList };
   const flatList = shape === 'memo' ? { default: memo } : shape === 'unknown' ? { default: function unknown(props) { return props; } } : { default: nativeFlatList };
-  const window = { require: name => { loads.push(name); return { WAWebChatPinBridge: bridge, WAWebChatCollection: { ChatCollection: { get: id => models.get(id.user) } }, 'WAWebFlatList.react': flatList }[name]; } };
+  const collection={get:id=>models.get(id.user)},modules={WAWebChatPinBridge:bridge,WAWebChatCollection:{ChatCollection:collection},'WAWebFlatList.react':flatList};
+  const window = { require: name => { loads.push(name); return modules[name]; } };
   const localStorage = { getItem: name => { assert.equal(name, 'hg-pin-chat'); return value; }, setItem: (name, next) => { assert.equal(name, 'hg-pin-chat'); if (failWrites) throw Error('unit storage full'); value = next; writes.push(next); } };
   const context = { window, localStorage, Date: { now: () => ++time } };
   vm.runInNewContext(source.slice(source.indexOf('function reconcileWhatsAppNativePins(')) + '\nthis.reconcile = reconcileWhatsAppNativePins;', context, { timeout: 1000 });
-  return { bridge, flatList, memo, nativeCalls, writes, loads, models, originalPin, originalLimit, originalList: nativeFlatList,
+  return { bridge, flatList, memo, modules, nativeCalls, writes, loads, models, originalPin, originalLimit, originalList: nativeFlatList,
     reconcile: context.reconcile, saved: () => value, setStorageFailure: next => { failWrites = next; },
     render: props => (shape === 'memo' ? memo.type : flatList.default)(props),
     chat: (user, { lid = false, phone = '' } = {}) => { const chat = { id: { user, isLid: () => lid }, pin: 0, ...(phone ? { contact: { phoneNumber: { user: phone } } } : {}) }; models.set(user, chat); return chat; }
   };
 }
+
+test('native健康核对检测模块和memo导出替换，撤销旧包装后只安装完整新一对',()=>{
+  const h=nativeHarness({shape:'memo'});h.reconcile(true);const oldPin=h.bridge.setPin,oldMemo=h.memo;
+  function replacementList(props){var ref=props.ref;void ref;return props;}
+  h.flatList.default={$$typeof:Symbol.for('react.memo'),type:replacementList};
+  assert.equal(h.reconcile(true).pinHook,'ready');assert.equal(oldMemo.type,h.originalList);assert.notEqual(h.flatList.default.type,replacementList);assert.notEqual(h.bridge.setPin,oldPin);
+  const replacement={getPinLimit:()=>5,setPin:()=>Promise.resolve()},originalPin=replacement.setPin;h.modules.WAWebChatPinBridge=replacement;
+  assert.equal(h.reconcile(true).pinHook,'ready');assert.equal(h.bridge.setPin,h.originalPin);assert.equal(replacement.getPinLimit(),Infinity);assert.notEqual(replacement.setPin,originalPin);
+  delete h.modules['WAWebFlatList.react'];assert.equal(h.reconcile(true).pinHook,'unavailable');assert.equal(replacement.setPin,originalPin);assert.equal(replacement.getPinLimit(),5);
+});
 
 test('原生桥接支持4个以上本地置顶，普通取消仅删本地，既有native置顶取消委托native', async () => {
   const h = nativeHarness();

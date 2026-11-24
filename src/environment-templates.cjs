@@ -4,6 +4,7 @@
 // until runPending finishes. Browser credentials remain machine/user-bound.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {renameFileSync}=require('./atomic-file.cjs');
+const {PROFILE_MARKER}=require('./profile-continuity.cjs');
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT=/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const PLATFORM=/^[a-z][a-z0-9-]{0,63}$/;
@@ -25,9 +26,10 @@ function readJSON(file,fallback){if(!fs.existsSync(file))return clone(fallback);
 function atomicJSON(file,value){fs.mkdirSync(path.dirname(file),{recursive:true});noLinks(path.dirname(file));const temporary=file+'.tmp-'+crypto.randomUUID();let descriptor;try{descriptor=fs.openSync(temporary,'wx');fs.writeFileSync(descriptor,JSON.stringify(value,null,2));fs.fsyncSync(descriptor);fs.closeSync(descriptor);descriptor=undefined;renameFileSync(temporary,file);}finally{if(descriptor!==undefined)fs.closeSync(descriptor);if(fs.existsSync(temporary))fs.unlinkSync(temporary);}}
 
 class EnvironmentTemplates{
-  constructor({dataDir,testFaultHook,maxFiles=100000,maxBytes=4*1024*1024*1024}={}){
+  constructor({dataDir,testFaultHook,prepareAppliedProfile,maxFiles=100000,maxBytes=4*1024*1024*1024}={}){
     if(typeof dataDir!=='string'||!path.isAbsolute(dataDir))throw fail('data-directory-required');noLinks(dataDir,{missing:true});fs.mkdirSync(dataDir,{recursive:true});noLinks(dataDir);
     this.dataDir=fs.realpathSync(dataDir);this.root=fixed(this.dataDir,'environment-templates');this.partitions=fixed(this.dataDir,'browser','Partitions');this.fault=testFaultHook;this.maxFiles=maxFiles;this.maxBytes=maxBytes;
+    this.prepareAppliedProfile=prepareAppliedProfile;
     this.catalogFile=fixed(this.root,'catalog.json');this.pendingFile=fixed(this.root,'pending.json');this.journalFile=fixed(this.root,'journal.json');this.resultFile=fixed(this.root,'last-result.json');
   }
   point(name){if(this.fault?.(name)==='interrupt')throw Object.assign(fail('interrupted'),{interrupted:true});}
@@ -56,7 +58,22 @@ class EnvironmentTemplates{
   }
   tree(directory){
     noLinks(directory);if(!fs.lstatSync(directory).isDirectory())throw fail('not-a-directory');const files=[],directories=[];let bytes=0;
-    const walk=(current,relative='')=>{for(const entry of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)){const absolute=path.join(current,entry.name),name=relative?relative+'/'+entry.name:entry.name;noLinks(absolute);const stat=fs.lstatSync(absolute);if(stat.isDirectory()){if(directories.length>=this.maxFiles)throw fail('snapshot-limit');directories.push(name);walk(absolute,name);}else if(stat.isFile()){if(stat.nlink>1)throw fail('unsafe-hardlink');bytes+=stat.size;if(files.length>=this.maxFiles||bytes>this.maxBytes)throw fail('snapshot-limit');files.push({path:name,size:stat.size,sha256:hashFile(absolute)});}else throw fail('unsafe-path');}};
+    const walk=(current,relative='')=>{
+      for(const entry of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)){
+        const absolute=path.join(current,entry.name),name=relative?relative+'/'+entry.name:entry.name;
+        noLinks(absolute);const stat=fs.lstatSync(absolute);
+        if(stat.isDirectory()){
+          if(name===PROFILE_MARKER)throw fail('invalid-profile-marker');
+          if(directories.length>=this.maxFiles)throw fail('snapshot-limit');directories.push(name);walk(absolute,name);
+        }else if(stat.isFile()){
+          if(stat.nlink>1)throw fail('unsafe-hardlink');
+          // The host binds this marker to the target account; it is not browser environment data.
+          if(name===PROFILE_MARKER)continue;
+          bytes+=stat.size;if(files.length>=this.maxFiles||bytes>this.maxBytes)throw fail('snapshot-limit');
+          files.push({path:name,size:stat.size,sha256:hashFile(absolute)});
+        }else throw fail('unsafe-path');
+      }
+    };
     walk(directory);return {files,directories,bytes};
   }
   manifest(id){
@@ -97,6 +114,7 @@ class EnvironmentTemplates{
     const manifest=this.manifest(operation.templateId);if(manifest.platform!==operation.platform)throw fail('platform-mismatch');if(!versionsMatch(manifest.versions,operation.versions))throw fail('version-mismatch');
     const source=fixed(this.snapshotDir(operation.templateId),'snapshot');this.verify(source,manifest);
     const stage=this.stageDir(operation.id),payload=fixed(stage,'payload'),target=this.partition(operation.accountId),backup=this.backupDir(operation.id),hadTarget=fs.existsSync(target);this.journal(operation,'copying',{hadTarget});fs.mkdirSync(stage,{recursive:true});this.copy(source,payload);this.verify(payload,manifest);this.point('after-stage');this.journal(operation,'staged',{hadTarget});
+    this.prepareAppliedProfile?.(operation.accountId,payload);
     if(hadTarget){this.tree(target);fs.mkdirSync(path.dirname(backup),{recursive:true});if(fs.existsSync(backup))throw fail('backup-already-exists');this.journal(operation,'backing-up',{hadTarget});fs.renameSync(target,backup);this.point('after-backup');}
     this.journal(operation,'backed-up',{hadTarget});fs.mkdirSync(path.dirname(target),{recursive:true});fs.renameSync(payload,target);this.point('after-install');this.journal(operation,'installed',{hadTarget});this.verify(target,manifest);this.cleanupStage(operation.id);
     // Old target is retained as a local recovery backup, never called a portable

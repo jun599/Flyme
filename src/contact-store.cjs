@@ -56,6 +56,24 @@ function normalizeState(input) {
   }
   return result;
 }
+function contactKeys(account,scopes) {
+  if(!scopes.length)return [];
+  const groups=scopes.map(scope=>{
+    const keys=new Set(scope.aliases);
+    for(const id of scope.aliases)if(account?.aliases[id])keys.add(account.aliases[id]);
+    return keys;
+  });
+  // Index only this read's scopes. One ordered pass preserves the original
+  // alias-chain and insertion/tie order without scanning all aliases per row.
+  const dependents=new Map();
+  const track=(id,keys)=>{let affected=dependents.get(id);if(!affected){affected=new Set();dependents.set(id,affected);}affected.add(keys);};
+  for(const keys of groups)for(const id of keys)track(id,keys);
+  for(const [id,to]of Object.entries(account?.aliases??{})){
+    const affected=dependents.get(to);if(!affected)continue;
+    for(const keys of affected)if(!keys.has(id)){keys.add(id);track(id,keys);}
+  }
+  return groups;
+}
 class ContactStore {
   constructor(file,{now=Date.now}={}) {
     this.file=file;this.now=now;this.state={version:1,owners:{}};
@@ -67,10 +85,9 @@ class ContactStore {
     if(fs.existsSync(this.file))fs.copyFileSync(this.file,this.file+'.bak');
     renameFileSync(this.file+'.tmp',this.file);this.state=next;
   }
-  merged(scope,state=this.state,includeRecords=true) {
-    const account=state.owners[scope.ownerId],keys=new Set(scope.aliases);
-    for(const id of scope.aliases)if(account?.aliases[id])keys.add(account.aliases[id]);
-    for(const [id,to]of Object.entries(account?.aliases??{}))if(keys.has(to))keys.add(id);
+  merged(scope,state=this.state,includeRecords=true,keys=null) {
+    const account=state.owners[scope.ownerId];
+    keys??=contactKeys(account,[scope])[0];
     const entries=[...keys].map(id=>({id,entry:account?.contacts[id]})).filter(row=>row.entry);
     entries.sort((a,b)=>(b.entry.updateTime||b.entry.createTime)-(a.entry.updateTime||a.entry.createTime));
     const winner=entries[0]?.entry,summary={keys:[...keys],info:{...blankInfo(),...winner?.info},createTime:winner?.createTime??0,updateTime:winner?.updateTime??0};
@@ -87,7 +104,8 @@ class ContactStore {
   }
   list(input,peerIds,visibleAliases={}) {
     const ownerId=normalizeOwner(input.ownerId);if(input.app!=='whatsapp'||!Array.isArray(peerIds)||peerIds.length>300)throw new Error('联系人读取范围无效');
-    return Object.fromEntries(peerIds.map(peerId=>{const scope=scopeOf({app:'whatsapp',ownerId,peerId,aliases:visibleAliases[peerId]}),entry=this.merged(scope,this.state,false);return[scope.peerId,{nickName:entry.info.nickName,remarks:entry.info.remarks}];}));
+    const scopes=peerIds.map(peerId=>scopeOf({app:'whatsapp',ownerId,peerId,aliases:visibleAliases[peerId]})),groups=contactKeys(this.state.owners[ownerId],scopes);
+    return Object.fromEntries(scopes.map((scope,index)=>{const entry=this.merged(scope,this.state,false,groups[index]);return[scope.peerId,{nickName:entry.info.nickName,remarks:entry.info.remarks}];}));
   }
   tags(input) {if(input.app!=='whatsapp')throw new Error('联系人平台无效');return [...(this.state.owners[normalizeOwner(input.ownerId)]?.tags??['一般','重要','核心'])];}
   mutate(input,change,profileChange=false,recordId=null) {

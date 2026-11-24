@@ -16,6 +16,66 @@ function guest({metadataQueries=false}={}) {
   return {context,counts,sent,invoked,nativeReaders,secretDraft,configure:payload=>ipcListeners.get('free:chat:config')(null,payload),receive:(channel,payload)=>ipcListeners.get(channel)(null,payload),run:source=>vm.runInContext(source,context),event(type,overrides={}){const event={isTrusted:true,key:'Enter',keyCode:13,shiftKey:false,ctrlKey:false,altKey:false,metaKey:false,isComposing:false,target:secretDraft,composedPath:()=>[secretDraft],preventDefault(){counts.prevented++;},stopImmediatePropagation(){counts.stopped++;},...overrides};for(const handler of listeners.get(type)||[])handler(event);return event;}};
 }
 
+test('仅会话身份校验保留完整消息元数据快照，当前peer变化仍立即拒绝旧目标',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false},conversationTypes:{}};adapterName='whatsapp';adapter=adapters.whatsapp;document.querySelectorAll=()=>[];
+    publicSnapshot={state:'matched',collection:{state:'ready',ids:[{id:'PUBLIC',fromMe:false}]}};whatsappSnapshot=publicSnapshot;
+    publicDirections=new Map([['PUBLIC',{fromMe:false,remoteId:'12345@lid'}]]);whatsappMessageDirections=publicDirections;
+    publicStarred=new Map([['STARRED',{fromMe:false,remoteId:'12345@lid'}]]);whatsappStarredDirections=publicStarred;
+    publicIdentity={state:'matched',id:'12345@lid',type:'private'};publicIdentityModes=[];
+    whatsappModelIdentity=mode=>{publicIdentityModes.push(mode);return publicIdentity;};refreshWhatsAppStarred=()=>{throw Error('An identity boundary must not rescan star bodies');};`);
+  assert.equal(g.run('conversationKey()'),'whatsapp:12345@lid');
+  g.run("publicIdentity={state:'conflict'};");assert.equal(g.run('conversationKey()'),'');
+  g.run("publicIdentity={state:'matched',id:'67890@lid',type:'private'};");assert.equal(g.run('conversationKey()'),'whatsapp:67890@lid');
+  assert.equal(g.run('publicIdentityModes.length===3&&publicIdentityModes.every(value=>value===true)'),true);
+  assert.equal(g.run('whatsappSnapshot===publicSnapshot&&whatsappMessageDirections===publicDirections&&whatsappStarredDirections===publicStarred'),true);
+});
+
+test('后台仅推迟辅助框和生成状态布局，不读取或改动草稿',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false,doubleInput:true}};adapter=adapters.whatsapp;adapterName='whatsapp';presentationActive=false;document.body={};
+    publicLayouts=0;auxiliary={isConnected:true,getBoundingClientRect(){publicLayouts++;throw Error('Hidden layout read');}};
+    composerStatus={getBoundingClientRect(){publicLayouts++;throw Error('Hidden status layout read');}};
+    pending={phase:'translating',inputMode:'auxiliary',sourceElement:secretDraft,element:secretDraft};
+    renderDoubleInput();renderComposerStatus();positionComposerStatus();updateDoubleInputHeight();`);
+  assert.equal(g.run('publicLayouts'),0);assert.equal(g.counts.draftReads,0);assert.equal(g.invoked.length,0);
+});
+
+test('恢复前台合并待执行扫描，刷新当前身份后恢复布局并保留草稿校验；重复或错误通知不触发维护',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false}};adapter=null;publicOrder=[];publicCleared=[];
+    publishWhatsAppUnread=()=>{};publishTelegramUnread=()=>{};refreshContext=()=>{publicOrder.push('context');return context;};checkPending=()=>publicOrder.push('draft');renderDoubleInput=()=>publicOrder.push('auxiliary');
+    updateDoubleInputHeight=()=>publicOrder.push('height');renderComposerStatus=()=>publicOrder.push('status');status=()=>{};
+    scheduleScan=()=>{throw Error('Foreground restoration must not queue a second full scan');};clearTimeout=value=>publicCleared.push(value);scanTimer=321;dirtyMessageScopes.add({public:true});`);
+  for(const payload of [{active:false,extra:true},{active:'false'},[],null])g.receive('free:chat:presentation',payload);
+  assert.equal(g.run('presentationActive'),true);assert.equal(g.run('publicOrder.length'),0);
+  g.receive('free:chat:presentation',{active:false});assert.equal(g.run('publicOrder.length'),0);
+  g.receive('free:chat:presentation',{active:true});assert.deepEqual(Array.from(g.run('publicOrder')),['context','auxiliary','status','draft','auxiliary','height']);
+  assert.deepEqual(Array.from(g.run('publicCleared')),[321]);assert.equal(g.run('scanTimer===null&&dirtyMessageScopes.size===0'),true,'the complete scan consumes the prior dirty scopes');
+  g.receive('free:chat:presentation',{active:true});assert.equal(g.run('publicOrder.length'),6);
+});
+
+test('恢复前台发现原生草稿已改时取消旧准备，并立即清除辅助框的翻译中提示而不覆盖草稿',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false,doubleInput:true},translation:{incoming:true,outgoing:true}};adapterName='demo';adapter=adapters.demo;presentationActive=false;
+    publicNative={isConnected:true,value:'Public new native draft',closest:()=>null,getClientRects:()=>[{}]};document.querySelectorAll=selector=>selector===adapter.composer?[publicNative]:[];
+    auxiliary={isConnected:true};auxiliaryInput={isConnected:true,value:'Public original auxiliary draft',disabled:false};publicHintValues=[];auxiliaryHint={};
+    Object.defineProperty(auxiliaryHint,'textContent',{get:()=>publicHintValues.at(-1)||'',set:value=>publicHintValues.push(value)});
+    pending={draftId:'public-stale-prepare',generation,href:location.href,element:publicNative,sourceElement:auxiliaryInput,snapshot:'Public previous native draft',sourceSnapshot:auxiliaryInput.value,conversationKey:context.conversationKey,inputMode:'auxiliary',phase:'translating'};
+    publishWhatsAppUnread=()=>{};publishTelegramUnread=()=>{};refreshContext=()=>context;mountDoubleInput=()=>{};updateDoubleInputHeight=()=>{};
+    publicStatusVisible=true;renderComposerStatus=()=>{if(!pending)publicStatusVisible=false;};status=()=>renderComposerStatus();renderedMessages=()=>[];pump=()=>{};
+    baselineNeeded=false;lastMessage=null;messages.clear();`);
+  g.receive('free:chat:presentation',{active:true});
+  assert.equal(g.run('pending'),null);assert.equal(g.run('publicStatusVisible'),false);
+  assert.match(g.run('publicHintValues[0]'),/正在翻译/);assert.match(g.run('auxiliaryHint.textContent'),/第一次回车翻译/);
+  assert.equal(g.run('publicNative.value'),'Public new native draft');assert.equal(g.run('auxiliaryInput.value'),'Public original auxiliary draft');
+  assert.equal(g.sent.filter(value=>value.channel==='free:chat:draft-invalidated').length,1);assert.equal(g.invoked.length,0);
+});
+
+test('后台消息扫描继续识别上下文、检查发送草稿并驱动翻译队列',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false,doubleInput:false}};adapter=adapters.whatsapp;adapterName='whatsapp';presentationActive=false;
+    publicWork=[];publishWhatsAppUnread=()=>publicWork.push('unread');publishTelegramUnread=()=>{};refreshContext=()=>{publicWork.push('context');return context;};
+    renderDoubleInput=()=>{};renderComposerStatus=()=>{};checkPending=()=>publicWork.push('draft');modernWhatsApp=()=>false;renderedMessages=()=>[];
+    baselineNeeded=false;lastMessage=null;messages.clear();advanceTelegramFrontier=()=>{};pump=()=>publicWork.push('translation');status=()=>{};scan();`);
+  assert.deepEqual(Array.from(g.run('publicWork')),['unread','context','draft','translation']);assert.equal(g.counts.draftReads,0);
+});
+
 test('页面清译文不依赖过期聊天标识，不读取或修改草稿，拒绝旧pageToken',async()=>{
   const g=guest();g.run(`config={settings:{readOnlyInspection:false}};status=()=>{};
     refreshContext=()=>{throw Error('Must not read current conversation for global cache clear');};
@@ -68,6 +128,7 @@ test('无关控件的点击和中文输入不取消草稿，原生外部动作�
 function twoStepGuest() {
   const g=guest();g.context.setTimeout=setTimeout;g.context.clearTimeout=clearTimeout;
   g.run(`config={settings:{readOnlyInspection:false,doubleInput:true},translation:{outgoing:true,to:'zh',outgoingTo:'en'}};
+    const unitPriorNativeReader=contextBridge.executeInMainWorld;contextBridge.executeInMainWorld=request=>request.func.name==='readTelegramSendStateInMainWorld'?{sendCombo:'enter',expanded:false}:unitPriorNativeReader(request);
     pending=null;activeCommit=null;completedCommits.clear();suppressedEnter=null;
     unitNative={innerText:'existing native draft',isConnected:true,focus(){},getRootNode(){return document;},closest(){return null;},getClientRects(){return[{}];}};
     unitAux={value:'公开原文',isConnected:true,focus(){}};auxiliaryInput=unitAux;
@@ -87,6 +148,83 @@ function twoStepGuest() {
   g.stage=async(text='Public translation')=>{g.context.unitStageText=text;await g.run("command({commandId:'stage-unit-'+sequence,pageToken,draftId:pending.draftId,conversationKey:context.conversationKey,action:'stage',text:unitStageText})");};
   return g;
 }
+
+test('TGZ Ctrl/Meta+Enter先翻译确认，遵循展开编辑器和ctrl-enter换行偏好',()=>{
+  for(const [state,keys,want]of [
+    [{sendCombo:'enter',expanded:false},{ctrlKey:true},true],
+    [{sendCombo:'ctrl-enter',expanded:false},{metaKey:true},true],
+    [{sendCombo:'ctrl-enter',expanded:false},{},false],
+    [{sendCombo:'enter',expanded:true},{},false],
+    [{sendCombo:'enter',expanded:true},{ctrlKey:true},true],
+    [{sendCombo:'enter',expanded:false},{ctrlKey:true,shiftKey:true},false],
+    [{sendCombo:'enter',expanded:false},{ctrlKey:true,isComposing:true},false]
+  ]){
+    const g=twoStepGuest();g.context.unitSendState=state;
+    g.run(`adapterName='telegram-z';adapter=adapters[adapterName];auxiliaryInput=null;unitNative.innerText='公开中文草稿';contextBridge.executeInMainWorld=()=>unitSendState;`);
+    const native=g.run('unitNative');g.event('keydown',{type:'keydown',target:native,composedPath:()=>[native],...keys});
+    assert.equal(g.sent.filter(value=>value.channel==='free:chat:prepare-send').length,want?1:0,JSON.stringify([state,keys]));
+    assert.equal(g.counts.prevented,want?1:0);assert.equal(g.run('unitSubmits'),0);
+  }
+});
+
+function telegramSilentGuest(){
+  const g=twoStepGuest();
+  g.run(`adapterName='telegram-z';adapter=adapters[adapterName];auxiliaryInput=null;unitNative.innerText='公开静音草稿';
+    unitFooter={};unitNative.closest=selector=>selector==='.middle-column-footer'?unitFooter:null;
+    unitSilentSubmits=0;unitMenu={isConnected:true,disabled:false,getClientRects:()=>[{}],getAttribute:()=>null,
+      closest:selector=>selector==='.middle-column-footer'?unitFooter:selector==='.CustomSendMenu_items .MenuItem'?unitMenu:null,
+      querySelector:selector=>selector==='.icon-mute'?{}:null,
+      click(){unitSilentSubmits++;unitNative.innerText='';}};
+    document.querySelectorAll=selector=>selector===adapter.composer?[unitNative]:selector==='.middle-column-footer .CustomSendMenu_items .MenuItem'?[unitMenu]:[];`);
+  g.menu=()=>g.event('click',{type:'click',target:g.run('unitMenu'),composedPath:()=>[g.run('unitMenu')]});return g;
+}
+
+test('TGZ静音菜单进入翻译确认，确认只调用原静音动作；菜单消失或会话变化不降级普通发送',async()=>{
+  for(const change of ['none','menu','peer']){
+    const g=telegramSilentGuest();g.menu();assert.equal(g.sent.filter(value=>value.channel==='free:chat:prepare-send').length,1);
+    assert.equal(g.run('unitSilentSubmits'),0);const draft=g.run('pending.draftId');await g.stage();
+    if(change==='menu')g.run('unitMenu.isConnected=false');if(change==='peer')g.run("context.conversationKey='different-peer'");
+    g.context.unitDraftId=draft;await g.run("command({commandId:'silent-confirm',pageToken,draftId:unitDraftId,action:'send',text:'Public silent translation'})");
+    assert.equal(g.run('unitSilentSubmits'),change==='none'?1:0);assert.equal(g.run('unitSubmits'),0);
+    if(change!=='none')assert.ok(g.run('unitNative.innerText.length')>0);
+  }
+});
+
+test('TGZ静音菜单与Ctrl+Enter在仅禁止中文模式也拒绝原文，普通非中文不被截获',()=>{
+  for(const gesture of ['menu','keyboard'])for(const text of ['公开中文','Public English']){
+    const g=telegramSilentGuest();g.context.unitDraftText=text;g.run(`config.translation.outgoing=false;config.translation.prohibitChinese=true;unitNative.innerText=unitDraftText;contextBridge.executeInMainWorld=()=>({sendCombo:'ctrl-enter',expanded:false});`);
+    if(gesture==='menu')g.menu();else {const native=g.run('unitNative');g.event('keydown',{type:'keydown',ctrlKey:true,target:native,composedPath:()=>[native]});}
+    assert.equal(g.counts.prevented,text==='公开中文'?1:0);assert.equal(g.sent.filter(value=>value.channel==='free:chat:prepare-send').length,0);
+  }
+});
+
+test('TGZ确认中的英文译文遇原生设置暂缺仍锁住发送，不泄漏给原站快捷键',async()=>{
+  const g=telegramSilentGuest();g.menu();await g.stage();g.run('contextBridge.executeInMainWorld=()=>null');
+  const before=g.counts.prevented,native=g.run('unitNative');g.event('keydown',{type:'keydown',ctrlKey:true,target:native,composedPath:()=>[native]});
+  assert.equal(g.counts.prevented,before+1);assert.equal(g.run('pending.phase'),'staged');assert.equal(g.run('unitSilentSubmits'),0);
+});
+
+test('TGZ发送偏好只读共享native服务，等待就绪并拒绝错误账号/会话，实时读取展开状态与设置',async()=>{
+  const g=twoStepGuest();g.run(`location={origin:'https://web.telegram.org',pathname:'/a/'};
+    unitOwner={id:'70001',isSelf:true};unitGlobal={currentUserId:'70001',auth:{state:'authorizationStateReady'},users:{byId:{'70001':unitOwner}},sharedState:{settings:{messageSendKeyCombo:'enter'}}};
+    unitList={chatId:'10001'};unitExpanded=false;unitNative.hasAttribute=()=>unitExpanded;
+    document.querySelectorAll=()=>[unitNative];unitLoads=0;
+    window[Symbol.for('flyme.telegram.native.v1')]={load:async()=>{unitLoads++;return{capabilities:{context:true},getGlobal:()=>unitGlobal,getCurrentList:()=>unitList};}};`);
+  assert.equal(g.run("readTelegramSendStateInMainWorld('10001')"),null);await new Promise(setImmediate);
+  assert.equal(JSON.stringify(g.run("readTelegramSendStateInMainWorld('10001')")),JSON.stringify({sendCombo:'enter',expanded:false}));
+  g.run("unitGlobal.sharedState.settings.messageSendKeyCombo='ctrl-enter';unitExpanded=true");
+  assert.equal(JSON.stringify(g.run("readTelegramSendStateInMainWorld('10001')")),JSON.stringify({sendCombo:'ctrl-enter',expanded:true}));
+  assert.equal(g.run("readTelegramSendStateInMainWorld('10002')"),null);
+  g.run('unitOwner.isSelf=false');assert.equal(g.run("readTelegramSendStateInMainWorld('10001')"),null);assert.equal(g.run('unitLoads'),1);
+});
+
+test('TGZ只在首次或会话变化预热发送偏好，重复上下文校验不重复查询主世界编辑器',()=>{
+  const g=guest();g.run(`config={settings:{readOnlyInspection:false}};adapterName='telegram-z';adapter=adapters[adapterName];pending=null;auxiliaryInput=null;
+    unitNextContext=context;detectContext=()=>unitNextContext;clearMessages=()=>{};captureBaseline=()=>{};
+    unitWarmCalls=0;contextBridge.executeInMainWorld=()=>{unitWarmCalls++;return null;};`);
+  g.run('refreshContext();refreshContext();refreshContext()');assert.equal(g.run('unitWarmCalls'),1);
+  g.run("unitNextContext={conversationId:'another-peer',conversationKey:'telegram-z:another-peer',conversationType:'private',reason:''};refreshContext();refreshContext()");assert.equal(g.run('unitWarmCalls'),2);
+});
 
 // Native API scheduling double: the production beforeinput handler decides
 // whether its pending insert may reach the DOM. It never fakes an allowed edit.
@@ -341,7 +479,7 @@ test('配置未到或发送翻译关闭时不读取草稿；正常开启后保�
 test('独立禁止中文：翻译关闭仍拦四平台Enter、按钮及表单提交，保留草稿且零翻译调用',()=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const action of ['enter','click','submit']){
     const g=twoStepGuest();g.context.unitPlatform=platform;
-    g.run(`adapterName=unitPlatform;auxiliaryInput=null;config.translation={outgoing:false,incoming:false,prohibitChinese:true,to:'en',outgoingTo:'ja'};unitNative.innerText='中文 Untranslated draft';unitNative.getAttribute=()=>null;unitForm={};unitNative.closest=selector=>selector==='form'?unitForm:null;unitSendButton={};resolveSend=()=>unitSendButton;contextBridge.executeInMainWorld=()=>({composing:false,enterIsSend:true});`);
+    g.run(`adapterName=unitPlatform;auxiliaryInput=null;config.translation={outgoing:false,incoming:false,prohibitChinese:true,to:'en',outgoingTo:'ja'};unitNative.innerText='中文 Untranslated draft';unitNative.getAttribute=()=>null;unitForm={};unitNative.closest=selector=>selector==='form'?unitForm:null;unitSendButton={};resolveSend=()=>unitSendButton;contextBridge.executeInMainWorld=()=>({composing:false,enterIsSend:true,sendCombo:'enter',expanded:false});`);
     const native=g.run('unitNative'),button=g.run('unitSendButton');
     if(action==='enter')g.event('keydown',{target:native,composedPath:()=>[native]});
     else if(action==='click')g.event('click',{target:button,composedPath:()=>[button]});
@@ -388,7 +526,7 @@ test('四平台原生非汉字直接走网站原发送路径，辅助框仍走�
 test('群频道翻译关闭只关闭发送翻译；四平台中文门仍独立作用于Enter、点击和submit',()=>{
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const kind of ['group','channel'])for(const ban of [false,true])for(const action of ['enter','click','submit']){
     const g=twoStepGuest();Object.assign(g.context,{unitPlatform:platform,unitKind:kind,unitBan:ban});
-    g.run(`adapterName=unitPlatform;auxiliaryInput=null;config.accountGroupTranslation=false;config.translation.group=true;config.translation.prohibitChinese=unitBan;unitNative.getAttribute=()=>null;unitNative.innerText='公开群中文草稿';context={conversationId:'public-group',conversationKey:'public-group',conversationType:unitKind,reason:''};unitForm={};unitNative.closest=selector=>selector==='form'?unitForm:null;unitSendButton={};resolveSend=()=>unitSendButton;contextBridge.executeInMainWorld=()=>({composing:false,enterIsSend:true});`);
+    g.run(`adapterName=unitPlatform;auxiliaryInput=null;config.accountGroupTranslation=false;config.translation.group=true;config.translation.prohibitChinese=unitBan;unitNative.getAttribute=()=>null;unitNative.innerText='公开群中文草稿';context={conversationId:'public-group',conversationKey:'public-group',conversationType:unitKind,reason:''};unitForm={};unitNative.closest=selector=>selector==='form'?unitForm:null;unitSendButton={};resolveSend=()=>unitSendButton;contextBridge.executeInMainWorld=()=>({composing:false,enterIsSend:true,sendCombo:'enter',expanded:false});`);
     const native=g.run('unitNative'),target=action==='click'?g.run('unitSendButton'):action==='submit'?g.run('unitForm'):native;
     g.event(action==='enter'?'keydown':action,{target,composedPath:()=>[target]});
     assert.equal(g.counts.prevented>0,ban,JSON.stringify({platform,kind,ban,action}));

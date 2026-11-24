@@ -7,7 +7,7 @@ function guest(platform='whatsapp'){
   const matchesBody=selector=>selector.includes('selectable-text')||platform==='telegram-k'&&selector.includes('.message')||platform==='telegram-z'&&selector.includes('.text-content');
   function body(text='',children=[]){
     const value={text,children,parent:null,row:null,connected:true,excluded:false,
-      get isConnected(){return this.connected&&(!this.row||this.row.connected);},
+      get isConnected(){return this.connected&&(!this.row||this.row.connected);},get parentElement(){return this.parent||this.row;},
       contains(node){return this.children.some(child=>child===node||child.contains(node));},
       closest(selector){if(selector==='.message-in, .message-out, [data-id]')return this.contextRow||this.row;if(/\[data-(?:id|mid|message-id)\]/.test(selector))return this.row;if(selector==='.message-in, .message-out')return this.legacy||this.row;if(selector.includes('data-free-translation')||selector.includes('.reply'))return this.excluded?this:null;return null;},
       getClientRects(){return this.isConnected?[{}]:[];},compareDocumentPosition(){return 4;},
@@ -210,18 +210,18 @@ for(const platform of ['whatsapp','whatsapp-pure']){
 test('单段普通文字与图片附言不变，纯数字/URL/空消息继续跳过',()=>{
   const g=guest();g.add([g.body('Public ordinary text')]);g.add([g.body('Public image caption')]);g.add([g.body('123')]);g.add([g.body('https://public.invalid/')]);g.add([g.body('')]);g.scan();assert.deepEqual(g.requests.map(x=>x.text),['Public ordinary text','Public image caption']);
 });
-for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' 不翻译的数字/URL/空body新来信仍记忆并只通知一次，预览不读取引用',()=>{
+for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' 不翻译的数字/URL/空body仍记忆，DOM不再生成来信通知',()=>{
   const g=guest(platform),quote=g.body('PRIVATE QUOTE MUST STAY LOCAL');quote.excluded=true;
   g.add([g.body('123')]);g.add([g.body('https://public.invalid/')]);g.add([quote,g.body('')]);
   g.run("for(const row of fixtureRows){whatsappIncomingBaseline.eligible.add(row.id);const meta=whatsappMessageDirections.get(row.id);Object.assign(meta,{nativeMessageId:row.id,nativeMessageKey:'false_90001@lid_'+row.id,nativeRemoteId:'90001@lid',nativeType:'chat'});}");g.scan();
-  const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,3);assert.deepEqual(notices.map(item=>item.payload.id),['false_90001@lid_message-0','false_90001@lid_message-1','false_90001@lid_message-2']);assert.equal(g.requests.length,0);
-  g.scan();assert.equal(g.sent.filter(item=>item.channel==='fixture:arrival').length,3);assert.equal(g.run('observedMessageIds.size'),3);
+  const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,0);assert.equal(g.requests.length,0);
+  g.scan();assert.equal(g.sent.filter(item=>item.channel==='fixture:arrival').length,0);assert.equal(g.run('observedMessageIds.size'),3);
 });
-test('同ID物理副本优先有效完整正文而非首个空/skip行，通知与翻译各一次',()=>{
-  const g=guest();g.add([g.body('123')],{id:'duplicate-content'});g.add([g.body('Public full caption')],{id:'duplicate-content'});g.run("whatsappIncomingBaseline.eligible.add('duplicate-content');Object.assign(whatsappMessageDirections.get('duplicate-content'),{nativeMessageId:'duplicate-content',nativeMessageKey:'false_90001@lid_duplicate-content',nativeRemoteId:'90001@lid',nativeType:'chat'});");g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public full caption');const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,1);assert.equal(notices[0].payload.id,'false_90001@lid_duplicate-content');assert.deepEqual(Object.keys(notices[0].payload).sort(),['id','messageType','remoteId']);
+test('同ID物理副本优先有效完整正文而非首个空/skip行，只翻译一次',()=>{
+  const g=guest();g.add([g.body('123')],{id:'duplicate-content'});g.add([g.body('Public full caption')],{id:'duplicate-content'});g.run("whatsappIncomingBaseline.eligible.add('duplicate-content');Object.assign(whatsappMessageDirections.get('duplicate-content'),{nativeMessageId:'duplicate-content',nativeMessageKey:'false_90001@lid_duplicate-content',nativeRemoteId:'90001@lid',nativeType:'chat'});");g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public full caption');const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,0);
 });
-test('超过展示翻译长度的新正文不上传翻译，仍保留原有来信预览与通知',()=>{
-  const g=guest(),text='Public caption '+('x'.repeat(12001));g.add([g.body(text)]);g.run("whatsappIncomingBaseline.eligible.add('message-0');Object.assign(whatsappMessageDirections.get('message-0'),{nativeMessageId:'message-0',nativeMessageKey:'false_90001@lid_message-0',nativeRemoteId:'90001@lid',nativeType:'chat'});");g.scan();assert.equal(g.requests.length,0);const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,1);assert.equal(notices[0].payload.id,'false_90001@lid_message-0');assert.deepEqual(Object.keys(notices[0].payload).sort(),['id','messageType','remoteId']);
+test('超过展示翻译长度的新正文不上传翻译或生成来信预览',()=>{
+  const g=guest(),text='Public caption '+('x'.repeat(12001));g.add([g.body(text)]);g.run("whatsappIncomingBaseline.eligible.add('message-0');Object.assign(whatsappMessageDirections.get('message-0'),{nativeMessageId:'message-0',nativeMessageKey:'false_90001@lid_message-0',nativeRemoteId:'90001@lid',nativeType:'chat'});");g.scan();assert.equal(g.requests.length,0);const notices=g.sent.filter(item=>item.channel==='fixture:arrival');assert.equal(notices.length,0);
 });
 test('多层重叠选择器只包含外层清洗结果，引用/元数据根节点不进入正文',()=>{
   const g=guest(),inner=g.body('Public nested text'),outer=g.body('',[inner]),quote=g.body('PRIVATE QUOTE MUST STAY LOCAL'),meta=g.body('PRIVATE META MUST STAY LOCAL'),last=g.body('Public sibling');quote.excluded=meta.excluded=true;g.add([quote,meta,outer,inner,last]);g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,'Public nested text\nPublic sibling');
@@ -255,12 +255,47 @@ test('同ID不同物理消息行不拼接，去重赢家变化会清理不再选
 test('历史/己方/星标元数据与手动结果仍交给既有翻译策略',async()=>{
   const g=guest(),first=g.body('Public old first'),last=g.body('Public old last');g.add([first,last],{self:true,old:true});g.scan();const p=g.requests[0];assert.equal(p.direction,'self');assert.equal(p.isOld,true);assert.equal(p.star,false);assert.equal(p.retry,false);await g.resolve(0,{manual:'old',text:''});g.scan();assert.equal(g.records()[0].state,'manual');assert.equal(g.records()[0].manual,'old');assert.equal(g.shown.at(-1).element,last);g.scan();assert.equal(g.requests.length,1);
 });
-test('普通AI上下文按消息组合一次，锚定上下文优先整条译文而不重复前半段',async()=>{
+test('两个AI入口均按消息组合完整原文，不重复前半段或混入译文',async()=>{
   const g=guest(),first=g.body('Public context first'),last=g.body('Public context last');g.add([first,last]);first.contextRow={matches:()=>false,contains:node=>node===first};last.contextRow={matches:()=>false,contains:node=>node===last};g.scan();await g.resolve(0,{text:'Whole translated message'});g.scan();
   let value=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey))"));assert.equal(value.messages.length,1);assert.equal(value.messages[0].text,'Public context first\nPublic context last');
   g.run("const pair=[...messages][0];messageReplyRequest={replyId:'content-reply',anchor:pair[0],record:pair[1],id:pair[1].id,text:pair[1].text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:null,auxiliaryText:''};");
-  value=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey,'content-reply'))"));assert.equal(value.messages.length,1);assert.equal(value.messages[0].text,'Whole translated message');
+  value=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey,'content-reply'))"));assert.equal(value.messages.length,1);assert.equal(value.messages[0].text,'Public context first\nPublic context last');
   first.text='Changed context first';assert.equal(g.run('validMessageReply(messageReplyRequest)'),false);
+});
+
+for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' AI两个入口不读取header/footer或其他无消息行可选文字，真实未知来源仍受保护',async()=>{
+  const g=guest(platform),anchor=g.body('Public original message');g.add([anchor]);g.scan();await g.resolve(0,{text:'Public translation excluded from AI'});g.scan();
+  g.run("const pair=[...messages][0];messageReplyRequest={replyId:'message-boundary-reply',anchor:pair[0],record:pair[1],id:pair[1].id,text:pair[1].text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:null,auxiliaryText:''};");
+  const read=replyId=>{g.context.testReplyId=replyId;return JSON.parse(g.run('JSON.stringify(readContext(context.conversationKey,testReplyId))'));};
+  assert.equal(read('message-boundary-reply').messages.length,1,'页头尚未加载时正常读取');
+  const labels=['header contact name','footer selectable draft','unrelated selectable UI'].map(label=>{
+    const node=g.body('Public '+label);node.cloneNode=()=>{throw Error('Non-message '+label+' must never be read');};return node;
+  });
+  const query=g.context.document.querySelectorAll,selector=g.run('adapter.context');
+  g.context.document.querySelectorAll=value=>value===selector?[...query(value),...labels]:query(value);
+  assert.ok(labels.every(node=>node.isConnected&&node.getClientRects().length&&!node.closest('[data-id], .message-in, .message-out')));
+  g.native.value='Public reply already filled by the previous generation';
+  g.run('messageReplyRequest.nativeText=readDraft(native);');
+  for(const replyId of ['', 'message-boundary-reply'])assert.deepEqual(read(replyId).messages,[{sender:'other',text:'Public original message'}],'新页头/其他UI就绪及已有生成草稿不改变原文上下文');
+  const unknown=g.body('Unknown message must not upload'),row=g.add([unknown]);unknown.cloneNode=()=>{throw Error('Unknown message body must not be read');};g.context.unknownMessageId=row.id;
+  g.run('whatsappMessageDirections.delete(unknownMessageId);');
+  assert.throws(()=>read('message-boundary-reply'),/上下文存在未确认来源的消息/);
+  assert.deepEqual(read('').messages,[{sender:'other',text:'Public original message'}],'工具栏沿用跳过未知来源的既有契约，不能读入其正文');
+});
+
+for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' AI上下文排除其他会话原生/收藏行，只承认该行自身的PN/LID别名',async()=>{
+  for(const source of ['native','starred','incomplete-alias','matching-alias']){
+    const g=guest(platform),anchor=g.body('Current conversation original'),extra=g.body('Other original');g.add([anchor]);g.add([extra]);g.scan();
+    await g.resolve(0,{text:'Translated anchor must not upload'});await g.resolve(1,{text:'Translated extra must not upload'});g.scan();
+    g.run("const pair=[...messages][0];messageReplyRequest={replyId:'source-reply',anchor:pair[0],record:pair[1],id:pair[1].id,text:pair[1].text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:null,auxiliaryText:''};");
+    g.context.sourceKind=source;
+    g.run("const id=fixtureRows[1].id,foreign={remoteId:'15550002@c.us',nativeMessageId:'public-native-extra',fromMe:false,aliases:sourceKind==='matching-alias'?['15550002@c.us','90001@lid']:['15550002@c.us']};if(sourceKind==='starred'){whatsappMessageDirections.delete(id);whatsappStarredDirections.set(id,foreign);}else whatsappMessageDirections.set(id,foreign);");
+    if(source!=='matching-alias')extra.cloneNode=()=>{throw Error('Another conversation body must not be read');};
+    for(const replyId of ['', 'source-reply']){
+      g.context.testReplyId=replyId;const value=JSON.parse(g.run('JSON.stringify(readContext(context.conversationKey,testReplyId))'));
+      assert.deepEqual(value.messages.map(row=>row.text),source==='matching-alias'?['Current conversation original','Other original']:['Current conversation original']);
+    }
+  }
 });
 test('源节点移入同ID另一物理行或对象变化，迟到结果与旧手译均失效',async()=>{
   const g=guest(),first=g.body('Public first'),last=g.body('Public last'),a=g.add([first,last],{id:'same-id'}),b=g.add([],{id:'same-id'});g.scan();const old=g.records()[0];a.parts=[];b.parts=[first,last];first.row=last.row=b;g.context.anchor=last;g.context.old=old;assert.equal(g.run('currentIncomingMessage(anchor,old)'),false);await g.resolve(0,{text:'Do not display moved source'});assert.equal(g.shown.some(x=>x.result==='Do not display moved source'),false);
@@ -269,7 +304,7 @@ test('同物理行前段出现原生/legacy方向冲突，末段仍可靠时不�
   const g=guest(),first=g.body('Public first'),last=g.body('Public last');g.add([first,last]);g.scan();const record=g.records()[0];first.legacy={classList:{contains:name=>name==='message-out'}};g.context.anchor=last;g.context.record=record;assert.equal(g.run('currentIncomingMessage(anchor,record)'),false);await g.resolve(0,{text:'Do not show conflicted body'});assert.equal(g.shown.some(x=>x.result==='Do not show conflicted body'),false);
 });
 test('锚定AI组合正文逐段验证来源，不能只用末段方向放行未知前段',()=>{
-  const g=guest(),first=g.body('Public first'),last=g.body('Public last');g.add([first,last]);first.legacy={classList:{contains:name=>name==='message-out'}};g.context.anchor=last;assert.throws(()=>g.run('readAnchoredContext({anchor},fixtureRows[0].parts,context.conversationKey)'),/未确认来源/);assert.equal(g.requests.length,0);
+  const g=guest(),first=g.body('Public first'),last=g.body('Public last');g.add([first,last]);first.legacy={classList:{contains:name=>name==='message-out'}};g.context.anchor=last;assert.throws(()=>g.run('readReplyContext({anchor,text:"Public original"},fixtureRows[0].parts,context.conversationKey)'),/未确认来源/);assert.equal(g.requests.length,0);
 });
 for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' 初始前段来源冲突整条不读正文/不排队，恢复后完整正文只请求一次',async()=>{
   const g=guest(platform),first=g.body('Public first'),last=g.body('Public last');g.add([first,last]);first.legacy={classList:{contains:name=>name==='message-out'}};
@@ -284,7 +319,7 @@ test('300候选发现边界不能截断同一物理消息，展示/回包/两种
   const g=guest(),parts=Array.from({length:305},(_,i)=>g.body('p'+i)),text=parts.map(part=>part.text).join('\n');g.add(parts);g.scan();assert.equal(g.requests.length,1);assert.equal(g.requests[0].text,text);await g.resolve(0,{text:'Whole 305-part translation'});g.scan();assert.equal(g.records()[0].state,'done');assert.equal(g.shown.at(-1).result,'Whole 305-part translation');
   const plain=JSON.parse(g.run('JSON.stringify(readContext(context.conversationKey))'));assert.equal(plain.messages.length,1);assert.equal(plain.messages[0].text,text);
   g.run("const pair=[...messages][0];messageReplyRequest={replyId:'boundary-reply',anchor:pair[0],record:pair[1],id:pair[1].id,text:pair[1].text,key:context.conversationKey,generation,incomingGeneration,href:location.href,native,nativeText:readDraft(native),auxiliary:null,auxiliaryText:''};");
-  const anchored=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey,'boundary-reply'))"));assert.equal(anchored.messages.length,1);assert.equal(anchored.messages[0].text,'Whole 305-part translation');g.scan();assert.equal(g.requests.length,1);
+  const anchored=JSON.parse(g.run("JSON.stringify(readContext(context.conversationKey,'boundary-reply'))"));assert.equal(anchored.messages.length,1);assert.equal(anchored.messages[0].text,text);g.scan();assert.equal(g.requests.length,1);
 });
 
 for(const platform of ['telegram-k','telegram-z'])test(platform+' 空基线首条今日消息翻译独立于历史开关，DOM不捏造native提醒',async()=>{
@@ -306,6 +341,48 @@ test('同一结算批只用本轮fresh native快照，事件外消息校验仍fr
   g.run('unitNativeReads=0;detectContext=()=>{unitNativeReads++;return context;};refreshContext=()=>detectContext();');g.scan();
   assert.equal(g.run('unitNativeReads'),1);assert.deepEqual(g.shown.map(value=>value.result),['Public batch A','Public batch B']);
   g.context.anchor=g.rows[0].parts[0];g.context.record=g.records()[0];assert.equal(g.run('currentIncomingMessage(anchor,record)'),true);assert.equal(g.run('unitNativeReads'),2);
+});
+
+for(const platform of ['telegram-k','telegram-z'])test(platform+' 300独立行完整与单行dirty扫描不做两两contains',()=>{
+  const g=guest(platform);let contains=0;
+  for(let index=0;index<300;index++){const part=g.body('Public scan '+index),original=part.contains;part.contains=function(node){if(node?.row)contains++;return original.call(this,node);};g.add([part]);}
+  g.scan();assert.equal(g.records().length,300);assert.equal(contains,0,'independent rows need ancestor membership checks, not 300 × 299 contains calls');
+  contains=0;g.run('fullMessageScan=false;dirtyMessageScopes.add(fixtureRows[150]);scan(true);');
+  assert.ok(contains<=600,'one dirty scope may compare each row, but must not restart 300 × 299 candidate comparisons');assert.equal(g.records().length,300);
+});
+
+test('候选祖先筛选与原contains保持等价，保序且不跨越shadow边界',()=>{
+  const g=guest('telegram-z'),root={parentElement:null},a={parentElement:root},b={parentElement:a},c={parentElement:b},sibling={parentElement:root},shadowChild={parentElement:null},removedRoot={parentElement:null,isConnected:false},removedChild={parentElement:removedRoot,isConnected:false};
+  const contains=(outer,node)=>{for(let current=node;current;current=current.parentElement)if(current===outer)return true;return false;};
+  const cases=[[a,b,c,sibling],[c,b,sibling,a],[b,c,sibling],[root,a,b,c,sibling],[a,a,b,shadowChild],[removedChild,removedRoot,sibling],[]];
+  for(const elements of cases){g.context.publicCandidates=elements;const expected=elements.filter(element=>!elements.some(other=>other!==element&&contains(other,element)));assert.deepEqual([...g.run('outermostMessageElements(publicCandidates)')],expected);}
+});
+
+for(const platform of ['whatsapp','whatsapp-pure'])test(platform+' 已结算dirty行在同一scan只读取一次完整正文',async()=>{
+  const g=guest(platform),parts=[g.body('Public counted first'),g.body('Public counted second')];for(const part of parts)g.add([part]);g.scan();
+  await g.resolve(0,{text:'Public counted result A'});await g.resolve(1,{text:'Public counted result B'});
+  let copies=0,rowQueries=0;for(const part of parts){const clone=part.cloneNode;part.cloneNode=function(){copies++;return clone.call(this);};const query=part.row.querySelectorAll;part.row.querySelectorAll=function(selector){if(selector.includes('selectable-text'))rowQueries++;return query.call(this,selector);};}
+  g.scan();assert.equal(copies,2,'the two fresh row bodies must not be cloned again while applying their results');assert.equal(rowQueries,2);assert.deepEqual(g.shown.map(value=>value.result),['Public counted result A','Public counted result B']);
+});
+
+for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])for(const changed of ['body','image'])test(platform+' clean结算行仍实时核对'+changed+'，不使用早先扫描值',async()=>{
+  const g=guest(platform),part=g.body('Public clean settlement');g.add([part]);g.context.publicImagePart=part;
+  g.run("messageImageSignature=element=>element===publicImagePart?(element.publicImageSignature||''):'';");part.publicImageSignature='public-image-before';g.scan();await g.resolve(0,{text:'STALE CLEAN RESULT'});
+  if(changed==='body')part.text='Public body changed without a mutation callback';else part.publicImageSignature='public-image-after';
+  g.run('fullMessageScan=false;dirtyMessageScopes.clear();scan(true);');assert.equal(g.shown.some(value=>value.result==='STALE CLEAN RESULT'),false);assert.equal(g.requests.length,1);
+});
+
+for(const platform of ['whatsapp','whatsapp-pure'])for(const changed of ['body','source','image'])test(platform+' dirty结算不把'+changed+'改变后的旧结果落地',async()=>{
+  const g=nativeFailureGuest(platform),{body,row}=g.addNative('Public guarded settlement');g.context.publicImagePart=body;
+  g.run("messageImageSignature=element=>element===publicImagePart?(element.publicImageSignature||''):'';");body.publicImageSignature='public-image-before';g.scan();await g.resolve(0,{text:'STALE DIRTY RESULT'});
+  if(changed==='body')body.text='Public changed body';else if(changed==='source'){row.nativePeer='90002@lid';g.metadata();}else body.publicImageSignature='public-image-after';
+  g.scan();assert.equal(g.shown.some(value=>value.result==='STALE DIRTY RESULT'),false);assert.ok(g.records().every(record=>record.result!=='STALE DIRTY RESULT'));
+});
+
+test('事件外结果校验不接受旧context参数绕过当前会话读取',async()=>{
+  const g=guest('telegram-z'),part=g.body('Public old conversation');g.add([part]);g.scan();await g.resolve(0,{text:'STALE CONTEXT RESULT'});
+  g.context.anchor=part;g.context.record=g.records()[0];g.run("oldSnapshot=context;nativeContextReads=0;detectContext=()=>{nativeContextReads++;return {...context,conversationKey:'telegram-z:other-peer'};};applyIncomingResult(anchor,record,oldSnapshot);");
+  assert.equal(g.run('nativeContextReads'),1);assert.equal(g.shown.some(value=>value.result==='STALE CONTEXT RESULT'),false);assert.equal(g.records()[0].state,'settled');
 });
 
 function nativeFailureGuest(platform='whatsapp'){

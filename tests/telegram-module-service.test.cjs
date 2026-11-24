@@ -33,11 +33,11 @@ test('failed download is visible and a later explicit resolve can recover',async
 
 test('worker publishes independent capabilities and shares partial results without repeated parsing',async t=>{
   const service=new TelegramModuleService();t.after(()=>service.close());let downloads=0;
-  const fetcher=async()=>{downloads++;return new Response(source.replace('serverTime as random4','getState as random4'));};
+  const fetcher=async()=>{downloads++;return new Response(source.replace('actionListener as random3,',''));};
   const partial=await service.resolve(url,fetcher);
-  assert.deepEqual(partial.capabilities,{context:true,arrivals:false,voice:false});
+  assert.deepEqual(partial.capabilities,{context:true,arrivals:false,voice:false,jobs:false});
   assert.deepEqual(partial.exports,{getGlobal:'random1',getCurrentList:'random2'});
-  assert.match(partial.unavailable.arrivals,/server clock: not found/);
+  assert.match(partial.unavailable.arrivals,/action observer export: not found/);
   assert.equal(await service.resolve(url,fetcher),partial);assert.equal(downloads,1);assert.equal(service.workers.size,0);
   const changed=await service.resolve(url.replace('arbitraryBuild34','arbitraryBuild35'),async()=>new Response(source));
   assert.equal(changed.capabilities.arrivals,true);
@@ -46,8 +46,8 @@ test('worker publishes independent capabilities and shares partial results witho
 test('worker keeps event contract when context selector is missing',async t=>{
   const service=new TelegramModuleService();t.after(()=>service.close());
   const contract=await service.resolve(url,async()=>new Response(source.replace('listGetter as random2,','')));
-  assert.deepEqual(contract.capabilities,{context:false,arrivals:true,voice:false});
-  assert.deepEqual(contract.exports,{getGlobal:'random1',addActionHandler:'random3',clock:'random4'});
+  assert.deepEqual(contract.capabilities,{context:false,arrivals:true,voice:false,jobs:false});
+  assert.deepEqual(contract.exports,{getGlobal:'random1',addActionHandler:'random3'});
   assert.match(contract.unavailable.context,/current message list: not found/);
 });
 test('unsupported script is rejected without running it',async t=>{

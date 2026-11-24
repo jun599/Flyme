@@ -4,7 +4,7 @@ const {mediaSyncMembers,findMediaSyncMembers,mediaSyncReceipts}=require('./media
 // only the separately reported local display state; they never submit/retry.
 class MediaLocalSync {
   constructor({views,getAccount,getSnapshot,getJob,update,binding,query,isClosed=()=>false,onError=()=>{},setTimer=setTimeout,clearTimer=clearTimeout}) {
-    Object.assign(this,{views,getAccount,getSnapshot,update,binding,query,isClosed,onError,setTimer,clearTimer});this.getJob=getJob||(id=>getSnapshot().jobs.find(job=>job.id===id));this.entries=new Map();this.closed=false;
+    Object.assign(this,{views,getAccount,getSnapshot,update,binding,query,isClosed,onError,setTimer,clearTimer});this.getJob=getJob||(id=>getSnapshot().jobs.find(job=>job.id===id));this.entries=new Map();this.waiting=new Map();this.closed=false;
   }
   start(snapshot=this.getSnapshot()) {
     if(this.closed||this.isClosed())return;
@@ -13,10 +13,20 @@ class MediaLocalSync {
       const record=this.views.get(job.accountId);if(!record||record.view.webContents.isDestroyed())continue;
       for(const member of mediaSyncMembers(job)){
         if(!member.attemptId||!member.mediaResults?.some(item=>item.status==='submitted'&&item.localUpdateState==='pending'))continue;
-        const key=job.id+':'+member.uid+':'+member.attemptId;if(this.entries.has(key)||this.entries.size>=32)continue;
+        const key=job.id+':'+member.uid+':'+member.attemptId;if(this.entries.has(key)||this.waiting.has(key))continue;
         const entry={key,jobId:job.id,accountId:job.accountId,ownerId:job.ownerId,uid:member.uid,attemptId:member.attemptId,record,revision:record.navigationRevision??0,tries:0,timer:null,stopped:false};
-        this.entries.set(key,entry);this.schedule(entry);
+        this.waiting.set(key,entry);
       }
+    }
+    this.drain();
+  }
+  drain(){
+    if(this.closed||this.isClosed())return;
+    // Older queued observations always get released slots before a subsequent
+    // start() can re-enrol a timed-out operation at the tail.
+    while(this.entries.size<32&&this.waiting.size){
+      const [key,entry]=this.waiting.entries().next().value;this.waiting.delete(key);this.entries.set(key,entry);
+      if(this.current(entry))this.schedule(entry);else{entry.stopped=true;this.entries.delete(key);}
     }
   }
   current(entry){
@@ -26,12 +36,22 @@ class MediaLocalSync {
     return job?.platform==='telegram-k'&&job.accountId===entry.accountId&&job.ownerId===entry.ownerId&&members.length?{job,members}:null;
   }
   schedule(entry){entry.timer=this.setTimer(()=>{entry.timer=null;this.poll(entry);},1000);entry.timer?.unref?.();}
-  stop(entry){entry.stopped=true;if(entry.timer)this.clearTimer(entry.timer);if(this.entries.get(entry.key)===entry)this.entries.delete(entry.key);}
+  stop(entry){entry.stopped=true;if(entry.timer)this.clearTimer(entry.timer);entry.cancelRead?.();if(this.entries.get(entry.key)===entry)this.entries.delete(entry.key);this.drain();}
+  read(entry,operation){
+    // Only the read is abandoned. No submit guard or durable ACK is changed;
+    // the underlying page promise may settle later but cannot resume this poll.
+    return new Promise((resolve,reject)=>{
+      let settled=false;
+      const finish=(error,value)=>{if(settled)return;settled=true;this.clearTimer(timer);if(entry.cancelRead===cancel)entry.cancelRead=null;error?reject(error):resolve(value);};
+      const cancel=()=>finish(null,undefined),timer=this.setTimer(()=>finish(Error('Media local observation timed out')),10000);timer?.unref?.();entry.cancelRead=cancel;
+      Promise.resolve().then(operation).then(value=>finish(null,value),error=>finish(error));
+    });
+  }
   async poll(entry){
     let again=false;
     try{
       if(!this.current(entry))return;
-      const bound=await this.binding(entry.accountId);
+      const bound=await this.read(entry,()=>this.binding(entry.accountId));
       if(!this.current(entry)||bound?.ready!==true||bound.ownerId!==entry.ownerId)return;
       // Old snapshots can retain pending beside an already persisted terminal
       // observation for this exact attempt. Reconcile those copies first.
@@ -45,7 +65,7 @@ class MediaLocalSync {
         await this.update({jobId:entry.jobId,accountId:entry.accountId,ownerId:entry.ownerId,uid:entry.uid,attemptId:entry.attemptId,index,assetId:receipt.assetId,localUpdateId:receipt.localUpdateId,state:group.state});
       }
       if(!expected.size||!this.current(entry))return;
-      const result=await this.query(entry.record,{action:'sync-status',platform:'telegram-k',operationId:entry.attemptId,ownerId:entry.ownerId});
+      const result=await this.read(entry,()=>this.query(entry.record,{action:'sync-status',platform:'telegram-k',operationId:entry.attemptId,ownerId:entry.ownerId}));
       if(!this.current(entry)||result?.ready!==true||!Array.isArray(result.updates)||result.updates.length>50)return;
       const seen=new Set();
       for(const value of result.updates){
@@ -66,7 +86,7 @@ class MediaLocalSync {
     }catch{try{this.onError();}catch{}}
     finally{if(again&&++entry.tries<30&&this.current(entry))this.schedule(entry);else this.stop(entry);}
   }
-  drop(accountId){for(const entry of this.entries.values())if(entry.accountId===accountId)this.stop(entry);}
-  close(){this.closed=true;for(const entry of this.entries.values())this.stop(entry);}
+  drop(accountId){for(const [key,entry] of this.waiting)if(entry.accountId===accountId)this.waiting.delete(key);for(const entry of this.entries.values())if(entry.accountId===accountId)this.stop(entry);}
+  close(){this.closed=true;this.waiting.clear();for(const entry of this.entries.values())this.stop(entry);}
 }
 module.exports={MediaLocalSync};

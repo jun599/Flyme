@@ -7,12 +7,16 @@ const path = require('node:path');
 function install() {
   const events = [];
   let removedButton;
-  for (const type of ['keydown', 'compositionstart', 'compositionend']) {
+  for (const type of ['keydown', 'beforeinput', 'input', 'compositionstart', 'compositionend']) {
     document.addEventListener(type, event => {
       if (events.length >= 100) events.shift();
-      events.push({ type, trusted: event.isTrusted, key: event.key || '', keyCode: event.keyCode || 0, composing: event.isComposing === true });
+      events.push({ type, trusted: event.isTrusted, key: event.key || '', keyCode: event.keyCode || 0, composing: event.isComposing === true, inputType:event.inputType, draft:fixture.value(), at:performance.now() });
     }, true);
   }
+  new MutationObserver(records=>{
+    const editor=document.querySelector('[contenteditable="true"]');
+    if(records.some(value=>value.target===editor||editor?.contains(value.target)))events.push({type:'editor-mutation',draft:fixture.value(),at:performance.now()});
+  }).observe(document.body,{childList:true,subtree:true,characterData:true});
   window.nativeStageFixture = {
     events,
     removeSend() {
@@ -35,6 +39,8 @@ function install() {
 
 module.exports = function nativeStagedFixture(platform) {
   const file = platform.startsWith('whatsapp') ? 'wa-current.html' : 'chat-page.html';
-  return fs.readFileSync(path.join(__dirname, file), 'utf8')
+  let html = fs.readFileSync(path.join(__dirname, file), 'utf8');
+  if (platform === 'telegram-z') html = html.replace('<title>', '<script type="module" src="/a/assets/index-NeLJdjHU.js"></script><link rel="modulepreload" href="/a/assets/InputText-uDC29-rO.js"><title>');
+  return html
     .replace('</body>', '<script>(' + install.toString() + ')();</script></body>');
 };

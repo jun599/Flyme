@@ -230,8 +230,9 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   snapshots.push({label:'pause-command-ACK-durable-before-preparation-gate-release',boot:bootNumber,command:preparationPause,job:pausedDuringPreparation,durable:durablePreparation,fixture:heldPreparation});
   const preparationPending=await until(async()=>{const value=await jobs(),item=value.jobs.find(entry=>entry.id===preparation.id);return item?.status==='paused'&&item.members[0].status==='waiting'&&value.runtime.activeAccountIds.includes(accountId)&&value.runtime.pendingJobIds.includes(preparation.id)?value:null;},'cancelled preparation keeps its original unfinished execution lock');
   assert.equal(preparationPending.jobs.find(value=>value.id===preparation.id).members[0].submitted,false);assert.equal((await snapshot()).gates.find(value=>value.id===prepareGate).released,false);assert.equal((await snapshot()).sent.length,prepareCount);
-  await rejectAction({command:'start',id:preparation.id},/原提交尚未结束/);await rejectAction({command:'remove',id:preparation.id},/当前提交尚未结束|原网页提交仍未结束/);
-  await until(()=>page.locator('[data-job-id="'+preparation.id+'"][data-job-command="start"]').isDisabled(),'unfinished preparation cannot be restarted through the UI');assert.equal(await page.locator('[data-job-id="'+preparation.id+'"][data-job-command="start"]').innerText(),'原提交尚未结束');
+  await rejectAction({command:'remove',id:preparation.id},/当前提交尚未结束|原网页提交仍未结束/);
+  await until(()=>page.locator('[data-job-id="'+preparation.id+'"][data-job-command="start"]').isEnabled(),'pending preparation permits explicit reauthorization without a duplicate handoff');
+  await action(preparation.id,'start');await sleep(120);assert.equal((await snapshot()).sent.length,prepareCount);assert.equal((await job(preparation.id)).members[0].attemptId,oldAttempt,'the old pending scope still owns this peer');await action(preparation.id,'pause');
   await release(prepareGate);
   const cancelled=await inactive(preparation.id,value=>value.status==='paused'&&value.members[0].status==='waiting','pause cancels preparation');
   assert.equal(cancelled.members[0].submitted,false);assert.equal(cancelled.members[0].reasonCode,'cancelled-before-submit');
@@ -267,7 +268,7 @@ async function rejectAction(payload,pattern){await assert.rejects(()=>invoke('me
   const pendingRuntime=(await jobs()).runtime;assert.ok(pendingRuntime.activeAccountIds.includes(accountId));assert.ok(pendingRuntime.pendingJobIds.includes(timeoutTask.id));assert.equal((await snapshot()).gates.find(value=>value.id===pendingGate).released,false);
   await rejectAction({command:'resolveUncertain',id:timeoutTask.id,uid:uncertain.members[0].uid,submitted:true},/原网页提交仍未结束/);
   await rejectAction({command:'remove',id:timeoutTask.id},/原网页提交仍未结束/);
-  await rejectAction({command:'start',id:timeoutTask.id},/原提交尚未结束/);
+  await rejectAction({command:'start',id:timeoutTask.id},/未明|尚未结束/);
   const later=await save('TGK later intent waits only for active native call','Public TGK later must wait');
   await action(later.id,'start');await sleep(550);
   assert.equal((await job(later.id)).status,'waiting');await assertNoNewSend(beforeTimeout+1);

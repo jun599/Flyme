@@ -34,6 +34,23 @@ test('TGK文字一次固定callee等待原生完成，保留草稿且不启用�
   const result=submit(h,{ownerId:'123',uid:'menu_-789',text:'Public group text',mediaList:[]}).then(value=>{done=true;return value;});await entered.promise;assert.equal(done,false);assert.equal(h.sent.length,1);gate.resolve();assert.equal((await result).submitted,true);
   assert.deepEqual(JSON.parse(JSON.stringify(h.sent[0].args)),[{peerId:-789,updateStickersetOrder:false,text:'Public group text',entities:[],webPage:null,webPageOptions:{},clearDraft:false,forceOrdinary:true}]);
 });
+test('TGK准备返回实际canonical目标及会话，15秒到期不能被排队后的commit复用',async()=>{
+  const h=fixture();let clock=100000;h.context.Date={now:()=>clock};h.setPhoneOwner(456);
+  const prepared=await h.run({action:'prepare',ownerId:'123',uid:'+1 (234)',text:'Public canonical target',mediaList:[]});
+  assert.equal(prepared.targetUid,'menu_456');assert.equal(prepared.sessionId,'1:0:3');assert.equal(prepared.ownerId,'123');assert.equal(prepared.operationId,'public-operation-123');assert.equal(h.sent.length,0);
+  clock+=15001;assert.equal((await h.run({action:'commit',ownerId:'123'})).submitted,false);assert.equal(h.sent.length,0);
+  const fresh=await h.run({action:'prepare',ownerId:'123',uid:'menu_456',text:'Public fresh turn',mediaList:[]});assert.equal(fresh.prepared,true);assert.equal(fresh.targetUid,prepared.targetUid);
+  assert.equal((await h.run({action:'commit',ownerId:'123'})).submitted,true);assert.equal(h.sent.length,1);
+});
+test('TGK只读解析不占20个发送槽，发送满载仍可解析且重复ID和容量错误有别',async()=>{
+  const h=fixture(),gate=deferred(),entered=deferred();h.setHook(payload=>{if(payload.method==='resolvePhone'){entered.resolve();return gate.promise;}});
+  const resolving=h.run({action:'resolve-targets',operationId:'public-resolve-pending',ownerId:'123',targets:['1234']});await entered.promise;
+  for(let index=0;index<20;index++)assert.equal((await h.run({action:'prepare',operationId:'public-prepared-'+index,ownerId:'123',uid:'menu_-789',text:'Public capacity check',mediaList:[]})).prepared,true);
+  assert.equal((await h.run({action:'prepare',operationId:'public-prepared-extra',ownerId:'123',uid:'menu_-789',text:'Public capacity overflow',mediaList:[]})).code,'native-operation-capacity');
+  assert.equal((await h.run({action:'resolve-targets',operationId:'public-resolve-pending',ownerId:'123',targets:['menu_-789']})).code,'invalid-operation');
+  const listed=await h.run({action:'resolve-targets',operationId:'public-resolve-at-full',ownerId:'123',targets:['menu_-789']});assert.equal(listed.resolved,true);assert.deepEqual(listed.targets,['menu_-789']);
+  gate.resolve();assert.equal((await resolving).resolved,true);assert.equal(h.context.window[Symbol.for('free.rebuild.message.telegram.v1')].operations.size,20);assert.equal(h.sent.length,0);
+});
 test('TGK手输号码以固定resolvePhone原生User互证，无需预先存在history或菜单',async()=>{
   const h=fixture();h.setHook(payload=>{if(payload.method==='resolvePhone')h.peers['456']={...h.peers['456'],first_name:'Public refreshed contact'};});assert.equal((await submit(h,{ownerId:'123',uid:'+1 (234)',text:'Public phone',mediaList:[]})).submitted,true);assert.deepEqual(JSON.parse(JSON.stringify(h.calls.find(call=>call.method==='resolvePhone').args)),['1234']);
   delete h.peers['999'];h.setPhoneOwner(999);assert.equal((await submit(h,{ownerId:'123',uid:'999',text:'Public resolved new user',mediaList:[]})).submitted,true);assert.equal(h.sent.length,2);assert.equal(h.proxy.mirrors.messages['999_history'],undefined);

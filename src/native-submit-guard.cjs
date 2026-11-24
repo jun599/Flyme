@@ -5,31 +5,55 @@
 class NativeSubmitGuard {
   #entries=new Map();
 
-  pending(accountId) {return this.#entries.has(accountId);}
+  pending(accountId,targetKey) {
+    const targets=this.#entries.get(accountId);
+    return targetKey===undefined?!!targets?.size:targets?.has(targetKey)===true;
+  }
 
-  run(accountId,view,invoke) {
-    if(typeof accountId!=='string'||!accountId.trim()||!view||!['object','function'].includes(typeof view)||typeof invoke!=='function')throw new TypeError('原生提交守卫参数无效');
-    if(this.pending(accountId)) {
-      const error=new Error('该账号的原生提交仍未结束，请勿重复提交或解除不确定状态');
-      error.code='NATIVE_SUBMIT_PENDING';throw error;
-    }
-    const entry={view,promise:null};this.#entries.set(accountId,entry);
-    const settled=()=>{if(this.#entries.get(accountId)===entry)this.#entries.delete(accountId);};
+  run(accountId,targetKey,view,invoke) {
+    if(typeof accountId!=='string'||!accountId.trim()||typeof targetKey!=='string'||!targetKey.trim()||!view||!['object','function'].includes(typeof view)||typeof invoke!=='function')throw new TypeError('原生提交守卫参数无效');
+    let targets=this.#entries.get(accountId);
+    if(!targets){targets=new Map();this.#entries.set(accountId,targets);}
+    const entry={view,invoke};let queue=targets.get(targetKey);
+    if(queue)return new Promise((resolve,reject)=>{Object.assign(entry,{resolve,reject});queue.push(entry);});
+    queue=[entry];targets.set(targetKey,queue);
+    return this.#start(accountId,targetKey,queue,entry);
+  }
+
+  #start(accountId,targetKey,queue,entry) {
+    const settled=()=>this.#settled(accountId,targetKey,queue,entry);
     try {
-      entry.promise=Promise.resolve(invoke());
+      const promise=Promise.resolve(entry.invoke());
       // Both handlers consume only the bookkeeping branch; callers retain the
       // original promise, including its rejection and complete native result.
-      entry.promise.then(settled,settled);
-      return entry.promise;
+      promise.then(settled,settled);
+      return promise;
     }catch(error){settled();throw error;}
   }
 
+  #settled(accountId,targetKey,queue,entry) {
+    const targets=this.#entries.get(accountId);
+    if(targets?.get(targetKey)!==queue||queue[0]!==entry)return;
+    queue.shift();
+    if(!queue.length){targets.delete(targetKey);if(!targets.size)this.#entries.delete(accountId);return;}
+    const next=queue[0];
+    try{next.resolve(this.#start(accountId,targetKey,queue,next));}catch(error){next.reject(error);}
+  }
+
   // Only definitive destruction of this exact view permits an early release.
-  // A late result from it must not clear a new view's entry for the same account.
+  // Reject its unstarted work before allowing another view to acquire a turn.
+  // A late result must not clear a new view's entry for the same target.
   releaseView(accountId,view) {
-    const entry=this.#entries.get(accountId);
-    if(!entry||entry.view!==view)return false;
-    this.#entries.delete(accountId);return true;
+    const targets=this.#entries.get(accountId);if(!targets)return false;
+    let released=false;
+    for(const [targetKey,queue]of [...targets]){
+      for(let index=queue.length-1;index>0;index--)if(queue[index].view===view){
+        const [entry]=queue.splice(index,1),error=new Error('原提交页面已关闭，未开始的提交已取消');
+        error.code='NATIVE_SUBMIT_VIEW_DESTROYED';entry.reject(error);released=true;
+      }
+      if(queue[0]?.view===view){released=true;this.#settled(accountId,targetKey,queue,queue[0]);}
+    }
+    return released;
   }
 }
 

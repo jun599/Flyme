@@ -3,7 +3,7 @@
 // phone identity must never create multiple submissions. This does not resolve
 // phone numbers to LIDs or create chats; submit still requires a known model.
 function normalizeMessageTargets({platform,targets}={}) {
-  if(!['whatsapp','telegram-k'].includes(platform)||!Array.isArray(targets)||targets.length>10000)throw new Error('发送平台或对象列表无效');
+  if(!['whatsapp','telegram-k','telegram-z'].includes(platform)||!Array.isArray(targets)||targets.length>10000)throw new Error('发送平台或对象列表无效');
   const normalized=[],seen=new Set();
   for(const target of targets){
     const raw=typeof target==='string'?target:target?.uid;
@@ -90,9 +90,10 @@ async function runMessagePlatform(input) {
         }catch{return {ready:false,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};}
       }
       if(['prepare','resolve-targets'].includes(input.action)){
-        if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId)||state.operations.has(input.operationId)||state.operations.size>=20)return blocked('invalid-operation');
+        if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId)||state.operations.has(input.operationId))return blocked('invalid-operation');
+        if(input.action==='prepare'&&[...state.operations.values()].filter(value=>!value.resolveOnly).length>=20)return blocked('native-operation-capacity');
         if(input.action==='prepare'&&(typeof input.text!=='string'||input.text.length>20000||!Array.isArray(input.mediaList)||input.mediaList.length>50||input.mediaList.length&&!['broadcast','cron'].includes(input.kind)||!input.mediaList.length&&!input.text.trim()))return blocked('invalid-message');
-        operation={cancelled:false,called:false,startedAt:Date.now()};state.operations.set(input.operationId,operation);
+        operation={cancelled:false,called:false,resolveOnly:input.action==='resolve-targets',startedAt:Date.now()};state.operations.set(input.operationId,operation);
       }
       // Worker identity verifies that the visible self peer belongs to this
       // actual account slot; it is never inferred from a phone or URL query.
@@ -178,7 +179,7 @@ async function runMessagePlatform(input) {
       if(!input.mediaList.length&&dice?.includes(input.text.trim()))return blocked('native-text-kind-unconfirmed');
       Object.assign(operation,{prepared:true,preparedAt:Date.now(),epoch,ownerId,accountNumber,mirrors,peers,messages,self,uid,peer:target.peer,inputPeer:target.inputPeer,mediaList:input.mediaList,kind:input.kind,text:input.text,current,manager,options:{peerId:Number(uid),updateStickersetOrder:false,text:input.text,entities:[],webPage:null,webPageOptions:{},clearDraft:false,forceOrdinary:true}});
       keepOperation=true;
-      return {ready:true,prepared:true,ownerId,operationId:input.operationId,submitted:false};
+      return {ready:true,prepared:true,ownerId,sessionId,operationId:input.operationId,submitted:false,targetUid:'menu_'+uid};
     }catch(error){const code=error?.nativeCode;return blocked(operation?.cancelled?'cancelled-before-submit':['invalid-target','invalid-target-reference','target-reference-changed','target-not-in-confirmed-collection','native-target-binding-unavailable','target-send-forbidden','target-requires-payment','target-contact-restricted','native-contact-requirement-unconfirmed','cancelled-before-submit','login-session-changed'].includes(code)?code:'native-contract-unavailable');}
     finally{if(operation&&!keepOperation&&state?.operations.get(input.operationId)===operation)state.operations.delete(input.operationId);}
   }
@@ -204,7 +205,9 @@ async function runMessagePlatform(input) {
     if(socket&&typeof read(socket,'on')==='function'&&typeof read(socket,'off')==='function'){
       if(!state||state.loader!==loader||state.collection!==collection||state.socket!==socket){
         if(state)for(const [event,listener]of state.listeners)Reflect.apply(read(state.socket,'off'),state.socket,[event,listener]);
-        state={loader,collection,socket,serial:(state?.serial??0)+1,epoch:0,operations:new Map(),listeners:[]};
+        // Same-page native module replacement invalidates prepared work, but
+        // cannot settle an already invoked sender. Retain only its drain handles.
+        state={loader,collection,socket,serial:(state?.serial??0)+1,epoch:0,operations:new Map(),nativeMediaOperations:state?.nativeMediaOperations??new Map(),listeners:[]};
         for(const event of ['change:state','change:hasSynced']){const listener=()=>{state.epoch++;};Reflect.apply(read(socket,'on'),socket,[event,listener]);state.listeners.push([event,listener]);}
         Object.defineProperty(window,SLOT,{value:state,writable:true,configurable:true});
       }
@@ -271,10 +274,11 @@ async function runMessagePlatform(input) {
       catch{return{ready:true,ownerId,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};}
     }
     if(!['prepare','resolve-targets'].includes(input.action))return blocked('invalid-action');
-    for(const [id,value]of state.operations)if(!value.called&&Date.now()-value.startedAt>120000)state.operations.delete(id);
-    if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId)||state.operations.has(input.operationId)||state.operations.size>=20)return blocked('invalid-operation');
+    for(const [id,value]of state.operations)if(!value.called&&!value.mediaActive&&Date.now()-value.startedAt>120000)state.operations.delete(id);
+    if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId)||state.operations.has(input.operationId)||state.nativeMediaOperations.has(input.operationId))return blocked('invalid-operation');
+    if(input.action==='prepare'&&[...state.operations.values()].filter(value=>!value.resolveOnly).length>=20)return blocked('native-operation-capacity');
     if(input.action==='prepare'&&(typeof input.text!=='string'||input.text.length>20000||!Array.isArray(input.mediaList)||input.mediaList.length>50||input.mediaList.length&&!['broadcast','cron'].includes(input.kind)||!input.mediaList.length&&!input.text.trim()))return blocked('invalid-message');
-    operation={cancelled:false,called:false,startedAt:Date.now()};state.operations.set(input.operationId,operation);
+    operation={cancelled:false,called:false,resolveOnly:input.action==='resolve-targets',startedAt:Date.now()};state.operations.set(input.operationId,operation);
     const fail=code=>{const error=new Error();error.nativeCode=code;throw error;};
     const normalize=raw=>{if(typeof raw!=='string'||raw.length>200||/[\0-\x1f]/.test(raw))fail('invalid-target');let uid=raw.trim();if(uid.startsWith('menu_'))uid=uid.slice(5);if(!uid.includes('@')){if(!/^[+\d\s().-]{1,100}$/.test(uid))fail('invalid-target');uid=uid.replace(/\D/g,'')+'@c.us';}else uid=uid.replace(/@s\.whatsapp\.net$/,'@c.us');if(!/^\d{1,100}@(c\.us|lid)$/.test(uid)&&!/^\d{1,100}(?:-\d{1,100})?@g\.us$/.test(uid))fail('invalid-target');return uid;};
     const resolve=async(raw,referencePhone,canonicalize=false)=>{

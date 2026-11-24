@@ -34,7 +34,7 @@ function harness(t){
   // Cleanup belongs to the production durable-state observer. The IPC action
   // must not be the fixture's only cleanup path after removing a task.
   const callback=source.match(/onStateChange:(manager=>\{[^\n]+\})\}\);/);assert.ok(callback,'Production lazy-state job observer must be present');
-  jobs.onStateChange=vm.runInNewContext('('+callback[1]+')',{messageJobCount:jobs.state.jobs.length,quitting:false,mediaTransferTurns:new Map(),messageJobProgress:progress,messageJobMetrics:{setActive(){}},mediaLocalSync:null,retainTaskMediaCaches(){},taskMediaBridge:bridge});
+  jobs.onStateChange=vm.runInNewContext('('+callback[1]+')',{messageJobCount:jobs.state.jobs.length,quitting:false,messageJobProgress:progress,messageJobMetrics:{setActive(){}},mediaLocalSync:null,retainTaskMediaCaches(){},taskMediaBridge:bridge});
   const messagePlatform=async(id,action,input={})=>{
     requests.push({id,action,input:structuredClone(input)});const binding=structuredClone(bindings.get(id));let value;
     if(action==='binding')value=binding;
@@ -143,9 +143,9 @@ test('复制等待目标核对时源任务删除或改空附件，拒绝复制�
 
 test('生产任务observer只在引用任务数量减少时回收资产，成员进度更新不扫描整库',()=>{
   const callback=source.match(/onStateChange:(manager=>\{[^\n]+\})\}\);/);assert.ok(callback,'Production lazy-state job observer must be present');
-  const calls=[],scope={messageJobCount:0,quitting:false,mediaTransferTurns:new Map(),messageJobProgress:{publish:()=>calls.push(['progress'])},messageJobMetrics:{setActive:value=>calls.push(['active',value])},retainTaskMediaCaches:manager=>calls.push(['retain',manager.state.jobs.length]),mediaLocalSync:{start:snapshot=>calls.push(['sync',snapshot.jobs.length])},taskMediaBridge:{collect:()=>calls.push(['gc'])}};
+  const calls=[],scope={messageJobCount:0,quitting:false,messageJobProgress:{publish:()=>calls.push(['progress'])},messageJobMetrics:{setActive:value=>calls.push(['active',value])},retainTaskMediaCaches:manager=>calls.push(['retain',manager.state.jobs.length]),mediaLocalSync:{start:snapshot=>calls.push(['sync',snapshot.jobs.length])},taskMediaBridge:{collect:()=>calls.push(['gc'])}};
   const observe=vm.runInNewContext('('+callback[1]+')',scope);
-  const manager=jobs=>({state:{jobs},active:new Map(),snapshot:()=>assert.fail('Observer must not clone the task state')});
+  const manager=jobs=>({state:{jobs},active:new Map(),lateExecutions:new Map(),snapshot:()=>assert.fail('Observer must not clone the task state')});
   observe(manager([{},{}]));observe(manager([{},{}]));assert.equal(calls.filter(call=>call[0]==='gc').length,0);
   observe(manager([{}]));assert.equal(calls.filter(call=>call[0]==='gc').length,1);
   observe(manager([]));assert.equal(calls.filter(call=>call[0]==='gc').length,2);assert.equal(calls.filter(call=>call[0]==='progress').length,4);assert.equal(calls.filter(call=>call[0]==='retain').length,4);

@@ -60,3 +60,42 @@ test('可见摘要保留PN/LID最新资料规则但不读取跟进records，完�
   finally{entries.forEach((entry,index)=>Object.defineProperty(entry,'records',{configurable:true,writable:true,value:records[index]}));}
   assert.deepEqual(store.read({...scope,aliases}).records,full.records);assert.deepEqual(full.records.map(row=>row.followText),['号码跟进','LID跟进']);assert.equal(fs.readFileSync(file,'utf8'),before);
 });
+
+test('300行可见摘要每批至多枚举一次owner别名，读取不写盘',t=>{
+  const {file,store,scope}=setup(t),contacts={},aliases={},ids=[];
+  for(let index=0;index<1000;index++){
+    const id=String(50000+index)+'@c.us';ids.push(id);
+    contacts[id]={info:{nickName:'联系人'+index,remarks:'备注'+index},records:[],createTime:1,updateTime:1};aliases[id]=id;
+  }
+  let enumerations=0;
+  store.state.owners[scope.ownerId]={contacts,aliases:new Proxy(aliases,{ownKeys(target){enumerations++;return Reflect.ownKeys(target);}}),tags:[]};
+  const selected=ids.slice(0,300),result=store.list(scope,selected);
+  assert.deepEqual(Object.keys(result),selected);assert.equal(result[selected[299]].remarks,'备注299');
+  assert.ok(enumerations<=1,'一次可见列表读取不应为每一行重复枚举整个owner的别名：实际'+enumerations+'次');
+  enumerations=0;assert.deepEqual(store.list(scope,[]),{});assert.equal(enumerations,0,'空列表不应遍历已有联系人资料');
+  assert.equal(fs.existsSync(file),false);
+});
+
+test('批量别名合并保持单遍链顺序、同时间戳优先级、owner隔离及保存后最新值',t=>{
+  const {file,scope}=setup(t),ownerId=scope.ownerId;
+  const [a,b,c,d,phone,lid]=['100@c.us','101@c.us','102@c.us','103@c.us','104@c.us','105@lid'];
+  const entry=(remarks,time)=>({info:{nickName:remarks,remarks,sex:0,national:'',mail:'',label:''},records:[],createTime:1,updateTime:time});
+  for(const reverseOrder of [true,false]){
+    const contacts={[a]:entry('A',10),[b]:entry('B',20),[c]:entry('C',30),[d]:entry('D',40),[phone]:entry('phone-tie',50),[lid]:entry('lid-tie',50)};
+    const aliases=Object.fromEntries([...(reverseOrder?[[d,c],[c,b]]:[[c,b],[d,c]]),[a,b],[b,b],[lid,phone],[phone,phone]]);
+    fs.writeFileSync(file,JSON.stringify({version:1,owners:{[ownerId]:{contacts,aliases,tags:[]},'10002@c.us':{contacts:{[a]:entry('other-owner',90)},aliases:{[a]:a},tags:[]}}}));
+    const store=new ContactStore(file,{now:()=>100}),peerIds=[a,b,c,d,phone,lid,'999@c.us'],visibleAliases={[lid]:[lid,phone]};
+    const before=fs.readFileSync(file,'utf8'),result=store.list(scope,peerIds,visibleAliases);
+    assert.deepEqual(Object.fromEntries(Object.entries(result).map(([id,value])=>[id,value.remarks])),{
+      [a]:reverseOrder?'C':'D',[b]:reverseOrder?'C':'D',[c]:'D',[d]:'D',[phone]:'phone-tie',[lid]:'lid-tie','999@c.us':''
+    });
+    for(const peerId of peerIds){const full=store.read({...scope,peerId,aliases:visibleAliases[peerId]});assert.deepEqual(result[peerId],{nickName:full.info.nickName,remarks:full.info.remarks});}
+    assert.equal(store.list({...scope,ownerId:'10002@c.us'},[a])[a].remarks,'other-owner');
+    assert.equal(store.list({...scope,ownerId:'10003@c.us'},[a])[a].remarks,'');
+    assert.equal(fs.readFileSync(file,'utf8'),before);
+    store.saveField({...scope,peerId:lid,aliases:[lid,phone]},'remarks','saved-latest');
+    assert.equal(store.list(scope,[phone,lid])[phone].remarks,'saved-latest');
+    assert.equal(store.list(scope,[phone,lid])[lid].remarks,'saved-latest');
+    assert.equal(new ContactStore(file).list(scope,[phone,lid])[lid].remarks,'saved-latest');
+  }
+});

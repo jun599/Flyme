@@ -39,9 +39,9 @@ test('Telegram arrival reader缺失只在complete后15秒确认不可用，安�
   const window={},document={readyState:'loading'},context=vm.createContext({window,document,performance:{now:()=>now,getEntriesByType:type=>{assert.equal(type,'navigation');return[{domComplete}];}}});
   vm.runInContext(source.slice(start,finish),context);
   const read=()=>JSON.parse(JSON.stringify(vm.runInContext("readTelegramArrivalsInMainWorld('telegram-k',true)",context)));
-  assert.deepEqual(read(),{state:'waiting',reason:'reader-loading',sequence:0,audibleSequence:0});
+  assert.deepEqual(read(),{state:'waiting',reason:'reader-loading',revision:0});
   document.readyState='complete';now=15999;assert.equal(read().state,'waiting');
-  now=16000;assert.deepEqual(read(),{state:'unavailable',reason:'reader-unavailable',sequence:0,audibleSequence:0});assert.equal(read().reason,'reader-unavailable');
-  now=1001;Object.defineProperty(window,Symbol.for('flyme.telegram.context.v1'),{value:{arrivals(platform,enabled){assert.equal(platform,'telegram-k');assert.equal(enabled,true);return{state:'ready',sequence:7,audibleSequence:3};}}});
-  assert.deepEqual(read(),{state:'ready',sequence:7,audibleSequence:3},'a reader installed inside the grace interval is used immediately');
+  now=16000;assert.deepEqual(read(),{state:'unavailable',reason:'reader-unavailable',revision:0});assert.equal(read().reason,'reader-unavailable');
+  now=1001;Object.defineProperty(window,Symbol.for('flyme.telegram.context.v1'),{value:{arrivals(platform,enabled){assert.equal(platform,'telegram-k');assert.equal(enabled,true);return{state:'ready',revision:7};}}});
+  assert.deepEqual(read(),{state:'ready',revision:7},'a reader installed inside the grace interval is used immediately');
 });

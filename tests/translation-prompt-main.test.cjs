@@ -15,8 +15,8 @@ function savedSettings(h){
   const {settingsConfig,DEFAULT_SETTINGS}=require('../src/core.cjs'),store=h.scope.store;
   store.state.settings=structuredClone(DEFAULT_SETTINGS);store.state.settings.translation={...DEFAULT_SETTINGS.translation,provider:'google'};
   store.voiceService=()=>store.state.settings.voice;store.commit=value=>{store.state=value;};
-  const scope={...h.scope,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme(){},applyMessageNoticeMode(){},telegramLocalization:null,voiceBridge:null,chatBridge:{update(){}},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
-  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setMessageNotice:',start);
+  const scope={...h.scope,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme(){},telegramLocalization:null,voiceBridge:null,signalClients:null,chatBridge:{update(){}},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
+  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setLocale:',start);
   vm.runInNewContext('globalThis.save=({'+source.slice(start,end)+'}).saveSettings;',scope);return scope.save;
 }
 
@@ -30,7 +30,7 @@ test('独立Google翻译在配置保存后中止旧请求和退避，不继续�
   await new Promise(resolve=>setTimeout(resolve,1050));assert.equal(calls,1);assert.equal(h.scope.googleServiceQueries.size,0);
   save({translation:{provider:'google'}});let finish;
   h.scope.translate=(_config,input)=>new Promise(resolve=>{finish=()=>{assert.equal(input.signal.aborted,false);resolve({text:'Public current result'});};});
-  const current=h.scope.translateTool({text:'Public independent tool',from:'en',to:'zh'});h.scope.store.state.selectedId='other-account';save({messageSound:false});finish();
+  const current=h.scope.translateTool({text:'Public independent tool',from:'en',to:'zh'});h.scope.store.state.selectedId='other-account';save({spellcheck:false});finish();
   assert.equal((await current).text,'Public current result');assert.equal(h.scope.googleServiceQueries.size,0);
 });
 
@@ -136,12 +136,12 @@ test('生产语音测试读取已保存独立服务，关闭时允许显式测�
 test('生产ChatBridge文字设置不包含语音配置；仅语音改动通知独立桥，不撤销文字任务',()=>{
   const {settingsConfig,DEFAULT_SETTINGS}=require('../src/core.cjs'),h=harness();
   const line=source.split(/\r?\n/).find(value=>value.includes('chatBridge=new ChatBridge('));
-  const callbacks={...h.scope,ipcMain:{},views:new Map(),path:require('node:path'),dataDir:'public-fixture',ChatBridge:function(config){this.config=config;},accountById:()=>{},startupLocale:'zh-CN',metadataInspection:false,onNewMessage:()=>{},onNativeUnread:()=>{},actions:{},win:{isDestroyed:()=>true},reportView:()=>{}};
+  const callbacks={...h.scope,ipcMain:{},views:new Map(),path:require('node:path'),dataDir:'public-fixture',ChatBridge:function(config){this.config=config;},accountById:()=>{},startupLocale:'zh-CN',metadataInspection:false,requestNativeUnread:()=>{},onNativeUnread:()=>{},actions:{},win:{isDestroyed:()=>true},reportPlatformView:()=>{}};
   vm.runInNewContext('let chatBridge;'+line+';globalThis.callbacks=chatBridge.config;',callbacks);
   assert.equal(Object.hasOwn(callbacks.callbacks.getSettings(),'voice'),false);assert.equal(Object.hasOwn(callbacks.callbacks.getSettings(),'audioModel'),false);
   const changed=[],store={state:{settings:structuredClone(DEFAULT_SETTINGS)},voiceService(){const voice=this.state.settings.voice;return{...voice};},commit(value){this.state=value;}};
-  const actionScope={store,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme:()=>{},applyMessageNoticeMode:()=>{},telegramLocalization:null,voiceBridge:{update:()=>changed.push('voice')},chatBridge:{update:()=>changed.push('text')},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
-  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setMessageNotice:',start);
+  const actionScope={store,settingsConfig,encode:value=>value,structuredClone,applyWindowPresentation:(_settings,persist)=>persist(),updateLoginStartup:({persist})=>{persist();return{};},app:{},process:{execPath:'public-app'},loginStartupStatus:null,applyTheme:()=>{},telegramLocalization:null,voiceBridge:{update:()=>changed.push('voice')},chatBridge:{update:()=>changed.push('text')},aiRequests:new Map(),views:new Map(),sendState:()=>({})};
+  const start=source.indexOf('  saveSettings:input=>{'),end=source.indexOf('  setLocale:',start);
   vm.runInNewContext('globalThis.save=({'+source.slice(start,end)+'}).saveSettings;',actionScope);
   const before=JSON.stringify(store.state.settings.translation);actionScope.save({voice:{enabled:true,reuseTranslation:false,endpoint:'https://audio.invalid/v1',audioModel:'public-audio-model',apiKey:'public-test-key'}});
   assert.deepEqual(changed,['voice']);assert.equal(JSON.stringify(store.state.settings.translation),before);

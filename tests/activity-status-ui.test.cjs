@@ -9,20 +9,46 @@ function harness(platform='whatsapp'){
   vm.runInNewContext(section('function messageActivityNotice(','function renderSelectedAccount(')+section('function renderChatStatus(','function renderTelegramLocalization(')+section('async function handleChatEvent(','function setTranslationPanel('),scope);
   return{scope,account,node,render(){scope.renderChatActionNotice();scope.renderChatStatus();},event:event=>scope.handleChatEvent(event)};
 }
-test('Socket仍connected时两种WA均明确提示提醒检测暂停，保持聊天输入能力独立',()=>{
-  for(const platform of ['whatsapp','whatsapp-pure']){const h=harness(platform);h.render();assert.equal(h.node('#chat-action-notice').hidden,false);assert.match(h.node('#chat-action-notice').textContent,/安全上限.*刷新窗口/);assert.match(h.node('#chat-status-summary').textContent,/暂停/);assert.equal(h.node('#chat-status').dataset.activityState,'unavailable');assert.equal(h.node('#chat-status').dataset.canCompose,'true');}
+test('WA连接和未读独立，退役来信账本的旧失败不再阻塞聊天状态',()=>{
+  for(const platform of ['whatsapp','whatsapp-pure']){const h=harness(platform);h.render();assert.equal(h.node('#chat-action-notice').hidden,true);assert.doesNotMatch(h.node('#chat-status-summary').textContent,/暂停/);assert.equal(h.node('#chat-status').dataset.canCompose,'true');}
 });
-test('没有聊天上下文仍显示失败；新文档ready才清提示，不将暂停改写为无消息',()=>{
-  const h=harness();h.scope.currentView.chatStatus=null;h.render();assert.match(h.node('#chat-status').textContent,/暂停/);
-  h.scope.currentView.waActivity={state:'ready',reason:'',messagesReady:true};h.render();assert.equal(h.node('#chat-action-notice').hidden,true);assert.equal(h.node('#chat-status-summary').textContent,'待检测');
+
+test('普通发送晚到错误仅显示当前账号及会话，正文和其他错误不参与恢复',async()=>{
+  const h=harness(),scope={stage:'blocked',accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation',code:'conversation-conflict',error:'Public identity conflict'};
+  for(const extra of [{accountId:'other'},{conversationId:'other'},{conversationKey:'other'}]){await h.event({...scope,...extra});assert.equal(h.scope.blockedChatAction,null);}
+  await h.event(scope);assert.equal(h.scope.blockedChatAction.conversationId,scope.conversationId);assert.equal(h.node('#chat-action-notice').hidden,false);
+});
+
+test('同页面同会话恢复可靠身份只清身份错误，不因未读更新或其他对象误清',async()=>{
+  const identityCodes=['unidentified-conversation','conversation-conflict','conversation-unavailable','context-loading'];
+  for(const code of identityCodes){
+    const h=harness();Object.assign(h.scope.currentView,{viewId:101,navigationRevision:7,conversationType:'unknown',reason:'Public unconfirmed'});
+    await h.event({stage:'blocked',accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation',code,error:'Public identity failure'});
+    const blocked=h.scope.blockedChatAction,good={accountId:'public',viewId:101,navigationRevision:7,conversationId:'public-peer',conversationKey:'public-conversation',conversationType:'private',reason:''};
+    for(const view of [{accountId:'public',nativeUnread:{count:1}}, {...good,accountId:'other'}, {...good,viewId:102}, {...good,navigationRevision:8}, {...good,conversationId:'other'}, {...good,conversationKey:'other'}, {...good,conversationType:'unknown'}, {...good,reason:'Public conflict'}]){
+      h.scope.recoverChatIdentityNotice(view);assert.equal(h.scope.blockedChatAction,blocked);
+    }
+    h.scope.recoverChatIdentityNotice(good);assert.equal(h.scope.blockedChatAction,null);assert.equal(h.node('#chat-action-notice').hidden,true);
+  }
+  for(const code of ['chinese-prohibited','translation-unavailable','caption-native-uncertain']){
+    const h=harness();Object.assign(h.scope.currentView,{viewId:101,navigationRevision:7});
+    const scope={accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation'};
+    await h.event({...scope,stage:'blocked',code,error:'Public nonidentity failure'});const blocked=h.scope.blockedChatAction;
+    h.scope.recoverChatIdentityNotice({...scope,viewId:101,navigationRevision:7,conversationType:'private',reason:''});assert.equal(h.scope.blockedChatAction,blocked);
+  }
+});
+
+test('没有聊天上下文显示待检测，不将旧通知账本状态当作聊天错误',()=>{
+  const h=harness();h.scope.currentView.chatStatus=null;h.render();assert.match(h.node('#chat-status').textContent,/检测聊天页面/);
+  h.scope.currentView.waActivity={state:'ready',reason:''};h.render();assert.equal(h.node('#chat-action-notice').hidden,true);assert.equal(h.node('#chat-status-summary').textContent,'待检测');
 });
 
 test('TG原生提醒故障精确可见且可重新检测，不把未检查的收发翻译保证为健康',()=>{
   for(const platform of ['telegram-k','telegram-z'])for(const locale of ['zh-CN','en-US']){
     const h=harness(platform);h.scope.state.settings.locale=locale;
-    for(const reason of ['event-contract-unavailable','native-metadata-unavailable','dedup-capacity-reached','pending-capacity-reached','event-counter-overflow','origin-unconfirmed','reader-unavailable','module-not-declared','module-load-failed','context-contract-unavailable']){
+    for(const reason of ['event-contract-unavailable','native-metadata-unavailable','native-unread-unavailable','origin-unconfirmed','reader-unavailable','module-not-declared','module-load-failed','context-contract-unavailable']){
       h.scope.currentView.telegramActivity={state:reason==='native-metadata-unavailable'?'waiting':'unavailable',reason};h.render();
-      assert.equal(h.node('#chat-action-notice').hidden,false);assert.match(h.node('#chat-action-notice').textContent,locale==='en-US'?/alerts are paused.*separate status indicators/:/提醒检测已暂停.*各自状态为准/);assert.doesNotMatch(h.node('#chat-action-notice').textContent,/remain available|仍可使用/);
+      assert.equal(h.node('#chat-action-notice').hidden,false);assert.match(h.node('#chat-action-notice').textContent,locale==='en-US'?/unread synchronization is unavailable.*separate status indicators/:/未读同步暂不可用.*各自状态为准/);assert.doesNotMatch(h.node('#chat-action-notice').textContent,/remain available|仍可使用/);
       assert.equal(h.node('#telegram-arrival-recheck').hidden,false);assert.equal(h.node('#telegram-arrival-recheck').textContent,locale==='en-US'?'Check again':'重新检测');
       if(reason==='module-load-failed')assert.match(h.node('#chat-action-notice').textContent,locale==='en-US'?/cannot be retried in this document/:/本页内重试无法恢复/);
       if(reason==='module-not-declared')assert.match(h.node('#chat-action-notice').textContent,locale==='en-US'?/page version needs adapter support/:/需要适配当前网页版本/);
@@ -51,20 +77,19 @@ test('TG重新检测先确认草稿风险，仅刷新开始点击时仍被选中
   for(const platform of ['whatsapp','telegram-k']){const h=harness(platform);h.scope.confirmAction=()=>{throw Error('No prompt for healthy/unsupported account');};await h.scope.recheckTelegramActivity();h.render();assert.equal(h.node('#telegram-arrival-recheck').hidden,true);}
 });
 test('保留发送错误与只读优先级，关闭账号、其他平台或未知原因不显示伪造恢复指引',()=>{
-  const h=harness();h.scope.blockedChatAction={accountId:h.account.id,error:'Public send failure'};h.render();assert.match(h.node('#chat-action-notice').textContent,/Public send failure.*暂停/);
+  const h=harness();h.scope.blockedChatAction={accountId:h.account.id,error:'Public send failure'};h.render();assert.match(h.node('#chat-action-notice').textContent,/^Public send failure$/);
   h.scope.state.runtime.readOnlyInspection=true;h.render();assert.match(h.node('#chat-action-notice').textContent,/只读/);
   h.scope.state.runtime.readOnlyInspection=false;h.scope.blockedChatAction=null;h.account.isOff=true;h.render();assert.equal(h.node('#chat-action-notice').hidden,true);
   h.account.isOff=false;h.scope.currentView.waActivity.reason='constructor';h.render();assert.equal(h.node('#chat-action-notice').hidden,true);
   const other=harness('telegram-k');other.render();assert.equal(other.node('#chat-action-notice').hidden,true);
 });
-test('来信存储与计数失败中英文均明确暂停，不将平台输入和翻译误报为停止',()=>{
+test('退役的WA来信存储错误在中英文界面均无提示，不改变发送能力',()=>{
   for(const locale of ['zh-CN','en-US'])for(const reason of ['dedup-storage-unavailable','event-counter-overflow']){
     const h=harness();h.scope.state.settings.locale=locale;h.scope.currentView.waActivity.reason=reason;h.render();
-    assert.equal(h.node('#chat-action-notice').hidden,false);const text=h.node('#chat-action-notice').textContent;
-    assert.match(text,locale==='en-US'?/alerts are paused/:/提醒检测已暂停/);assert.match(text,locale==='en-US'?/Platform messaging and translation remain available/:/平台消息收发和翻译仍可使用/);
-    assert.equal(h.node('#chat-status').dataset.canCompose,'true');assert.equal(h.node('#chat-status').dataset.activityState,'unavailable');
+    assert.equal(h.node('#chat-action-notice').hidden,true);assert.equal(h.node('#chat-status').dataset.canCompose,'true');
   }
 });
+
 test('附言执行恢复仅清同账号同会话同阶段错误，保留其他发送错误',async()=>{
   const h=harness();h.scope.currentView.waActivity={state:'ready'};const scope={accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation',code:'caption-adapter-stage'};
   await h.event({...scope,stage:'blocked',error:'Public caption stage failure'});const blocked=h.scope.blockedChatAction;
@@ -107,9 +132,17 @@ test('生产视图回调保留同文档账号级动态错误，聊天变化/新�
     renderChanged:key=>['selected-view','selected-state'].includes(key),renderSelectedAccount:()=>h.scope.renderChatActionNotice(),setText:(node,text)=>{node.textContent=text;},cancelPendingChat:async()=>{}});
   for(const key of ['renderSidebarApps','renderAccounts','renderToolLanguages','refreshContextMenu'])h.scope[key]=noop;
   h.scope.state.accounts=[h.account,other];h.scope.state.platforms=[];h.scope.currentView.waActivity={state:'ready'};h.scope.currentView.viewId='public-document-1';h.scope.currentView.navigationRevision=1;
-  vm.runInNewContext(section('function selectedAccount()','function getPlatform(')+section('function updateState(','function renderSidebarApps('),h.scope);
+  vm.runInNewContext(section('function selectedAccount()','function usesNativeWindow(')+section('function displayUnreadCount(','function renderSidebarApps('),h.scope);
   let onView;h.scope.window={free:{onView:callback=>{onView=callback;}}};
   vm.runInNewContext(section('    window.free.onView(view => {',"\n    updateState(await invoke('getState'))"),h.scope);
+  await h.event({stage:'blocked',accountId:'public',conversationId:'public-peer',conversationKey:'public-conversation',code:'context-loading',error:'公开会话配置待就绪'});
+  const identityError=h.scope.blockedChatAction,changed=h.scope.renderChanged;
+  h.scope.renderChanged=()=>false;
+  onView({accountId:other.id,viewId:'public-document-1',navigationRevision:1,conversationId:'public-peer',conversationKey:'public-conversation',conversationType:'private',reason:''});
+  assert.equal(h.scope.blockedChatAction,identityError);
+  onView({accountId:'public',viewId:'public-document-1',navigationRevision:1,conversationId:'public-peer',conversationKey:'public-conversation',conversationType:'private',reason:''});
+  assert.equal(h.scope.blockedChatAction,null);assert.equal(h.node('#chat-action-notice').hidden,true,'即便界面快照去重，恢复事件也立即清除旧横条');
+  h.scope.renderChanged=changed;
   await h.event({stage:'status-blocked',accountId:'public',code:'chinese-prohibited',error:'公开动态被禁止中文拦截'});
   const statusError=h.scope.blockedChatAction;
   onView({accountId:'public',conversationKey:'public-restored-chat'});

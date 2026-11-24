@@ -1,5 +1,44 @@
 # 本地复现 IPC 契约
 
+## 网页账号资料与刷新回执
+
+WhatsApp 普通版、纯净版和 Telegram A/K 首次确认本地账号已登录后，Flyme 在账号配置和 Chromium 分区内登记同一随机标记。该标记仅由宿主管理，桌面公开配置和聊天网页均不接收。再次创建会话前先核对标记；原目录缺失、无法读取或标记不匹配时，打开操作报错。保留的环境模板按目标账号重新绑定标记。Signal 使用独立子客户端和资料目录。
+
+账号菜单的 `navigate({command:'reload',accountId})`、聊天网页右键刷新和 `accountAction({command:'reloadAll',platform})` 共用网页恢复流程。批量命令返回更新后的状态及 `refreshed`、`failures`，只处理开始时已经打开的窗口。网页刷新的成功回执说明新文档已就绪并回应探测。平台登录状态单独判定。
+
+WhatsApp 的 `free:chat:page-state` 在初次看到二维码时上报 `pairing-observed`；页面加载完成后连续观察到二维码才上报 `login-required`。原生连接报告和二维码冲突时，账号状态为 `confirming-login`。原生明确解除配对时提示登录。
+
+## 2026-11-17：Signal 独立子客户端（源码，未打包）
+
+平台目录以 `kind: "native"` 区分 Signal；它不创建 `WebContentsView` 或网页 session。运行时缺失或构建校验不符时保留已有账号配置，平台显示不可用原因。账号创建和编辑不接受网页 URL、UA 或启用的代理配置。
+
+继续复用可信桌面的账号、设置、翻译策略和窗口动作。`free:view` 的原生快照包含 `kind: "native"`、启动代次字符串 `viewId`、原生会话 ID/标题/类型和由代次与会话 ID 组成的 `conversationKey`。`signal.linked` 仅表示已关联，`connected` 保持未知；不冒充已验证的 Signal 服务器连接。同一快照去重，重新选中时发送最新身份，避免布局回调循环触发状态事件。
+
+`showView` 和宿主窗口状态驱动原生窗口显隐、尺寸。当前显示 Signal 时，账号/分组右键使用 Electron 原生菜单，开关菜单不隐藏子窗口、不截图；选择修改或确认动作后才沿用宿主模态的隐藏与恢复保护。原生账号的 `navigate` 仅支持重启客户端，拒绝网页前进后退、URL 跳转和缩放。关闭等待子进程实际退出；关闭失败不提交账号已关闭状态，删除配置也不删除 Signal 资料目录。退出宿主时先完成全部受管进程与窗口组件清理。
+
+`popupNativeContextMenu({kind,id,platform,selectedId,serial,x,y,items})` 和 `closeNativeContextMenu({serial})` 复用受限 preload 的 `free:invoke`，仍校验可信桌面主 frame 与只读模式。原生菜单只接受固定账号/分组动作、文字标签、启用状态及分组值，不接受 Electron role、快捷键或任意回调。菜单创建和选择时复核当前 Signal 背景、选中账号及目标存在；只在菜单已关闭后返回选择，Esc/点外返回 `null`。renderer 再验证账号/选中态及分组，然后执行现有动作；WA/TG 背景继续原 HTML 菜单与网页预览路径。
+
+Signal 自有主进程使用独立的认证 loopback WebSocket 协议。账号资料路径、凭据隔离、翻译请求、发送确认与生命周期细节见 [Signal 桥协议](signal-bridge.md)。该通道没有扩展聊天网页可调用的桌面 IPC 权限；实际检查结果单独记录，不能用模块 fixture 替代真实 Signal 验收。
+
+## 2026-11-16：取消导航后的桥接恢复（六项审计修复，未打包）
+
+主 frame 开始跨文档导航时继续立即撤销聊天、联系人及辅助桥的旧授权；只有停止加载、原 frame 仍存活且没有新文档提交时，宿主发送 `free:chat:resume` / `free:contacts:resume`，内容为旧 `pageToken` 与本次随机 `challenge`。客体轮换 token，通过原 `ready` 附加 `resumeChallenge` 重新握手并上报当前会话；宿主核对当前 record/frame 和最新 challenge，拒绝旧 token、重复及迟到握手。连续取消时客体只记住最后一次恢复的源 token，以接续宿主尚未确认的握手，不恢复旧授权。`did-navigate` 提交新文档后走正常新页面握手。
+
+恢复使旧翻译、旧发送确认和旧在途结果失效，保留编辑中的原文；不自动发送或重新提交。联系人旧异步回包还需通过 token 校验才能更新界面。Activity、Voice 与 Telegram 本地化桥继续各自的账号、来源、frame/导航和会话校验。语音同文档恢复暂停旧任务，保留已有译文、历史边界和已处理记录；仅在恢复后的相同会话/策略配置及新 nonce 就绪后继续，变更会话或策略仍撤销旧语音作用域。主进程先发送聊天恢复通知，再发辅助桥新 nonce，避免语音等待一个不会再来的挑战。
+
+没有新增网页可调用的桌面通用接口，也没有开放系统或真实账号数据权限。证据见 [六项审计及修复报告](full-code-audit-0.1.46-20261116.md)。
+
+
+## 2026-11-16：轻量未读与平台提醒（源码，未打包）
+
+宿主重复提示音、系统通知及其配置入口已移除。旧配置的 messageSound/messageNotice 不再生效；不修改平台的通知设置或 Windows 设置。原生平台 notifications 仍按账号、来源、主 frame、导航代次和明确会话授权校验，不再受旧宿主通知开关阻止。平台没有获得授权或被系统禁用时，不承诺能够弹窗。
+
+宿主只显示平台 nativeUnread，ready 的 0 是确认已读，waiting/unavailable 显示待同步“?”。不累计本地新消息替代平台计数，不因标签选中/窗口聚焦而清除平台未读。账号与平台聚合分别维护，未知账号不伪装为零。
+
+账号菜单调用已有 `captureView` 仅用于保留正常网页背景；捕获及解码合计最多等待 350ms，失败或超时显示无网页预览的菜单，并明确提示预览不可用。恢复菜单不先等待网页激活；图片晚到、菜单取消或换账号不得更新旧画面。`captureView` 本身的账号、view、导航、可见性与尺寸校验保持原契约。
+
+`showView` 在菜单覆盖时增加 `menuAccountId`，主进程必须匹配当前选中账号才隐藏客体。正常背景图仍提供既有完整 `frameScope` 并校验 viewId、URL、导航代次；无图时也保留账号归属。刷新、关闭等菜单命令继续使用原来的账号及视图校验，没有向聊天网页增加桌面能力。
+
 ## 2026-11-15：官方账号默认麦克风（源码，未打包）
 
 WhatsApp 普通/纯净版的 `https://web.whatsapp.com` 和 Telegram K/Z 的 `https://web.telegram.org` 默认允许顶层账号网页申请音频，不再要求逐账号或每次启动确认。默认能力绑定账号平台及官网来源，不自动扩大到镜头、通知、子 frame 或其他网页。权限可用不启动录音，设备实际可用性仍由平台录音/通话结果及 Windows 权限决定。
@@ -35,15 +74,13 @@ WhatsApp 普通/纯净版的 `https://web.whatsapp.com` 和 Telegram K/Z 的 `ht
 ## 0.1.18 修正的边界
 
 - 桌面当前对象以最新顶层 context 为准；guest ready/context 清除旧 chatStatus，后续 status 必须匹配当前 id/key/type。对象配置不再回退旧 status。所有异步原生回填在实际 beforeinput 写入前重核目标、编辑器、草稿、代次和选区；用户已经输入或切换则阻止该次写入，保留失败。
-- WA 原生到达事件与可靠 DOM 来信共用同一页的摘要账本和既有 admissions 队列。值 1 为初始化基线、2 为原生路径占有、3 为 DOM 路径占有；事务提交后才计数，两种到达占有互斥。DOM 可补认已有基线，正常原生检测有效时不抢新身份，保留原生静音/归档筛选。可信 preload 之间通过同一 isolated world 的固定私有回调传递完整原生键、来源和类型；不向宿主累计 events IPC 新增消息正文或逐条 ID。旧 WA DOM new-message 直接通道不再创建提醒。故障快照仍包含已接受的累计事件，避免成功事件因后续读取失败被清空。
 - TG 复用现有 metadata reader，读取当前 peer 的原生 ID/方向/时间和初始化缓存边界，不新增服务、网络请求或原生订阅。展示翻译按原生时间相对于脚本本地零点分类，独立于到达提醒边界；缺原生时间留手动入口。没有可靠原生边界且同秒到达时，保守不补自有提醒，不能声称所有首条提醒都已验证。
 - 备注 input/change 及异步成功回包先同步重扫并核对 owner、绑定、原生名称、anchor/wrapper；原站行复用后旧闭包失效。控件仍旁挂，不移动 React 管理的原生标题。
-- 可信桌面新增 setMessageNotice({messageNotice})，只接受 off/always/background 一个字段，成功持久化后立即返回新状态；其他未保存设置保持草稿。完整 saveSettings 仍支持通知设置。关闭或相应前台条件会 close 本程序仍持有的 Notification，旧对象的迟到事件不能清掉新对象引用。off 同时拒绝后续网页 notifications 权限检查/申请，授权对话框回包前再核一次；不承诺追溯清空操作系统或网页已释放的历史通知。
 - 任务附件新导入只接已实现发送格式：PNG/JPEG/GIF/WebP、MP4/MOV/WebM。旧格式元数据和文件不删除，可查看/移除/替换，启动/恢复前明确阻断。TG K 回执始终接受原 owner；额外仅有明确匿名管理员群元数据时允许作者省略或等于目标群，仍核对 randomId、目标、消息/媒体、out、登录和当前对象。
 
 以上为源码合同，不替代真实平台验收。续测已更新 IDB get/put、缓存 JSON worker、延后结算及相关旧替身，并按当前合同运行回归；具体范围见 [本次回执](../output/test-018-20261102/results.json)，没有沿用旧版通过数量。
 
-来信计数、原生未读及前台清零沿已有 free:view 的 observedNewMessages/nativeUnread/accountState 字段更新；桌面在处理后台账号早退前更新自身 runtime 计数映射。不为这些事件另发完整 free:state，getState 和配置动作仍返回完整状态。WA DOM 候选只入现有队列，累计事件由固定 200ms 轮询发送。翻译结算归入既有 60ms scan，同一无 await 扫描内共享新鲜 metadata 快照，发送与回填门控不使用跨事件快照。
+来信计数、原生未读及前台清零沿已有 free:view 的 observedNewMessages/nativeUnread/accountState 字段更新；桌面在处理后台账号早退前更新自身 runtime 计数映射。不为这些事件另发完整 free:state，getState 和配置动作仍返回完整状态。WA DOM 候选只入现有队列，累计事件保留 200ms 交付节拍；无数据的 DOM 唤醒只标记待读，身份与计数仍从主世界读取并按原协议校验，空闲跨世界读取降为每秒审计。原生模块/连接健康检查仍为 200ms。翻译结算归入既有 60ms scan，同一无 await 扫描内共享新鲜 metadata 快照；发送与回填门控每次读取新鲜会话身份，不使用跨事件快照，也不为身份核对重复枚举历史消息。
 
 异步译文缓存使用现有 AtomicWriter.replaceJSON，由 worker 按相同 2 空格 JSON 格式编码并校验 64MiB；普通导航 replace(text) 不变。缓存串行队列只在写盘 ACK 成功后发布内存，错误及未知结果照常向上传播；clear/flush/close 不跨过未完成任务。postMessage 仍有主线程结构克隆成本，不能称全部缓存工作已移出主线程。
 
@@ -68,7 +105,7 @@ WhatsApp 普通/纯净版的 `https://web.whatsapp.com` 和 Telegram K/Z 的 `ht
 - scenePosition：`{[platformId]:{sceneLeft,sceneBottom}}`，保留既有每平台位置数据，默认空对象，不是每账号或每联系人设置。用户已明确取消独立悬浮情感条；当前guest不创建浮条、不拖动或发起保存，不因移除UI清空该兼容字段。字段存在不代表当前仍有位置控件。兼容坐标只允许有限像素字符串、绝对值不超过100000，不擅自改写原保存坐标。
 - settings.translation：`{provider:'none'|'google'|'libretranslate'|'openai'|'gemini',endpoint,model,prompt,hasApiKey}`；settings.ai：`{provider?:'openai'|'gemini',endpoint,model,hasApiKey}`。`prompt`仅为翻译服务的附加指令，默认空；最多4000个JS字符串字符，拒绝非法控制字符，统一换行为LF并去首尾空白。patch省略prompt保留旧值，保存空串恢复内置默认，非法值使本次保存失败。密钥只经 `apiKey` 输入；空值同地址保留，换地址清除，`clearApiKey:true` 明确清除。公开状态省略密文，只回 hasApiKey/hasPassword，代理密码同理。
 - settings.audioModel：单独的音频转写模型字符串，默认空，不回退到settings.ai.model。语音转写复用AI服务的地址/加密密钥，模型不同；只有逐消息手动点击才调用。`tgChinese`现有独立宿主→主frame执行链，见下节；`wsArchive`仍只有布尔存储，未接入消费者，不能由字段存在推断归档提示已实现。
-- runtime：Electron/Chromium/Node、version、dataDir、logsDirectory、diagnosticLogHealthy、`readOnlyInspection`、`translationAttempts:{accountId:count}`、`newMessages:{accountId:count}`、`nativeUnread:{accountId:snapshot}`、`accountStates:{accountId:status}`及`openAccountIds`。translationAttempts只记本进程的翻译客户端调用次数，不含正文/地址/密钥，不代表HTTP重试次数或服务成功。newMessages仅为本地观察的新消息，不是官方未读；账号关闭/删除清除计数，真正展示并聚焦后清除当前观察计数，不清原生未读。renderer消费权威快照及`onView`更新，不因计数变化重建全部标签。显式调用getState时openAccountIds仅含当时仍存活、非关闭且平台未标记不可用的自有网页ID，不能用账号总列表替代。
+- runtime：Electron/Chromium/Node、version、dataDir、logsDirectory、diagnosticLogHealthy、`readOnlyInspection`、`translationAttempts:{accountId:count}`、`nativeUnread:{accountId:snapshot}`、`accountStates:{accountId:status}`及`openAccountIds`。translationAttempts只记本进程的翻译客户端调用次数，不含正文/地址/密钥，不代表HTTP重试次数或服务成功。renderer消费权威快照及`onView`更新，不因计数变化重建全部标签。显式调用getState时openAccountIds仅含当时仍存活、非关闭且平台未标记不可用的自有网页ID，不能用账号总列表替代。
 
 `accountStates`的有限状态为closed/dormant/loading/error/offline/login-required/running/connected/unknown，包含`label/tone/running/connected/source/reasonCode`。`state:'running'`表示已识别可见应用界面，文案为“网页就绪，平台连接未验证”，其`connected`为null。两种WA另可经下述独立原生Socket合同获得connected；未知原生状态明确灰色，浏览器offline/明确扫码页仍可提供负信号。正常后台浅绿、当前窗口较深，等待登录、关闭、异常或未知灰色。通用chat page-state不接受自报connected；DOM存在、文档加载及浏览器online均不能证明平台已连接。`onView`另携`waActivity/voiceStatus`有限能力快照，不含音频、正文或凭据。
 
@@ -175,7 +212,7 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 
 群策略关闭由接收桥返回既有`{code:-777,manual:'received',text:''}`停用结果，不当作HTTP/服务失败；来信、历史、缓存展示和重试都在策略门后。发送正文/媒体附言把已知群策略关闭视作发送翻译停用：无汉字或未禁止汉字时保留原文交给原站，禁止汉字时独立拦截，零翻译请求。共享prepare/confirm的身份与严格会话门不放宽。消息内语音的显示、begin/run及在途继续同样服从账号自动总闸与群门，在提取/上传前拒绝；独立翻译工具及全局固定公开样本服务测试不改。[本批行为与验证](second-batch-20261111.md)。
 
-独立Google工具及Google服务测试在`withCurrentService`登记取消控制器；保存翻译服务/去末句号配置实际变化或程序退出会中止网络/退避并清理控制器，旧结果不能回填。账号切换、同值保存、声音或AI配置变化不取消独立工具。聊天路径沿用原页面/有效配置的取消信号和消息去重；退避最多占用已有槽位1秒，不新增调度器或全局冷却策略。
+独立Google工具及Google服务测试在`withCurrentService`登记取消控制器；保存翻译服务/去末句号配置实际变化或程序退出会中止网络/退避并清理控制器，旧结果不能回填。账号切换、同值保存、界面或AI配置变化不取消独立工具。聊天路径沿用原页面/有效配置的取消信号和消息去重；退避最多占用已有槽位1秒，不新增调度器或全局冷却策略。
 - `askAI({requestId,messages:[{role:'user'|'assistant',content}]})` → `{text}`，同一时刻只允许一个普通助手请求。`onAI` 收 `{requestId,stage:'delta'|'done'|'error',delta?,text?,error?}`。`cancelAI({requestId?})` 中止 HTTP；不保存不完整回答为成功结果。
 - `getAIHistory()` → messages；`saveAIHistory({messages})` → `{ok:true}`，最多100问答项/200消息。流式成功后由可信渲染端持久化，失败/取消保留问题。
 - `fillChatDraft({accountId?,conversationKey,text})` 仅对当前账号、稳定且未变化对象执行 fill-draft，等待客体验证回执；不发送。
@@ -186,27 +223,27 @@ Signal/LINE目录项仍不可用。旧配置读盘保留记录且不改写原件
 
 准备尚未建立request时失败，另发`{stage:'blocked',accountId,code,error}`，不带正文。未知对象、输入框/按钮缺失、配置未就绪或准备失败须在当前工作区显示阻止原因，不得因没有requestId而静默丢弃。
 
-`onView` 含 `{accountId,viewId,url,navigationRevision,title,loading,error,canGoBack,canGoForward,chatStatus,waEnhancements,conversationId,conversationKey,conversationType,effectiveTranslation,observedNewMessages,nativeUnread,accountState}`；`waEnhancements` 为下述普通 WhatsApp 增强的有限状态或 null，选中文本额外含 selection。未知/未登录/不支持必须如实显示。相同普通状态去重，切回视图仍强制发送当前快照；显式selection动作不因正文相同而被去重。
+`onView` 含 `{accountId,viewId,url,navigationRevision,title,loading,error,canGoBack,canGoForward,chatStatus,waEnhancements,conversationId,conversationKey,conversationType,effectiveTranslation,nativeUnread,accountState}`；`waEnhancements` 为下述普通 WhatsApp 增强的有限状态或 null，选中文本额外含 selection。未知/未登录/不支持必须如实显示。相同普通状态去重，切回视图仍强制发送当前快照；显式selection动作不因正文相同而被去重。
 
-`onNotice`的声音事件为宿主固定`{type:'message-sound',accountId}`，不接受音频URL/路径或网页正文；无账号归属的`app-error`另见桌面操作。宿主先同步状态/计数，再依据`messageSound`及账号静音发事件；与`messageNotice`、系统通知支持与否无关。可信renderer复核账号/开关后播放固定本地`assets/message.wav`原静态提示音，播放失败明确提示。系统通知固定`silent:true`，避免同一条消息重复播放两种提示音。guest不暴露此订阅或播放桥。
+`onNotice`仅保留宿主 app-error 操作错误；不再发布 message-sound。网页不暴露此桌面订阅。
 
-两种 WhatsApp 新增只读 `free:chat:unread`：guest 主frame、精确 `https://web.whatsapp.com` 来源、当前pageToken及平台均须通过校验。payload只允许 `{pageToken,source:'whatsapp-native',state:'ready',count}`（整数0至10亿），或 `state:'unavailable',reason:<固定错误码>`，不接受正文、联系人、会话ID或“新消息”标志。独立读取当前已加载 ChatCollection 的未读字段和原列表可见性getter，过滤归档、社区及有效静音；不写原生未读。`runtime.nativeUnread` 与 `runtime.newMessages` 分开，前者ready时优先显示，选中/聚焦账号不清除；unavailable不能解释为确认零未读。首次、历史或模块重建的汇总不触发声音/系统通知；页级可靠到达另走下述ActivityBridge，不由此汇总推断。
+两种 WhatsApp 新增只读 `free:chat:unread`：guest 主frame、精确 `https://web.whatsapp.com` 来源、当前pageToken及平台均须通过校验。payload只允许 `{pageToken,source:'whatsapp-native',state:'ready',count}`（整数0至10亿），或 `state:'unavailable',reason:<固定错误码>`，不接受正文、联系人、会话ID或“新消息”标志。独立读取当前已加载 ChatCollection 的未读字段和原列表可见性getter，过滤归档、社区及有效静音；不写原生未读。`runtime.nativeUnread` 是唯一未读数值来源，ready 时显示，选中/聚焦账号不清除；unavailable不能解释为确认零未读。首次、历史或模块重建的汇总不触发声音/系统通知；页级事件仅经下述 ActivityBridge 合并提示重读，不从汇总推断精确来信。
 
 2026-11-15 调度调整：健康 WhatsApp 原生集合事件只标记变化模型，来信快速读取仍为最多每100ms一次，普通已读/归档等同步仍每1秒读取；完整核对改为每3秒，静音到期可提前。集合增删/重置、身份替换、时钟回拨及元数据异常走完整读取或明确不可用，释放旧监听器；没有事件接口时仍每1秒完整读取。没有修改原生未读值或消息到达的授权契约。
 
-内部 main→guest `free:chat:presentation({active:boolean})` 只控制普通 WhatsApp 备注/分隔线的可见界面维护。宿主依据当前挂载视图、工作区、原生弹窗与窗口显示/最小化状态发送；有效新文档ready后强制重送，切换时仅通知变化账号。该通道不向网页主世界暴露，不重发翻译配置，不暂停原生连接、来信、翻译或任务，不授予保存/发送权限。回前台重新读取联系人身份；任何备注保存仍强制核对owner、peer、revision及原生行绑定。
+内部 main→guest `free:chat:presentation({active:boolean})` 控制备注/分隔线，以及聊天辅助输入框、生成/翻译状态提示的可见界面维护。宿主依据当前挂载视图、工作区、原生弹窗与窗口显示/最小化状态发送；有效新文档ready后强制重送，切换时仅通知变化账号。该通道不向网页主世界暴露，不重发翻译配置，不暂停原生连接、来信、翻译、草稿校验或任务，不授予保存/发送权限。回前台在一次扫描中重新读取会话身份、核对待处理草稿并更新布局；任何备注保存仍强制核对owner、peer、revision及原生行绑定。
 
 Telegram K/Z 复用同一只读未读协议，source 固定为 `telegram-native`，要求账号平台与官方 `https://web.telegram.org` 来源及版本路径匹配：K 仅 `/k`，Z 仅 `/a` 或 `/z`。ready/count 范围与字段白名单不变；unavailable 原因仅 `origin-unconfirmed/module-unavailable/models-unconfirmed/inspection-paused`。导航重置保留原平台source，以失效状态清除旧ready来源。Telegram 界面说明为“Telegram 未读计数”，按平台口径展示，不混称消息条数或对话数。原生计数与当前会话及收发翻译开关独立；前台查看账号不清原生计数，初始、历史和增减同步不制造新来信、提示音或系统弹窗。
 
 内部main→guest `free:chat:refresh-unread({pageToken})`只携当前chat页token。宿主先核有效record、账号、数量及匹配平台的`source:'whatsapp-native'|'telegram-native'`，仅向该账号当前guest发送；失败记录固定诊断，不阻断原到达计数和提醒。preload拒绝旧token、额外字段、非WA/TG、已停止页面及不满足`metadataAllowed`的请求，复用固定reader在100ms快请求／1秒后备节流中重读真实聚合，再经既有`free:chat:unread`上报变化；不从arrival数量推算未读，不授予网页调用新IPC的能力。
 
-Telegram K/Z页级到达另走`free:chat:telegram-arrival`，仅允许七字段`{pageToken,configRevision,source:'telegram-native',state:'ready'|'waiting'|'unavailable',reason:<固定枚举>,sequence,audibleSequence}`。两序号为本页单调累计值，0至10亿且audible不大于总数；主进程核当前主frame、官方origin和K/Z路径、账号/view/token及配置修订，只按未消费增量交给既有提醒策略。新文档/导航重置，普通配置及聊天切换不重置；同值重传不重响。只发计数和固定状态，不发正文、联系人、peer或媒体地址。`telegramActivity:{state,reason}`随`free:view`显示实际提醒故障；初始同步、登录和模块加载等待不当作错误，提醒故障不等于消息收发或翻译停止。
+Telegram K/A（内部仍为 telegram-z）刷新提示保留 free:chat:telegram-arrival 通道，只接受 {pageToken,configRevision,source:'telegram-native',state,reason,revision}。revision 仅表明平台状态可能变化，不代表新消息数。主进程继续核验主 frame、官方来源及版本路径、当前账号/view/token/configRevision；递增版本调用 onUnreadRefresh，重复和旧版本不触发刷新。不传正文、联系人、peer 或媒体地址。telegramActivity:{state,reason} 只表达未读监听状态，不据此断言翻译/发送失败。
 
 2026-11-11：首次 reader/原生对象就绪采用文档完成后15秒的初始化宽限，就绪立即启动，不等满时限；曾 ready 后失效立即报告。新增固定原因 `reader-loading/reader-unavailable/native-initializing/module-not-declared/module-load-failed/context-contract-unavailable`，等待与已确认故障分开。Z 同文档失败的原生 ESM import 会缓存失败；不通过重复 import 或修改 URL 猜测恢复。故障提示的“重新检测”先提示保存草稿并征得刷新确认，核仍为同一选中、未关闭账号，以 `navigate(reload,requireOpen:true)` 建立新文档。恢复提示不保证其他收发/翻译模块健康。
 
-K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频道同步getter核验；Z固定监听原生`apiUpdate`中`updateMessage/isFromNew/isFull`。首次/历史/己方消息不提醒，同秒新ID可入、已观察ID不重报；原生静音及silent元数据保留。两版DOM路径不能再次制造提醒；未读聚合仍独立，不把汇总上升推断成新来信。K语音初始前沿通过已核`AppImManager.chat`原生getter及`Chat.getHistoryStorage/getHistoryMaxId`同步读取，并核普通history空间和peer/mid，不全扫共享缓存；未就绪保留未知。来源和隔离证据见[本轮报告](../output/parity-fixes-20261111/tg-implementation.md)。
+K 保留原生账号 slot/owner、自身用户和同步状态核验，监听 history_multiappend 等状态事件；A 保留当前用户、自身用户、登录/连接核验，订阅原生 action。事件只标记未读可能变化，合并读取，不进行逐条消息 ID 去重、时间摘要、提醒计数或通知静音 RPC。文字/语音上下文与任务能力仍独立；K 语音初始前沿及其 peer/mid/history 校验保留。
 
-快请求按最近一次读取至少100ms合并；普通scan及后备轮询仍按1秒节流，被节流的请求保留trailing读取。两者共享一个timer并取最早deadline，快请求可提前普通timer，连续请求不延后已排定的读取；无DOM变化的聊天也可由原生到达催促读取。timer回调重核当前状态/元数据许可，pagehide清理待读timer，重复聚合不重复IPC。100ms是读取节流间隔，不是消息到屏幕的硬时限。平台真实计数下降、清零和unavailable保持原语义，`nativeUnread`优先级不变，不叠加`newMessages`掩盖轮询等待。
+快请求按最近一次读取至少100ms合并；普通scan及后备轮询仍按1秒节流，被节流的请求保留trailing读取。两者共享一个timer并取最早deadline，快请求可提前普通timer，连续请求不延后已排定的读取；无DOM变化的聊天也可由原生到达催促读取。timer回调重核当前状态/元数据许可，pagehide清理待读timer，重复聚合不重复IPC。100ms是读取节流间隔，不是消息到屏幕的硬时限。平台真实计数下降、清零和unavailable保持原语义，`nativeUnread`优先级不变，不累计本地来信掩盖轮询等待。
 
 原版使用`!chat.archive`和`Math.abs(chat.unreadCount)||0`，静态定位为[普通版解码](../evidence/analysis/main-iTrema.decoded.js)第2351/2377行及[纯净版解码](../evidence/analysis/main-s8f3ov.decoded.js)第974/985行。真实只读检查发现52个模型中50个未读字段为number、2个为仅含字符串sentinel的普通对象，归档字段有1个undefined；旧的“所有模型必须完全初始化”校验因此使整个账号unavailable。当前兼容缺省归档及这一确证的占位形状，后者依原计数规则不贡献数值，且不调用对象转换；其他未知对象、异常或非法计数仍返回unavailable。此次真实证据只确认一个普通WhatsApp账号由[修复前不可用](../output/acceptance/whatsapp-unread-live-1793139340170.json)变为[原生计数1与顶部角标1一致](../output/acceptance/whatsapp-unread-live-1793139465399.json)，不等于其他账号、平台及新来信提示已全部验收。
 
@@ -228,7 +265,9 @@ K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频
 
 `TranslationQueue`为聊天翻译设置全局8项执行上限，其中incoming最多6项；同一账号incoming最多2项、outgoing最多1项，待执行最多256项。发送准备优先取得可用槽，队列满明确reject；正常请求排队，不再以“超过120条/分钟”制造失败。这些数字是本项目自有资源参数，未从Free逆向得出；原100ms IPC批次与并发宿主consumer的静态证据不证明原HTTP并发上限。页面、对象、相关配置变化及关闭会话取消旧任务，AbortSignal传至Google/OpenAI/Libre实际HTTP；取消立即释放逻辑槽，旧结果不能回写。仅切换后台保留incoming，失效的是旧outgoing确认；退出取消所有队列。发送失败仍保留草稿，不自动重试、重发或退回原文。定时/批量/群发使用下述独立MessageJobs调度，不属于这一普通翻译队列。
 
-成功译文仍按`from->to`语言桶保存。空prompt及非OpenAI服务使用原`translation-cache.json`；非空有效OpenAI prompt用`SHA-256("free-translation-prompt-v1\0"+prompt)`选择同schema的`translation-cache.prompt-<hash>.json`，不迁移或顺手清除旧手动缓存。同prompt正常重启复用sidecar，恢复默认重新使用旧文件；主体签名和配置修订使换prompt后的在途结果失效。来信、重译及发送/附言反向写入使用同一有效身份。清缓存枚举所有严格命名的sidecar（Windows大小写别名亦覆盖），包括本进程未加载的文件，写入前检查异常链接；无关文件保留，失败不能假报全部清空。
+成功译文按`from->to`语言桶保存。当前缓存命名空间由有效服务提示词身份及`removeEndpoint`共同生成，使用`translation-cache.prompt-<hash>.json`；旧的无格式身份缓存保留，不覆盖或混读。来信、重译及发送/附言反向写入仍由既有`cacheFor`解析，主体签名和配置修订使旧在途结果失效。清缓存枚举所有严格命名的sidecar（Windows大小写别名亦覆盖），包括重启后尚未加载的文件；写入前检查异常链接，无关文件保留，失败不能假报全部清空。
+
+Telegram K/A（内部标识`telegram-z`）展示译文使用单独的`telegram-scoped-v1`命名空间。条目键是平台、宿主账号、会话、默认/显式重译通道、服务类型/地址/模型/提示词及原文的摘要；不含密钥或临时页面/配置代次。同账号同会话有效设置不变时，切换聊天、消息重挂或重新打开可读取已有成功译文，不再因历史规则重新请求。开关、群权限、当前页面和会话校验仍先于缓存读取；手动刷新仍重新请求，默认翻译与显式改用AI/Google不混用。旧TG无范围条目无法可靠确定账号/会话/服务，不自动认领；正常翻译一次后按新身份保存。WhatsApp普通/纯净版和发送/附言的既有缓存身份不变，不为每个TG群创建单独缓存文件。
 
 发送准备成功时，先写“发送译文→原输入”的反向语言桶，再进入确认/提交阶段，因此缓存存在不证明消息已发送。清缓存代次同时约束来信、发送及附言的在途写入。缓存文件只保存语言、文本及译文，不另设服务凭据或prompt字段。`new-message`的本地观察计数只统计对方消息；现代WA的新来信基线与按时间判定历史是两项独立规则。
 
@@ -244,15 +283,15 @@ K固定监听`history_multiappend`并以本地worker的owner/slot、初始及频
 
 两种只读启动还跳过环境pending处理；如存在未完成环境journal则拒绝本次只读启动，不能为了检查未读而自动恢复/替换目录。MessageJobs以readOnly加载，仅校验读取，不执行重启恢复写入或启动调度，commit/mutate/tick禁用；因此只读/元数据检查不改任务文件、环境模板或pending状态。退出清理不把这些只读加载项变成写操作。
 
-command仅固定动作：fill-draft/fill-smart-reply/get-context/get-diagnostics/clear-translations/show-translations/hide-translations，以及受draftId约束的stage/fill/send/cancel。`get-context`必须同key/编辑器/页面代次，回执`{messages:[{sender:'self'|'other',text}],scope,scopeReason}`，最多10条完整消息，最终X/Y标记及换行文本合计不超过30000个UTF-16码元；incoming-only不得混入self。通用读取没有消息时成功返回空列表，由主进程提示无上下文。WA/TG K/Z/demo提供可识别双向；TG K/Z 逐消息入口按原生元数据读取双方上下文，并以点击的消息为终点，不读其后消息。custom旧宿主入口只承诺来信。Google三项、LINE Business、Zoom为已确认静态合同的有界适配，可靠方向/消息标识不足时仍须暂停相应能力，不据此宣称真实站点已支持；其余Meta/TikTok/Teams/Max等没有聊天适配。读取本身无API请求。
+command仅固定动作：fill-draft/fill-smart-reply/get-context/get-diagnostics/clear-translations/show-translations/hide-translations，以及受draftId约束的stage/fill/send/cancel。`get-context`必须同key/编辑器/页面代次，回执`{messages:[{sender:'self'|'other',text}],scope,scopeReason}`，最多10条完整消息，最终X/Y标记及换行文本合计不超过30000个UTF-16码元；incoming-only不得混入self。通用读取没有消息时成功返回空列表，由主进程提示无上下文。WA/TG K/Z/demo提供可识别双向；TG K/A（原 Z）逐消息入口按原生元数据读取当前已加载的最新双方原文；点击的消息只用于校验请求来源，不作为历史终点。custom旧宿主入口只承诺来信。Google三项、LINE Business、Zoom为已确认静态合同的有界适配，可靠方向/消息标识不足时仍须暂停相应能力，不据此宣称真实站点已支持；其余Meta/TikTok/Teams/Max等没有聊天适配。读取本身无API请求。
 
 页面级动作 `clear-translations/show-translations/hide-translations/get-diagnostics` 绑定账号 WebContents、主 frame、pageToken 和页面代次，不绑定当前 conversationKey，也不读取或取消待发送草稿。未就绪、页面变化及真实超时仍明确失败，超时文案说明具体动作；只读检查仍只允许诊断。显隐命令按同一页面的点击顺序执行，仅成功回执后更新宿主显示状态；新页面重置状态，旧排队命令不能作用于新页面。`get-context` 继续绑定会话与来源快照，`fill-draft/fill-smart-reply` 及实际提交继续保留相应草稿、编辑器和会话校验。切换工作区／打开普通弹窗会立即关闭旧发送确认并发出取消，不等待旧网页取消回执；取消失败仍报告，迟到回包不得恢复旧确认或替换新弹窗。
 
 逐消息入口为`free:chat:smart-reply({pageToken,configRevision,conversationId,conversationKey,replyId})`。只接受当前选中、登记guest主frame、当前token/配置修订/对象及精确字段，不接受正文、地址、模型或任意提示。客体仅真实点击已翻译的对方消息按钮时创建replyId，绑定锚点DOM/稳定ID/原文、页面代次、对象、原生和辅助草稿以及情绪快照。宿主回调只接`{accountId,conversationKey,replyId}`，用带该ID的`get-context`取正文；不是由网页invoke直接上传任意上下文。
 
-带replyId的`get-context`要求双向来源已适配，先从至多300个可见候选结构定位锚点，随后从该消息起倒序取合计最多10条非空完整文本，再恢复时间顺序。所选消息计入10条；优先已有译文，否则原文。锚点后的正文和已满10条之外的更旧正文不读取；未知/冲突来源、重复ID或失效快照拒绝。较早整条消息加入后超过30000码元预算时停止，不截断消息、不再读取更早正文；所选锚点本身放不下才明确拒绝。客体仅将固定`SMART_REPLY_CONTEXT_LIMIT/SMART_REPLY_CONTEXT_INVALID`放入命令失败的errorCode，宿主不信任网页任意错误码/正文。300候选和30000文本预算是当前重写边界，不冒充原包限制。回执另含`replyId/emotion`，宿主从验证后的sender/text重建`X：`自己、`Y：`对方的contextText，不信网页另附拼接正文；通用入口也用纯文本标记，避免JSON转义膨胀。
+带replyId的`get-context`要求双向来源已适配，点击消息的稳定ID、原文、对象和草稿快照继续校验；从当前会话最近至多300个可见候选结构中倒序取最多10条非空完整原文，再恢复时间顺序，不足10条按实际数量。点击早期消息也不改变最新上下文范围；不读取未加载历史。已有译文不进入AI上下文。WA先按每行原生/收藏来源过滤其他会话，仅本行原生PN/LID别名证明可认作同一对象；未知/冲突方向、重复ID或失效快照拒绝。更早整条消息超过30000码元预算时停止，不截断；最新完整消息本身放不下则报错。客体仅回固定`SMART_REPLY_CONTEXT_LIMIT/SMART_REPLY_CONTEXT_INVALID`，宿主从sender/text重建X/Y标记，不信任网页拼接正文。300候选、30000码元是当前重写边界，不冒充原包限制。
 
-`fill-smart-reply`必须携同一replyId；生成期间消息、情感、对象、编辑器或任一草稿变化均拒绝填入。双输入启用且可用时替换辅助原文，否则替换点击时的原生草稿；不追加、不按Enter、不触发发送按钮。成功仅代表网页接受草稿。IPC只回`{filled,reason}`，服务异常返回固定脱敏文案，不把原始服务错误、密钥片段或响应正文放进聊天网页DOM。旧宿主按钮仍另有追加路径，不能混称原逐消息交互。
+`fill-smart-reply`必须携同一replyId；生成期间来源消息、对象、编辑器或任一草稿变化均拒绝填入。按钮鼠标按下保留原焦点，忙碌用aria状态和单请求约束，不禁用正在聚焦的DOM按钮；键盘Tab/Enter/Space仍可操作。回填前检查网页仍聚焦且焦点仍为点击时的元素；用户转到搜索框或其他窗口后保留结果，不抢焦点。双输入启用且可用时替换辅助原文，否则替换点击时的原生草稿；不追加、不按Enter、不自动发送。两个入口均使用AI助手服务，并按我方语言生成。客体IPC只回`{generated,filled,reason}`；API已生成但未回填不能再显示为生成失败。主进程将可用结果和来源账号/会话通过`free:smart-reply-result`仅发送可信桌面，复用上次结果入口；仅保留本次运行最近一条，不自动弹窗、不落盘。服务异常不覆盖上次可用结果，固定脱敏错误不含原始服务响应或密钥。
 
 智能回复服务错误按固定 `AI_INPUT/AI_CONFIG/AI_HTTP/AI_NETWORK/AI_TIMEOUT/AI_CANCELLED/AI_INVALID_RESPONSE/AI_INCOMPLETE/AI_REFUSED/AI_LIMIT/AI_UNKNOWN` 分类；仅 HTTP 类保留100–599数字状态。上下文超限、未就绪、已变化、忙和回填失败使用固定 `SMART_REPLY_*`，不把网页错误正文映射成服务错误。未知内部异常明确为未知，不统称网络。JSON/SSE 拒答不作为成功草稿，SSE MIME 按大小写不敏感的 essence 识别，取消/超时中止读流并释放锁。诊断仅登记 `smart-reply-failed` 及固定代码，不写上下文或服务响应。
 
@@ -315,19 +354,15 @@ contenteditable替换走内部`free:chat:insert-text({commandId,pageToken,conver
 
 同一有限通道另提供 `quick-chat({phone})` 和 `mark-all-read({})`；只调用自有固定网页函数，不接受任意模块、脚本或路径。数字号码为1–64位，未确证的用户名在动作前拒绝；返回requested只表示原生开聊请求完成，不证明已打开或已发送。全部已读先固定当前未读集合，再逐个重新校验并执行，报告部分完成和不确定项，不自动重试。只读plan不执行已读修改。真实动作验收范围另见验证记录。
 
-## WA 原生到达与连接
+## WA 连接与未读刷新提示
 
-`ActivityBridge`使用独立协议，与chat/contacts token互不通用，仅对预先注册、仍存活且非关闭态的两种WA主frame及精确`https://web.whatsapp.com`来源有效。非同文档导航立即撤销能力；新文档dom-ready后宿主才发`free:wa:activity-challenge({challenge})`，preload回应`free:wa:activity-ready({pageToken,challenge})`。重复ready不重置序号，旧页/旧nonce不能先到抢占新页。只读检查（含metadataInspection）完整停用此原生事件模块，不把检查模式等同正常运行。
+ActivityBridge 保留独立 challenge/pageToken、精确官网来源、主 frame、当前 record 和账号非关闭校验。非同文档导航撤销旧能力；dom-ready 才发新 challenge，重复 ready 不重置 revision。只读检查停用活动模块。
 
-`free:wa:activity`仅接受固定字段`{pageToken,challenge,source:'whatsapp-native',state,reason,messagesReady,connection,suppressedEvents,events}`：state为ready/waiting/unavailable；messagesReady必须等于state是否ready。0.1.7按消息类型发送累计项`{sequence,messageType,count}`，最多128项，按该类型最后一次全局sequence递增排列；各count不回退、不重复类型，其总和等于最后sequence。宿主按已登记累计值取差，一批只更新一次状态/声音/通知，重传不重复提醒。为兼容仍接受旧`{sequence,messageType}`模式，但同一能力进入累计模式后不能退回旧模式。IPC不携正文、原生消息ID、peer或联系人。connection仅`{state,source:'platform-native',nativeState}`，固定Socket枚举映射不变，未知不能变成connected。
+free:wa:activity 仅接受 {pageToken,challenge,source:'whatsapp-native',state,reason,connection,unreadRevision}。revision 是合并刷新版本，不是来信数；重复或旧版本不重复请求。connection 继续使用有限 Socket 枚举，消息订阅模块不可用不掩盖已确认的 Socket 连接。
 
-固定page-world订阅`WAWebCollections.Msg`的add/change:type及Socket状态/hasSynced。只有原生isNewMsg严格true、fromMe严格false、已同步、当前页账本未收录的消息才可成为到达事件；历史、初始同步、己方、重复及重连补集排除。归档、列表排除、社区及有效静音按已确认过滤。ciphertext/尚无chat的项最多等待30秒，之后计入suppressedEvents而非补发通知。模块ready或因账本/初始集合/计数失败暂停时屏蔽旧DOM新消息通知，不以DOM后备绕过失败。
+Msg.add/change:type、Chat 的未读与集合变动、Socket 同步变动仅标记 dirty；每 200ms 合并，空闲每秒检查连接及模块替换。刷新提示让对应 guest 重读平台未读，既不读取消息正文/ID，也不遍历历史、计算摘要、创建/写入/删除 IndexedDB 或申请存活锁。重连不建历史基线。旧真实临时库本次不自动删除。
 
-页内去重改为自有IndexedDB `free-rebuild-wa-arrivals-<pageToken>/ids`摘要账本：键为`SHA-256(pageToken+换行+原生消息ID)`，值不含正文；不读写平台的IndexedDB表。内存热缓存最多1024项，只有账本事务确认后才允许淘汰热项，淘汰不丢去重记录。初始基线每批256项、到达入账每批128项并主动让出事件循环；初始化期间状态waiting，完成后才ready。50,000不再是文档或新消息的固定停止线，不通过FIFO丢ID或概率结构制造恢复。
-
-同页停启/换模块保留账本与累计序号，重同步集合不重放旧到达。pagehide关闭并尽力删除该文档的自有库；新文档使用新nonce及完整基线，不延续旧页通知。浏览器配额、账本不可用/写失败或安全整数计数溢出明确暂停并给出原因；不承诺恒定磁盘占用、崩溃后无遗留库或无限期无损运行。`runtime.accountStates[id].messageDetectionPaused`独立于Socket连接，异常有可见反馈；Socket connected和账本ready均不等于真实OS通知已投递。
-
-这是固定公开原生合同的现代适配，不是执行原包远程helper。原版汇总未读算法、当前只读未读角标和新增可靠到达是三条不同证据；Node/精确原点fixture通过不证明真实后台arrival、真实OS通知或其他平台合同成立。
+翻译所需的新消息/历史观察状态、译文缓存、发送防重复与任务记录独立保留。不得为了移除提醒账本而删除这些业务边界。
 
 ## 手动附件附言（2026-11-08 更新）
 
@@ -391,11 +426,23 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 
 ## 本地群发与定时任务
 
+2026-11-15 Telegram A 扩展：内部平台键仍为 `telegram-z`，桌面显示 Telegram A（原 Z）。任务白名单在普通 WA/TGK 上增加 A，使用独立固定 `runTelegramAMessage`，不让 K runner 猜测 A 接口。新 `jobs` 能力与 context/arrivals/voice 独立；A 主世界只允许官方 `/a/`。目标为不经 Number 转换的 `menu_<有符号1–20位原生ID>`，保存仍核已选群集合、owner/session、视图导航代次、号码来源和同平台分配。
+
+A 列表通过官方 promise actions 加载 active/archived 并核完整标记。普通群/超级群/私聊保留不可发送项及原因；论坛等需要话题选择的类型禁用，频道本轮不列为群目标。任务请求不依赖当前 DOM 会话或故事页。A 媒体逐项、首项附言，PNG/JPEG 和官方支持的视频按原生媒体路径，其余允许格式可能作为原文件发送；不合成 K 相册。
+
+A 文字原生本地集合关联确认后，受信执行器调用 `recordTextSubmission({submitted:true,ownerId,targetUid,messageId})`，仅接受当前在途 scope/attempt，耐久保存成员 `textReceipt:{messageId}`。媒体继续使用逐项回执。已知本地提交不因清理超时、迟到网络失败变成可重发；原生 Promise 真正结束前保留同群锁。网络后续失败保留原站失败状态并记录固定日志码 `NATIVE_SEND_AFTER_LOCAL_FAILED`，不记录正文或身份。没有把本地接纳解释为服务器送达。
+
+A 底层官方发送存在 `clearDraft:true`：准备及最终原生提交前仅检查本次目标的有意义草稿，存在时明确 `target-draft-present`，其他目标和工具不受影响。进入原生异步上传后才新写的草稿仍存在官方接口的清理竞态；本轮不修改平台代码、不绕行原始 RPC、不补写真实草稿。详见 [证据与验收范围](telegram-a-tasks-20261115.md)。
+
 这组接口仅可信桌面经`free:invoke`调用，客体网页没有保存/开始任务的IPC能力。任务正文/目标只用于已授权任务界面和执行，不写入分类诊断日志。2026-11-10 源码改为按群发工具生命周期订阅增量进度；旧安装包仍采用各自版本的合同。
 
-- `getMessageJobs()`返回`{version:1,jobs,runtime,revision}`；runtime含started/closed/halted、storageError/observerError/schedulerError和activeAccountIds。`getMessageJobs({subscriptionId})`以非空、最多100字符的字母/数字/下划线/短横线token建立本次工具订阅，同时返回完整快照和token。渲染端先监听再读取，按revision丢弃迟到数据。
+- `getMessageJobs()`返回`{version:1,jobs,runtime,revision}`；runtime含started/closed/halted、storageError/observerError/schedulerError、activeAccountIds、pendingJobIds及pendingMembers（jobId/accountId/uid/attemptId）。后三者包含活动执行与尚未真正结算的迟到执行。`getMessageJobs({subscriptionId})`以非空、最多100字符的字母/数字/下划线/短横线token建立本次工具订阅，同时返回完整快照和token。渲染端先监听再读取，按revision丢弃迟到数据。
 - `onMessageJobs`随后接收`{subscriptionId,revision,jobs,removed,runtime}`，jobs只含变化任务，removed为删除ID。50ms内合并最新状态，渲染端按动画帧更新；不是逐状态审计流。关闭工具调用`unsubscribeMessageJobs({subscriptionId})`；只接受当前token，不让旧弹窗退订新弹窗。无订阅时不构造进度快照、不计时推送；调度、耐久写入与后台发送继续。桌面文档导航/进程退出清退订阅。
 - `getMessageJobMetrics()`只向可信桌面返回内存中的固定阶段耗时、缓存命中/读盘跳过/字节统计和主进程资源峰值，最多200条阶段样本；不记录正文、目标、路径或密钥。资源采样只在任务调度/实际媒体Promise在途时启用，进程重启清空，不构成服务端送达或真实平台网速证据。
+  - `interval-configured` 是本次随机选中的间隔预算；`interval-remaining` 是启动状态落盘（普通群发）或结果落盘（定时任务）后距下一对象可启动的剩余时间，属于计划值。普通群发从首次身份核对前起算，下一群不再等待本群上传或提交结束；同一群仍串行。定时任务保持任务内逐项处理，间隔从处理结束起算。
+  - `dispatch-overdue` 是到期至实际分配的延迟，包含同目标占用、原生容量等待、持久化排队及事件循环延迟，不能单独解释为调度器卡顿。
+  - `target-cycle` 是调度器处理本对象的完整周期；`target-prepare` 包含两次身份核对、发送状态落盘及前置等待；原 `target-total` 仍是执行器耗时（含实际目标排队）；`media-queue` 是媒体在实际目标守卫处的等待，`target-finalize` 是结果处理与落盘。超时后原生调用可继续在途，迟到的执行器计时可能长于该调度周期。
+  - `state-save` 是一次全局状态保存耗时，`binding` 和各媒体细分阶段仍保留。细分项与周期存在包含关系，不能把所有阶段总和当作发送总耗时；这些计时不改变任务间隔、提交结果或账号／会话校验。
 - `messageTargets({accountId,ownerId?})`调用固定原生reader，返回ready/ownerId/sessionId/targets及`targetState:ready|loading|error`。ready表示原生发送能力，不代表群清单已完整同步；可选ownerId将刷新绑定到原列表身份。普通WA按已校验`@g.us` ID分类，非COMMUNITY的已加载会话即使权限尚未就绪或禁发仍列出，并用`selectable:false/reasonCode`说明；缺失名称显示带ID的占位。同步/资料未就绪为loading，单项读取异常保留其他对象、返回error及failedCount；全局接口/身份失败明确返回error，不伪装空列表。TGK按实际tab槽位、页面myId/唯一self及指定槽位worker owner互证；联系人菜单保留已加载history、非bot/777000的范围，群排broadcast/migrated，再核原生权限与费用条件。四个并发只读管线是本项目资源上限，不是Free或Telegram原值。不把原站已加载集合称为远端所有会话。
 - 工具打开时读取列表，并提供手动刷新；仅明确loading时按1/2/4秒最多补读三次，保存期间延后、关闭即取消。刷新按稳定ID保留勾选和输入草稿；已选群消失/变禁发时保留不可用行，可取消选择但不可重新选入。接口失败不清掉旧选择，也不允许凭失败快照保存。健康群不被其他行资料未就绪或部分失败拖累；prepare/resolve/commit仍核实际目标的原生可发送权限，选中目标自身异常必须失败。任务进度更新不重读或重复扫描对象清单。
 - `saveMessageJob(input)`的允许字段为`accountId,kind,title,targets,targetSource,messageList,mediaDraftId,mediaList,stepMin,stepMax,sendType,dailySend,specifiedDate,hours,minutes,outTime`；`mediaDraftId`与兼容旧调用的`mediaList`互斥，实际引用与草稿作用域见下节。UI勾选对象时携带`targetSource:{accountId,ownerId}`，宿主核对来源账号、owner/session、view/navigation，异步解析后再次核对；该字段不落盘，也不能替代实际执行账号的校验。编辑、多实例保存同样适用，显式允许从来源A向所选实例B分配目标。platform/ownerId仍由宿主重读原账号绑定，网页/桌面表单不能自填owner绕过。原生解析返回的群ID集合必须与输入所选群一致，不允许合法格式的另一个群替换；号码转PN/LID保留原规则。kind为broadcast/cron；发送方式immediately/scheduled；周期once/everyDay。新任务固定paused，保存和复制均不发送。
@@ -403,11 +450,13 @@ TGZ先核页面实际引用的固定入口`/a/assets/index-NeLJdjHU.js`及共享
 - `saveDistributedMessageJobs({accountId,accountIds,...input})`最多100个不重复同平台实例。源账号先完成全部目标解析并按canonical身份去重，再分配；所选实例逐个复核owner/sessionId。宿主捕获源账号及所有所选实例的record/navigationRevision；在单次`createMany`持久写前，无await地同步复核这些账号仍为同平台、非关闭、同record、未destroyed且导航修订相同，随后一次保存任务集合，不因检查后段实例而遗漏已关闭的前段实例。各实例执行时仍须在自己的原生账号重新核目标/权限，不能借用其他实例的模型或access_hash。
 - `messageJobAction({command,id?,uid?,submitted?})`的command仅start/pause/resume/stop/remove/retryPersistence/resolveUncertain/retryFailed。开始或继续才进入waiting；未明成员必须显式核对submitted布尔值并重验原登录owner，核对后先暂停，不自动发送下一条。只有明确未提交的fail可手动retryFailed。
 
-0.1.39 界面按实际任务状态显示命令：waiting 已授权，不再提供只会重置间隔的“继续”；paused／可恢复 blocked 才显示开始或继续，其他同账号任务在途时可“加入等待队列”，不承诺立即发送。`runtime.pendingJobIds`包含活动执行与仍未结束的超时/取消执行，本任务在途期间不可重新开始、删除或解除未明。原执行结束后，未知对象单独保留，未开始对象可继续；未知对象本身不会自动重发。`retryFailed`要求同账号无未结束执行，可重试明确未提交的失败项，或保留确证附件后仅重试明确未提交的余项；不包含未知附件。恢复成员为waiting／任务paused，仍需另行开始。`retryPersistence`在耐久恢复完成后重新wake已授权waiting队列，用户暂停/停止不会被自动取消。桌面每任务命令在途禁止重复提交，命令成功／列表读取失败分开显示，只读刷新不重复mutation。
+2026-11-15 未打包源码：waiting／waitSending 已授权，不显示会重置间隔的“继续”；paused／可恢复 blocked 且存在 waiting 对象时，可明确开始／继续其余对象，即使本任务另一对象原调用仍未结束。已在途及未明成员不会再发。`runtime.pendingJobIds`用于禁止改写、删除本任务和整任务失败重置；`pendingMembers`用于禁止核对此成员仍在途的结果，其他群或其他任务不再造成账号级 UI 锁。`retryFailed`要求本任务无未结束执行，可重试明确未提交的失败项或仅剩余明确未提交的附件；已提交与未知附件不重发。核对未明结果仍需原登录 owner，处理后暂停。`retryPersistence`耐久恢复后唤醒已授权队列，不取消用户暂停／停止。命令在途防重复、进度更新保留操作按钮和删除二次确认；关闭工具只退订进度。
+
+同群授权顺序以内部耐久字段 `queueOrder` 为事实来源，不接受表单自填。start/resume 在同一次保存分配递增顺序；暂停让出未开始目标，恢复加入队尾，原在途目标锁保留。每次调度按该顺序构造临时目标优先表，各账号分别轮转独立目标，失效游标清理。A=[X,Y] 先启动、B=[Y,Z] 后启动时，Y 必须先 A 后 B，X/Z 可并行；重启不因创建顺序或同毫秒时间戳倒序。旧版未保存历史启动先后，只能稳定迁移已授权任务；字段非法或重复时报存储错误并保留原件。已授权定时任务的窗口开启／关闭独立安排唤醒，到点重新计算目标优先权，不提前提交或修改 cron 完成后间隔。调度器关闭时保留已有 paused/stopped/outTime 意图，进入原生调用但尚未确认的成员仍记 uncertain。
 
 任务仅支持普通WA及TGK；两种WA和TGK/Z的聊天/语音能力不等于四者都支持群发任务。边界为最多1000个任务、每任务10000个唯一目标/1000条候选文本、文本12000字符、间隔0–86400秒。普通WA先规范号码/菜单前缀及`s.whatsapp.net`，缺少模型的号码用固定`WAWebWidFactory.createWid`及`WAWebFindChatAction.findOrCreateLatestChat`解析，以原生返回的PN/LID及实际collection成员身份去重，不自行猜LID或拼假Chat。保存的`targetReferences`只保留用户号码或已可信引用；重启后恢复必须仍解析到同一canonical目标，号码换绑拒绝改投。TGK使用原生resolvePhone及peer/权限检查，新解析User不要求先有history。
 
-媒体按账号调度，不让一个账号的上传阻塞所有账号；不新增全局并发数或媒体总字节上限。同账号的到期任务按目标轮转，新任务追加队尾，仍核自己的间隔、时间窗口与暂停状态。尚未取得有效提交证据且执行器未结束时，取消或外层超时不提前释放同账号占用。0.1.39保留原执行的晚到结果，以账号/platform/owner/uid/attempt核对；晚成功可恢复未开始对象，用户主动暂停/停止保持。媒体读取、传输、原生准备、耐久意图、原生提交、耐久结果各按原索引进入一次，续期实际进度；普通来信及重复阶段不续期。每阶段仍使用原60秒无进展超时，不人为延长或取消超时。
+媒体按账号＋目标调度，不让一个群的上传阻塞同账号其他群或其他账号；不新增全局并发数或媒体总字节上限。同账号的到期任务按目标轮转，新任务追加队尾，仍核自己的间隔、时间窗口与暂停状态。尚未取得有效提交证据且执行器未结束时，取消或外层超时不提前释放该目标占用。0.1.39保留原执行的晚到结果，以账号/platform/owner/uid/attempt核对；晚成功可恢复未开始对象，用户主动暂停/停止保持。媒体读取、传输、原生准备、耐久意图、原生提交、耐久结果各按原索引进入一次，续期实际进度；普通来信及重复阶段不续期。每阶段仍使用原60秒无进展超时，不人为延长或取消超时。
 
 同任务、同账号网页的已校验不可变File可复用。宿主以资产元数据和文件stat身份生成不含路径的摘要，命中时跳过重复读盘/hash/base64/guest解码；每次仍stat复核，文件身份变化重新读取并校验。guest缓存还绑定owner/epoch/TGK槽位，只保存File及不可变解码元数据，不复用原生目标、准备结果或发送意图。每目标仍独立准备、禁止中文校验、耐久意图和逐项提交结果；任务删除/媒体引用变化、导航或网页销毁释放相应缓存。内部`retain-cache/clear-cache`只由宿主调用，不新增网页桌面能力。
 
@@ -419,15 +468,15 @@ TGK保存前内部固定动作`resolve-targets`接受`{operationId,ownerId,targe
 
 已存canonical User缺原生模型时，可用该成员的`referencePhone`固定resolvePhone恢复，但返回id必须严格等于已存canonical ID；号码换绑返回`target-reference-changed`、未提交，不改投新User。已加载有效模型不额外查询phone；没有引用或群模型缺失时明确失败，不猜获取方式。旧TGK任务含未规范化目标时阻断为`target-normalization-required`，需重新保存核对。费用查询只有已证无费用/豁免形状通过；付费、Premium限制或未知明确拒绝，不传confirmedPaymentResult/allow_paid_stars，不批准Stars消费。静态固定callee及参考提交见[来源合同](../output/tgk-jobs-20261028/final-contract.md)，真实TGK登录/收发仍未验收。
 
-任务文件`dataDir/message-jobs.json`有大小/结构校验、临时文件+fsync+备份/重命名；损坏保留原件。JSON 编码、写入、fsync、备份和替换复用限定目录 AtomicWriter 工作线程；提交按序等待耐久 ACK 后才发布快照，失败保留 pendingState 并停止执行，关闭等待在途写入及恢复状态保存。每账号最多一个调度scope，发送前先持久sending与attemptId，再重验登录绑定并调用固定原生执行器。成员状态waiting/sending/complete/fail/uncertain；任务状态waiting/waitSending/paused/stopped/blocked/complete/outTime。成员complete须取得文字明确submitted或全部媒体的匹配回执；任务complete表示本轮执行结束，也可能包含明确失败。确认提交只算平台提交，不是delivery/收件人送达或已读；原生拒绝可能发生在部分或全部提交之后，记uncertain，不选WPP或其他后备callee重发。WPP只有公开源码调查，当前没有该运行依赖或回退路径。
+任务文件`dataDir/message-jobs.json`有大小/结构校验、临时文件+fsync+备份/重命名；损坏保留原件。JSON 编码、写入、fsync、备份和替换复用限定目录 AtomicWriter 工作线程；提交按序等待耐久 ACK 后才发布快照，失败保留 pendingState 并停止执行，关闭等待在途写入及恢复状态保存。普通群发按账号＋已保存目标分配独立scope，同账号不同群可并行，同一群跨任务按调度授权顺序执行；定时任务保留任务内逐项执行。每账号对接原生既有20个准备操作容量，满载在调度前等待，释放后唤醒，不把排队判为失败；无额外跨账号总并发或媒体总字节限制。发送前先核身份、持久sending与attemptId，再重验登录绑定并调用固定原生执行器。成员状态waiting/sending/complete/fail/uncertain；任务状态waiting/waitSending/paused/stopped/blocked/complete/outTime。成员complete须取得文字明确submitted或全部媒体的匹配回执；任务complete表示本轮执行结束，也可能包含明确失败。确认提交只算平台提交，不是delivery/收件人送达或已读；原生拒绝可能发生在部分或全部提交之后，记uncertain，不选WPP或其他后备callee重发。WPP只有公开源码调查，当前没有该运行依赖或回退路径。
 
-`NativeSubmitGuard`另跟踪每账号真实原生Promise到settle。调度器Promise.race超时/abort不释放该守卫；仍pending时禁止新提交、删除结果或解除uncertain。只有原view实际destroyed才能提前释放，旧Promise回调不能删除新entry。重启遇sending转uncertain并blocked；不把进程退出视为未发送。调度器持久失败停止全部后续执行，retryPersistence只恢复存储并按是否已调用转成waiting/uncertain，不自动重发。日程采用本地日期窗口并保留每日边界，程序不运行时不承诺离线执行，也不建立Windows计划任务或服务。
+`NativeSubmitGuard`另按账号＋prepare确认的实际目标跟踪原生Promise到settle。调度器Promise.race超时/abort不释放该目标守卫；同目标新提交进入FIFO队列，独立目标不等待。删除或解除未明仅检查相应任务／成员的在途作用域。联系人旧PN/LID别名仅保证实际目标不重叠、按身份确认后入队顺序；群ID在保存时固定，群顺序由调度器维持。只有原view实际destroyed才能提前释放，旧Promise回调不能删除新entry。重启遇sending转uncertain并blocked；不把进程退出视为未发送。调度器持久失败停止全部后续执行，retryPersistence只恢复存储并按是否已调用转成waiting/uncertain，不自动重发。日程采用本地日期窗口并保留每日边界，程序不运行时不承诺离线执行，也不建立Windows计划任务或服务。
 
-2026-11-11 账号视图失效续修：`destroyView`通知`MessageJobs.accountUnavailable(accountId)`，仅捕获该账号当前active scope。准备阶段在异步持久化前标记关闭意图，持久暂停后中断并收为waiting/paused、submitted:false；已调用原生或legacy执行器的操作按未明确提交结果收为uncertain/blocked，保留已知及同attempt迟到ACK，不宣称撤回。排队写入及中断前均复核scope身份，不取消后来任务；保存失败也释放旧执行，保留halt/pendingState并向宿主报告。关闭群发工具只退订进度，切其他账号只切视图，两者均不触发此账号关闭路径。原60秒执行超时与同账号原生在途守卫不变。
+2026-11-11 账号视图失效续修：`destroyView`通知`MessageJobs.accountUnavailable(accountId)`，捕获该账号全部active及late scope。准备阶段在异步持久化前标记关闭意图，持久暂停后中断并收为waiting/paused、submitted:false；已调用原生或legacy执行器的操作按未明确提交结果收为uncertain/blocked，保留已知及同attempt迟到ACK，不宣称撤回。排队写入及中断前均复核scope身份，不取消后来任务；保存失败也释放旧执行，保留halt/pendingState并向宿主报告。关闭群发工具只退订进度，切其他账号只切视图，两者均不触发此账号关闭路径。原60秒阶段超时保留，实际在途守卫按账号＋原生确认的目标隔离。
 
 ## 原生任务媒体提交（0.1.7）
 
-仅普通WA/TGK，当前原生MIME白名单为`image/png,image/jpeg,image/gif,image/webp,video/mp4,video/quicktime,video/webm`，每任务最多50项、每项100MiB。新导入仅接受上述可发送格式对应扩展名；旧索引中的其他格式保留兼容，不据此开放新导入。不同账号媒体任务独立执行，同账号槽位保持到实际Promise结算；取消等待任务不启动上传，同账号顺序准备媒体。
+仅普通WA/TGK，当前原生MIME白名单为`image/png,image/jpeg,image/gif,image/webp,video/mp4,video/quicktime,video/webm`，每任务最多50项、每项100MiB。新导入仅接受上述可发送格式对应扩展名；旧索引中的其他格式保留兼容，不据此开放新导入。不同账号以及同账号不同群的媒体任务独立执行；同一实际目标保持到原生Promise真正结算。别名解析到同一目标也排队，等待前取消临时准备操作、轮到后重新准备并复核相同sessionId和targetUid，避免使用15秒已过期的准备凭据。取消等待任务不启动上传；同一目标内附件cursor／相册顺序不变。完整媒体ACK耐久落盘后成员可记已提交，底层Promise仍在途时保持目标占用；迟到错误不能把已确认附件降为可重发。原生准备槽不再被只做目标解析的resolve-only操作占用，解析仍核身份、会话和取消。
 
 宿主`TaskMediaBridge.submissionChunks`只从自有资产库按持久job/account/platform/owner/member/attempt/ref意图流式读入，每块最多1MiB，持续核取消/任务变化并完成SHA-256校验。固定page-world `runTaskMediaPlatform`处理`allocate/append/finish/commit-item/commit-album/release/sync-status`及宿主缓存管理动作；块可按有界base64穿过固定脚本调用，完整File及摘要/视频元数据核对后才允许原生提交。网页不传路径、URL或任选callee。`beginSubmit`只授权首个原生阶段；每次调用前等待异步耐久保存本次所有项的`uncertain`进度，匹配ACK后等待各项`submitted`保存成功再进入下一项或下一组。进度写盘失败停止后项并保留pendingState，不能假成功。
 

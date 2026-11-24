@@ -11,7 +11,7 @@ class TaskMediaBridge {
     this.contexts=new Map();this.selecting=false;this.closed=false;
   }
   writable(){if(this.closed||this.isReadOnly())throw new Error('检查或退出期间不能修改任务媒体');}
-  account(id){const account=this.getAccount(id);if(!account||!['whatsapp','telegram-k'].includes(account.platform))throw new Error('该平台尚未接入本地任务媒体');return account;}
+  account(id){const account=this.getAccount(id);if(!account||!['whatsapp','telegram-k','telegram-z'].includes(account.platform))throw new Error('该平台尚未接入本地任务媒体');return account;}
   context(draftId){
     if(typeof draftId!=='string'||!UUID.test(draftId)||!this.contexts.has(draftId))throw new Error('媒体草稿已关闭或失效');
     const context=this.contexts.get(draftId),account=this.account(context.accountId);

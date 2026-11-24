@@ -57,8 +57,8 @@ test('TGZ消费语义接口，不访问混淆别名，语音缺能力不影响�
   h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   assert.equal(h.read().reason,'native-module-loading');assert.equal(h.arrivals().reason,'module-loading');await tick();
   assert.deepEqual(h.read(),{state:'matched',id:'1001',type:'private'});assert.equal(h.arrivals().state,'ready');
-  h.emit(101);assert.equal(h.arrivals().sequence,1);assert.equal(h.handlers.size,1);
-  h.arrivals(false);h.arrivals();assert.equal(h.handlers.size,1);h.emit(102);assert.equal(h.arrivals().sequence,2);
+  h.emit(101);assert.equal(h.arrivals().revision,1);assert.equal(h.handlers.size,1);
+  h.arrivals(false);h.arrivals();assert.equal(h.handlers.size,1);h.emit(102);assert.equal(h.arrivals().revision,2);
   assert.deepEqual(h.loads,['shared-load']);assert.deepEqual(h.events.filter(value=>value==='flyme:telegram-context-ready'),['flyme:telegram-context-ready']);
 });
 
@@ -75,8 +75,8 @@ test('TGZ共享接口对象与原生消息metadata同源，附言/历史正文�
   assert.equal(h.window[SLOT].messages('telegram-z','1001').state,'unavailable');assert.equal(h.loads.length,1);
 });
 
-test('TGZ时钟或事件能力失效只暂停来信提醒，对象及消息metadata继续可用',async()=>{
-  for(const missing of ['clock','addActionHandler']){
+test('TGZ事件能力失效只暂停未读监听，对象及消息metadata继续可用',async()=>{
+  for(const missing of ['addActionHandler']){
     const h=arrivalsFixture('telegram-z');h.api.capabilities.arrivals=false;delete h.api[missing];
     h.global.messages={byChatId:{'1001':{byId:{41:{id:41,chatId:'1001',date:1001,isOutgoing:true}}}}};
     h.global.chats.lastMessageIds={all:{'1001':41}};
@@ -94,8 +94,8 @@ test('TGZ当前列表能力失效不冒认会话，但同账号来信观察仍�
   h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   h.arrivals();await tick();assert.equal(h.read().reason,'native-contract-unavailable');
   assert.equal(h.window[SLOT].messages('telegram-z','1002',true).state,'unavailable');
-  assert.equal(h.arrivals().state,'ready');h.emit(101);assert.equal(h.arrivals().sequence,1);
-  h.global.currentUserId='1002';h.emit(102);assert.equal(h.arrivals().sequence,1,'old owner event is not accepted');
+  assert.equal(h.arrivals().state,'ready');h.emit(101);assert.equal(h.arrivals().revision,1);
+  h.global.currentUserId='1002';h.emit(102);assert.equal(h.arrivals().revision,1,'old owner event is not accepted');
 });
 
 test('TGZ禁用的能力即使残留函数也不会调用，更新文档可恢复',async()=>{
@@ -105,7 +105,7 @@ test('TGZ禁用的能力即使残留函数也不会调用，更新文档可恢�
   assert.equal(h.handlers.size,0);h.listeners.get('pagehide')();
   const refreshed=arrivalsFixture('telegram-z');refreshed.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   refreshed.read();await tick();assert.equal(refreshed.read().state,'matched');assert.equal(refreshed.arrivals().state,'ready');
-  refreshed.emit(101);assert.equal(refreshed.arrivals().sequence,1);assert.equal(h.read().reason,'page-disposed');
+  refreshed.emit(101);assert.equal(refreshed.arrivals().revision,1);assert.equal(h.read().reason,'page-disposed');
 });
 
 test('TGZ共享解析拒绝时保留具体原因，不猜别名或重复启动',async()=>{
@@ -132,7 +132,7 @@ test('TGZ共享接口加载失败同文档不重试，显式新文档能恢复�
   for(let n=0;n<5;n++)assert.equal(failed.read().reason,'native-module-load-failed');assert.equal(failed.loads.length,1);
   const refreshed=arrivalsFixture('telegram-z');refreshed.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};
   refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');refreshed.listeners.get('pagehide')();refreshed.emit(101);
-  assert.equal(refreshed.arrivals().sequence,0);assert.equal(refreshed.read().reason,'page-disposed');assert.equal(refreshed.loads.length,1);
+  assert.equal(refreshed.arrivals().revision,0);assert.equal(refreshed.read().reason,'page-disposed');assert.equal(refreshed.loads.length,1);
 });
 
 test('TGZ原生chat.type覆盖三类含只读频道，最新global/list不依赖voice或输入框',async()=>{
@@ -145,6 +145,20 @@ test('TGZ新私聊仅user已载入也可识别，缺类型不猜私聊，登出�
   h.listTo({chatId:'-999',type:'thread'});assert.deepEqual(h.read(),{state:'matched',id:'-999',type:'unknown',reason:'native-type-unknown'});
   h.global.chats.byId['-999']={id:'-998',type:'chatTypeChannel'};assert.equal(h.read().state,'conflict');
   h.global.auth.state='authorizationStateWaitPassword';assert.equal(h.read().state,'unavailable');
+});
+
+test('Web A 恢复中或认证字段不兼容时不会把原账号报成尚未登录',async()=>{
+  const h=fixture('telegram-z');h.read();await tick();
+  for(const state of [undefined,'authorizationStateClosing','unexpected-new-state']){
+    h.global.auth.state=state;
+    assert.equal(h.read().reason,'native-metadata-unavailable');
+  }
+  for(const state of ['authorizationStateWaitQrCode','authorizationStateWaitPassword','authorizationStateWaitCode']){
+    h.global.auth.state=state;
+    assert.equal(h.read().reason,'login-required');
+  }
+  h.global.auth.state='authorizationStateReady';
+  assert.equal(h.read().state,'matched');
 });
 
 test('TGZ不读取全局正文/联系人/凭据，也不把原型属性名称当作原生type',async()=>{
@@ -265,225 +279,46 @@ function arrivalsFixture(platform='telegram-k',options={}){
   const raw=update=>{for(const callback of handlers)callback(h.global,{},update);};
   return {...h,arrivals,emit,raw,bindings,handlers,calls,cache,initial:value=>{initial=value;},syncing:value=>{syncing=value;},clock:value=>{serverTime=value;},offset:value=>{timeOffset=value;},muted:value=>{muted=value;},muteRead:value=>{muteRead=value;}};
 }
-test('TGK未打开聊天的native新到达，初始同步/旧历史/己方/service/静音排除，重复不会重响',async()=>{
-  const h=arrivalsFixture();h.initial(true);assert.equal(h.arrivals().state,'waiting');h.emit(101);await tick();assert.equal(h.arrivals().sequence,0);
-  h.initial(false);await tick();h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');assert.equal(h.window.appImManager,undefined);h.emit(101);await tick();assert.equal(h.arrivals().sequence,0,'pre-ready receipt cannot replay after readiness');
-  h.emit(102,{date:999});h.emit(103,{pFlags:{out:true,unread:true}});h.emit(104,{_:'messageService'});await tick();assert.equal(h.arrivals().sequence,0);
-  h.emit(105,{date:1000});h.emit(105,{date:1000});await tick();assert.equal(h.arrivals().sequence,1);assert.equal(h.arrivals().audibleSequence,1);
-  h.muted(true);h.emit(106);await tick();h.muted(false);h.emit(106);await tick();assert.equal(h.arrivals().sequence,1,'muted receipt also deduplicates');
-  h.emit(107,{pFlags:{unread:true,silent:true}});await tick();assert.equal(h.arrivals().sequence,2);assert.equal(h.arrivals().audibleSequence,1);
-  assert.ok(h.calls.every(([name,method])=>['getMyId','isInitialSync','shouldWaitForSync','getServerTime','getServerTimeOffset','isPeerLocalMuted'].includes(method)));assert.equal(h.calls.filter(([,method])=>method==='getServerTime').length>=2,true);
-});
 
-test('TGK正负native时钟偏移与已校正message.date同基准，新消息不漏、旧历史不冒新到达',async()=>{
-  for(const offset of [120,-120]){
-    const h=arrivalsFixture();h.clock(1000+offset);h.offset(offset);h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');
-    h.emit(101,{date:999});h.emit(102,{date:1000});h.emit(103);await tick();assert.equal(h.arrivals().sequence,2);
-    for(const callback of h.bindings.get('state_synchronizing'))callback();h.clock(1100+offset);h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');
-    h.emit(104,{date:1001});h.emit(105,{date:1100});await tick();assert.equal(h.arrivals().sequence,3,'reconnect boundary remains on normalized date clock');
+for(const platform of ['telegram-k','telegram-z'])test(platform+' 未读提示合并突发、不读取消息内容、不执行去重或mute RPC',async()=>{
+ const h=arrivalsFixture(platform);h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');
+ for(let n=0;n<10000;n++)h.emit(n+1);const result=h.arrivals();
+ assert.deepEqual(result,{state:'ready',reason:'',revision:1});assert.deepEqual(h.calls,[]);
+ h.emit(1);assert.equal(h.arrivals().revision,2,'重复事件可再次刷新平台数字，但不是增加消息数');
+ h.arrivals(false);h.emit(2);assert.equal(h.arrivals(false).revision,2);
+});
+test('TGK 已读/删除/重连事件刷新同一平台状态，旧账号监听不触发',()=>{
+ const h=arrivalsFixture();assert.equal(h.arrivals().state,'ready');
+ for(const event of ['messages_read','history_delete','state_synchronized']){for(const f of h.bindings.get(event))f();}
+ assert.equal(h.arrivals().revision,1);const old=[...h.bindings.get('history_multiappend')];h.window.rootScope.myId=9999;old[0]();assert.equal(h.arrivals().reason,'sync-pending');
+ h.window.rootScope.myId=1001;h.arrivals();assert.ok([...h.bindings.values()].every(s=>s.size===1));
+});
+test('TG A 已读/删除/连接更新只发刷新提示，不读取消息或通知偏好',async()=>{
+ const h=arrivalsFixture('telegram-z');h.arrivals();await tick();h.arrivals();
+ h.raw({'@type':'updateChatReadInbox'});h.raw({'@type':'deleteMessages'});assert.equal(h.arrivals().revision,1);
+ h.global.currentUserId='9999';h.raw({'@type':'updateMessage'});assert.equal(h.arrivals().state,'waiting');assert.equal(h.arrivals().revision,1);
+});
+test('TG 模块缺失和启动等待保持独立，不用未读提示要求消息缓存接口',async()=>{
+ const h=arrivalsFixture();delete h.window.apiManagerProxy.getMessageByPeer;delete h.window.apiManagerProxy.invoke;assert.equal(h.arrivals().state,'ready');
+ delete h.window.apiManagerProxy.getTabState;assert.equal(h.arrivals().reason,'event-contract-unavailable');
+ const z=arrivalsFixture('telegram-z');z.arrivals();await tick();delete z.api.addActionHandler;assert.equal(z.arrivals().reason,'event-contract-unavailable');
+ const loading=arrivalsFixture('telegram-z');delete loading.window[Symbol.for('flyme.telegram.native.v1')];loading.document.readyState='loading';loading.time(40000,0);assert.equal(loading.arrivals().reason,'native-initializing');
+ const failed=fixture('telegram-z',{loadError:'native-module-load-failed'}),snap=()=>plain(failed.window[SLOT].arrivals('telegram-z'));assert.equal(snap().reason,'module-loading');await tick();assert.equal(snap().reason,'module-load-failed');
+});
+test('Telegram A without folder tabs follows native All chats count including zero, independent of custom folders',async()=>{
+  const h=fixture('telegram-z'),read=()=>plain(h.window[SLOT].unread('telegram-z'));
+  h.document.querySelectorAll=()=>[];
+  h.global.chats.listIds={active:['1001']};
+  let counters={2:{chatsCount:90}};
+  h.service.loadUnread=async()=>()=>counters;
+  read();await tick();read();await tick();
+  assert.equal(read().state,'unavailable');
+  counters[0]={chatsCount:3,notificationsCount:81};
+  assert.deepEqual(read(),{state:'ready',count:3});
+  counters[0].chatsCount=0;assert.deepEqual(read(),{state:'ready',count:0});
+  for(const value of [undefined,'0',-1,NaN,1000000001]){
+    counters[0].chatsCount=value;assert.equal(read().state,'unavailable');
   }
-});
-
-test('TGK无效offset/worker失败明确不可用，旧账号迟到clock结果不能更改新账号边界',async()=>{
-  for(const offset of [undefined,null,'0',NaN,Infinity,0.5,Number.MAX_SAFE_INTEGER]){
-    const h=arrivalsFixture();h.offset(offset);h.arrivals();await tick();assert.equal(h.arrivals().reason,'native-metadata-unavailable');assert.equal(h.arrivals().sequence,0);
-  }
-  const h=arrivalsFixture(),invoke=h.window.apiManagerProxy.invoke;let finishOldOffset;
-  h.window.apiManagerProxy.invoke=(type,payload,ack)=>payload.name==='timeManager'&&payload.method==='getServerTimeOffset'?
-    h.window.rootScope.myId===1001?new Promise(resolve=>{finishOldOffset=resolve;}):Promise.resolve(-60):invoke(type,payload,ack);
-  h.arrivals();h.window.rootScope.myId=1002;h.peers['1002'].pFlags.self=true;h.clock(940);h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');
-  finishOldOffset(600);await tick();h.emit(101,{date:999});h.emit(102,{date:1001});await tick();assert.equal(h.arrivals().sequence,1);
-  const failed=arrivalsFixture(),saved=failed.window.apiManagerProxy.invoke;failed.window.apiManagerProxy.invoke=(type,payload,ack)=>payload.method==='getServerTimeOffset'?Promise.reject(Error('Public offset getter failed')):saved(type,payload,ack);
-  failed.arrivals();await tick();assert.equal(failed.arrivals().reason,'native-metadata-unavailable');
-});
-
-test('TGK现站固定全局与prototype事件/缓存方法可接入，不要求own方法或编辑器',async()=>{
-  const h=arrivalsFixture(),proxy=h.window.apiManagerProxy,root=h.window.rootScope;
-  const proxyPrototype={};for(const key of ['invoke','getTabState','getMessageByPeer']){proxyPrototype[key]=proxy[key];delete proxy[key];}Object.setPrototypeOf(proxy,proxyPrototype);
-  const rootPrototype={};for(const key of ['addEventListener','removeEventListener']){rootPrototype[key]=root[key];delete root[key];}Object.setPrototypeOf(root,rootPrototype);
-  assert.equal(Object.hasOwn(root,'addEventListener'),false);assert.equal(Object.hasOwn(proxy,'invoke'),false);
-  h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');h.emit(101);await tick();assert.equal(h.arrivals().sequence,1);
-  assert.equal(h.window.appImManager,undefined);h.arrivals(false);assert.ok([...h.bindings.values()].every(set=>set.size===0));
-});
-test('TGK同步起点立即关门、旧异步静音结果不能过新epoch；重连回放/账号切换不冒新到达',async()=>{
-  const h=arrivalsFixture();h.arrivals();await tick();h.arrivals();let finish;h.muteRead(()=>new Promise(resolve=>{finish=resolve;}));h.emit(101);
-  h.syncing(true);for(const callback of h.bindings.get('state_synchronizing'))callback();finish(false);await tick();assert.equal(h.arrivals().sequence,0);
-  h.clock(1100);h.syncing(false);await tick();h.arrivals();await tick();h.muteRead(null);h.emit(102,{date:1001});await tick();assert.equal(h.arrivals().sequence,0);
-  h.emit(103);await tick();assert.equal(h.arrivals().sequence,1);
-  h.window.rootScope.myId=1002;h.peers['1002'].pFlags.self=true;h.arrivals();h.emit(103,{date:1100});await tick();h.emit(103,{date:1100});await tick();assert.equal(h.arrivals().sequence,1,'ready-before-seen same-second replay remains baseline');
-  h.listeners.get('pagehide')();h.emit(104);await tick();assert.equal(h.arrivals().state,'unavailable');assert.ok([...h.bindings.values()].every(set=>set.size===0));
-});
-test('TGZ只旁听真实server新update，历史加载/本地newMessage/编辑/己方/首次回放不发通知',async()=>{
-  const h=arrivalsFixture('telegram-z');h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');assert.equal(h.handlers.size,1);
-  h.emit(100,{date:999});h.emit(101,{isOutgoing:true});h.raw({'@type':'newMessage',id:102,chatId:'1002',message:{id:102,chatId:'1002',date:1001}});h.raw({'@type':'updateMessage',isFromNew:false,isFull:true,id:103,chatId:'1002',message:{id:103,chatId:'1002',date:1001}});assert.equal(h.arrivals().sequence,0);
-  h.emit(104,{date:1000});h.emit(104,{date:1000});assert.equal(h.arrivals().sequence,1);assert.equal(h.arrivals().audibleSequence,1);assert.equal(h.loads.length,1);
-  h.global.connectionState='connectionStateConnecting';h.raw({'@type':'updateConnectionState',connectionState:'connectionStateConnecting'});h.emit(105);assert.equal(h.arrivals().sequence,1);
-  h.clock(1100);h.global.connectionState='connectionStateReady';h.raw({'@type':'updateConnectionState',connectionState:'connectionStateReady'});h.emit(106,{date:1001});h.emit(107);assert.equal(h.arrivals().sequence,2);
-});
-test('TGZ遵守类型默认、community和聊天静音覆盖；hasSound关闭仍计通知但不响，未知chat等metadata再处理',async()=>{
-  const h=arrivalsFixture('telegram-z');h.arrivals();await tick();h.arrivals();
-  h.emit(101);assert.equal(h.arrivals().sequence,0);h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};assert.equal(h.arrivals().sequence,1);
-  h.global.settings.notifyDefaults.users.mutedUntil=2000;h.emit(102);assert.equal(h.arrivals().sequence,1);
-  h.global.chats.notifyExceptionById['1002']={mutedUntil:0,hasSound:false};h.emit(103);assert.equal(h.arrivals().sequence,2);assert.equal(h.arrivals().audibleSequence,1);
-  h.global.chats.byId['1002'].linkedCommunityId='-2002';h.global.chats.notifyExceptionById['-2002']={mutedUntil:2000};h.global.chats.notifyExceptionById['1002']={mutedUntil:undefined};h.emit(104);assert.equal(h.arrivals().sequence,2);
-  h.global.chats.notifyExceptionById['1002']={mutedUntil:0,hasSound:true};h.emit(105);assert.equal(h.arrivals().sequence,3);assert.equal(h.arrivals().audibleSequence,2);
-  h.arrivals(false);h.emit(106);assert.equal(h.arrivals(false).sequence,3);h.arrivals();assert.equal(h.handlers.size,1,'reenabling must not add a second api observer');
-});
-test('TGZ原生ready前已见ID作为基线，同秒真正新ID仍提醒；关闭后connectionReady不能复活观察器',async()=>{
-  const h=arrivalsFixture('telegram-z');h.global.chats.byId['1002']={id:'1002',type:'chatTypePrivate'};h.global.connectionState='connectionStateConnecting';h.arrivals();await tick();assert.equal(h.arrivals().state,'waiting');h.emit(101,{date:1000});
-  h.global.connectionState='connectionStateReady';h.arrivals();h.emit(101,{date:1000});h.emit(102,{date:1000});assert.equal(h.arrivals().sequence,1);
-  h.arrivals(false);h.raw({'@type':'updateConnectionState',connectionState:'connectionStateReady'});h.emit(103);assert.equal(h.arrivals(false).sequence,1);
-});
-test('TGK只读worker待处理有界，超载明确不可用，不继续为每个事件扩RPC',async()=>{
-  const h=arrivalsFixture();h.arrivals();await tick();h.arrivals();h.muteRead(()=>new Promise(()=>{}));
-  for(let mid=1;mid<=1002;mid++)h.emit(mid);
-  assert.equal(h.arrivals().state,'unavailable');assert.equal(h.arrivals().reason,'pending-capacity-reached');assert.equal(h.calls.filter(([,method])=>method==='isPeerLocalMuted').length,1000);
-});
-test('TG到达只传固定计数/状态，不泄漏peer或正文；缺合同明确不可用',async()=>{
-  const h=arrivalsFixture();h.arrivals();await tick();h.arrivals();h.emit(101);await tick();assert.deepEqual(Object.keys(h.arrivals()).sort(),['audibleSequence','reason','sequence','state']);
-  delete h.window.apiManagerProxy.getTabState;assert.equal(h.arrivals().state,'unavailable');assert.equal(h.arrivals().reason,'event-contract-unavailable');
-  const z=arrivalsFixture('telegram-z');z.arrivals();await tick();delete z.api.addActionHandler;assert.equal(z.arrivals().reason,'event-contract-unavailable');
-});
-
-test('TGK载入后异步原生初始化有15秒宽限，ready即接入；超时明确故障且后续就绪能恢复',async()=>{
-  const h=arrivalsFixture(),proxy=h.window.apiManagerProxy;delete h.window.apiManagerProxy;h.document.readyState='loading';h.time(40000,0);
-  assert.deepEqual(h.arrivals(),{state:'waiting',reason:'native-initializing',sequence:0,audibleSequence:0});
-  h.document.readyState='complete';h.time(40000,40000);assert.equal(h.arrivals().state,'waiting');h.time(54999);assert.equal(h.arrivals().state,'waiting');
-  h.window.apiManagerProxy=proxy;h.arrivals();await tick();assert.equal(h.arrivals().state,'ready','valid native source need not wait for grace deadline');
-  delete h.window.apiManagerProxy;assert.equal(h.arrivals().reason,'event-contract-unavailable','previously established interface loss is not startup');
-  h.window.apiManagerProxy=proxy;h.arrivals();await tick();assert.equal(h.arrivals().state,'ready');assert.ok([...h.bindings.values()].every(set=>set.size===1),'recovery must not add duplicate callbacks');
-  const late=arrivalsFixture(),saved=late.window.apiManagerProxy;delete late.window.apiManagerProxy;late.time(15999,1000);assert.equal(late.arrivals().state,'waiting');late.time(16000);assert.equal(late.arrivals().reason,'event-contract-unavailable');late.window.apiManagerProxy=saved;late.arrivals();await tick();assert.equal(late.arrivals().state,'ready');
-});
-
-test('TGZ区分启动等待、固定构建未声明、模块加载失败与导出不匹配，不用无效同URL重试',async()=>{
-  const loading=arrivalsFixture('telegram-z');delete loading.window[Symbol.for('flyme.telegram.native.v1')];loading.document.readyState='loading';loading.time(40000,0);assert.equal(loading.arrivals().reason,'native-initializing');
-  loading.document.readyState='complete';loading.time(54999,40000);assert.equal(loading.arrivals().state,'waiting');loading.time(55000);assert.equal(loading.arrivals().reason,'module-not-declared');assert.equal(loading.loads.length,0);
-  loading.window[Symbol.for('flyme.telegram.native.v1')]=loading.service;assert.deepEqual(loading.arrivals(),{state:'waiting',reason:'module-loading',sequence:0,audibleSequence:0});await tick();assert.equal(loading.arrivals().state,'ready');assert.equal(loading.loads.length,1);
-  const failed=fixture('telegram-z',{loadError:'native-module-load-failed'}),snap=()=>plain(failed.window[SLOT].arrivals('telegram-z'));assert.equal(snap().reason,'module-loading');await tick();assert.equal(snap().reason,'module-load-failed');for(let n=0;n<5;n++)snap();assert.equal(failed.loads.length,1,'Chromium caches failed loads; require explicit new document recovery');
-  const mismatch=arrivalsFixture('telegram-z');delete mismatch.api.getGlobal;mismatch.arrivals();await tick();assert.equal(mismatch.arrivals().reason,'context-contract-unavailable');assert.equal(mismatch.loads.length,1);
-  const eventMismatch=arrivalsFixture('telegram-z');delete eventMismatch.api.addActionHandler;eventMismatch.arrivals();await tick();assert.equal(eventMismatch.arrivals().reason,'event-contract-unavailable');
-  const refreshed=arrivalsFixture('telegram-z');refreshed.arrivals();await tick();assert.equal(refreshed.arrivals().state,'ready');assert.equal(refreshed.loads.length,1);
-});
-
-test('TG首次getter/worker metadata未就绪也受启动宽限，曾ready后故障不伪装为重新初始化',async()=>{
-  const k=arrivalsFixture(),invoke=k.window.apiManagerProxy.invoke;k.time(40000,40000);k.window.apiManagerProxy.invoke=()=>Promise.reject(Error('Public worker not ready'));k.arrivals();await tick();assert.equal(k.arrivals().reason,'native-initializing');await tick();k.time(55000);k.arrivals();await tick();assert.equal(k.arrivals().reason,'native-metadata-unavailable');await tick();k.window.apiManagerProxy.invoke=invoke;k.arrivals();await tick();assert.equal(k.arrivals().state,'ready');
-  const z=arrivalsFixture('telegram-z');let getterReady=false;z.time(40000,40000);z.api.getGlobal=()=>{if(!getterReady)throw Error('Public getter not ready');return z.global;};z.arrivals();await tick();assert.equal(z.arrivals().reason,'native-initializing');getterReady=true;assert.equal(z.arrivals().state,'ready');getterReady=false;assert.equal(z.arrivals().reason,'native-metadata-unavailable');
-});
-
-// Minimal authored folder DOM. Text outside the native numeric badge throws,
-// so these checks cannot accidentally read chat previews or folder names.
-function folderNode({tag='DIV',classes='',text='',attrs={},children=[]}={}){
-  const node={tagName:tag,attrs,children:[],parentElement:null,isConnected:true,layoutHidden:false,
-    classList:{contains:value=>classes.split(' ').includes(value)},
-    closest(){for(let at=this;at;at=at.parentElement)if(Object.hasOwn(at.attrs,'hidden')||at.attrs['aria-hidden']==='true')return at;return null;},
-    getClientRects(){for(let at=this;at;at=at.parentElement)if(at.layoutHidden)return [];return [{}];},
-    querySelectorAll(selector){
-      const direct=selector.startsWith(':scope > '),part=direct?selector.slice(9):selector;
-      const matches=child=>part.startsWith('.')?child.classList.contains(part.slice(1)):part==='[data-file-hover-open]'?Object.hasOwn(child.attrs,'data-file-hover-open'):part==='i.icon-folder-tabs-chats'?child.tagName==='I'&&child.classList.contains('icon-folder-tabs-chats'):false;
-      const values=[];function walk(parent){for(const child of parent.children){if(matches(child))values.push(child);if(!direct)walk(child);}}walk(this);return values;
-    },querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
-  };
-  Object.defineProperty(node,'textContent',{get(){if(text===null)throw Error('Unrelated names or message text read');return text+this.children.map(child=>child.textContent).join('');},configurable:true});
-  for(const child of children){node.children.push(child);child.parentElement=node;}return node;
-}
-function unreadFixture(platform='telegram-k',options={}){
-  const h=fixture(platform,options),original=h.document.querySelectorAll,roots=new Map(),queries=[];
-  h.document.querySelectorAll=selector=>{queries.push(selector);if(selector.startsWith('script')||selector.startsWith('link'))return original(selector);if(roots.has(selector))return roots.get(selector);if(['.folders-sidebar__folder-item[data-filter-id="0"]','#folders-tabs .menu-horizontal-div-item[data-filter-id="0"]','#FoldersSidebar .custom-scroll','#LeftColumn .ChatFolders .TabList'].includes(selector))return [];throw Error('Unexpected document query: '+selector);};
-  h.global.chatFolders={orderedIds:[2,0,7]};h.global.chats.listIds={active:['1001']};
-  for(const key of ['messages','contacts','authKey','sessionData'])Object.defineProperty(h.global,key,{get(){throw Error('Private global read');}});
-  Object.defineProperty(h.global.chats,'byId',{get(){throw Error('Chat collection read');}});
-  h.api.getCurrentList=()=>{throw Error('Unread must not require a selected chat');};
-  const read=(which=platform)=>plain(h.window[SLOT].unread(which));
-  return {...h,roots,queries,unread:read};
-}
-function kFolder(h,layout,count,options={}){
-  const label=folderNode({classes:layout==='side'?'folders-sidebar__folder-item-name':'menu-horizontal-div-item-span',text:null});
-  const badge=count===null?null:folderNode({classes:layout==='side'?'folders-sidebar__folder-item-badge badge':'badge',text:String(count)});
-  const children=layout==='side'?[label,...(badge?[badge]:[])]:[label];
-  if(layout!=='side'&&badge){label.children.push(badge);badge.parentElement=label;}
-  const row=folderNode({classes:layout==='side'?'folders-sidebar__folder-item':'menu-horizontal-div-item',attrs:{'data-filter-id':'0'},children,text:null});
-  h.roots.set(layout==='side'?'.folders-sidebar__folder-item[data-filter-id="0"]':'#folders-tabs .menu-horizontal-div-item[data-filter-id="0"]',[row]);
-  if(options.hidden)row.attrs['aria-hidden']='true';return {row,label,badge};
-}
-function zFolders(h,layout,count){
-  const rows=h.global.chatFolders.orderedIds.map((id,index)=>{
-    const badge=id===0&&count===null?null:folderNode({tag:'SPAN',text:String(id===0?count:90+index)});
-    if(layout==='side'){
-      const icon=folderNode({tag:'I',classes:'icon icon-folder-tabs-chats'}),owner=folderNode({children:[icon,...(badge?[badge]:[])]});
-      return folderNode({attrs:{'data-file-hover-open':'true'},children:[owner,folderNode({tag:'SPAN',text:null})],text:null});
-    }
-    return folderNode({attrs:{'data-file-hover-open':'true'},children:badge?[badge]:[],text:null});
-  });
-  const root=folderNode({children:rows});h.roots.set(layout==='side'?'#FoldersSidebar .custom-scroll':'#LeftColumn .ChatFolders .TabList',[root]);
-  return {root,rows};
-}
-
-test('TGK两个布局都只读All原生聚合，不要求打开聊天；有数值、增长与原生归零',()=>{
-  for(const layout of ['side','top']){
-    const h=unreadFixture();kFolder(h,layout,1);assert.deepEqual(h.unread(),{state:'ready',count:1});
-    kFolder(h,layout,17);assert.equal(h.unread().count,17);kFolder(h,layout,null);assert.deepEqual(h.unread(),{state:'ready',count:0});
-    assert.deepEqual(h.loads,[]);assert.ok(h.queries.every(selector=>selector.includes('[data-filter-id="0"]')));
-  }
-});
-
-test('TGZ现站All聚合复用新global alias，仍不读取当前聊天或遍历正文',async()=>{
-  for(const layout of ['side','top']){
-    const h=unreadFixture('telegram-z');h.unread();await tick();zFolders(h,layout,4);
-    assert.deepEqual(h.unread(),{state:'ready',count:4});zFolders(h,layout,0);assert.deepEqual(h.unread(),{state:'ready',count:0});
-    assert.deepEqual(h.loads,['shared-load']);
-  }
-});
-
-test('TGK加载前/未知结构不可用；静音和筛选口径沿用原生All，不计算聊天行',()=>{
-  const h=unreadFixture();assert.deepEqual(h.unread(),{state:'unavailable',reason:'models-unconfirmed'});
-  const {row}=kFolder(h,'side',1);row.children.shift();assert.equal(h.unread().state,'unavailable');
-  kFolder(h,'side',0);assert.deepEqual(h.unread(),{state:'ready',count:0},'Native All may exclude muted chats; do not sum another folder');
-});
-
-test('TGK数字滚动使用sr-only目标，零值空徽标优先，不能拼接新旧数字',()=>{
-  const h=unreadFixture(),label=folderNode({tag:'SPAN',classes:'sr-only',text:'12'}),old=folderNode({text:null});
-  const {badge}=kFolder(h,'side',9),hasClass=badge.classList.contains;badge.classList.contains=value=>value==='is-rolling'||hasClass(value);badge.children.push(old,label);old.parentElement=badge;label.parentElement=badge;
-  assert.deepEqual(h.unread(),{state:'ready',count:12});badge.children.pop();assert.equal(h.unread().state,'unavailable');
-  badge.classList.contains=value=>value==='is-badge-empty'||hasClass(value);assert.deepEqual(h.unread(),{state:'ready',count:0});
-});
-
-test('原生计数只接受精确非负整数，不把99+、缩写、非法值或过大数当精确值',()=>{
-  const h=unreadFixture();for(const value of ['99+','1.2K','-1','1.5','NaN','01','1000000001','']){kFolder(h,'side',value);assert.equal(h.unread().state,'unavailable',value);}
-  for(const value of [0,99,1000000000]){kFolder(h,'side',value);assert.deepEqual(h.unread(),{state:'ready',count:value});}
-});
-
-test('隐藏旧布局不混入计数；两个可见All暂时不一致则不可用',()=>{
-  const h=unreadFixture();kFolder(h,'side',1);const old=kFolder(h,'top',99,{hidden:true});assert.equal(h.unread().count,1);
-  delete old.row.attrs['aria-hidden'];assert.equal(h.unread().state,'unavailable');old.row.layoutHidden=true;assert.equal(h.unread().count,1);
-  old.row.layoutHidden=false;kFolder(h,'top',1);assert.equal(h.unread().count,1);
-});
-
-test('TGZ两个布局按原生orderedIds找到非首位All，不读当前筛选或隐藏动画副本',async()=>{
-  for(const layout of ['side','top']){
-    const h=unreadFixture('telegram-z'),{root}=zFolders(h,layout,1);
-    root.children.push(folderNode({attrs:{'aria-hidden':'true'},children:[folderNode({attrs:{'data-file-hover-open':'true'},children:[folderNode({tag:'SPAN',text:'777'})]})]}));
-    assert.deepEqual(h.unread(),{state:'unavailable',reason:'module-unavailable'});await tick();
-    assert.deepEqual(h.unread(),{state:'ready',count:1});zFolders(h,layout,null);assert.deepEqual(h.unread(),{state:'ready',count:0});assert.equal(h.loads.length,1);
-  }
-});
-
-test('TGZ初始化/登出/顺序冲突/无All或无文件夹UI均不可用，不假报零',async()=>{
-  const h=unreadFixture('telegram-z');zFolders(h,'side',1);h.unread();await tick();assert.equal(h.unread().count,1);
-  delete h.global.chats.listIds.active;assert.equal(h.unread().state,'unavailable');h.global.chats.listIds.active=[];
-  h.global.auth.state='authorizationStateWaitPassword';assert.equal(h.unread().state,'unavailable');h.global.auth.state='authorizationStateReady';
-  for(const orderedIds of [[2,7],[0,0],[2,0],[2,'0',7]]){h.global.chatFolders.orderedIds=orderedIds;assert.equal(h.unread().state,'unavailable');}
-  h.global.chatFolders.orderedIds=[2,0,7];h.roots.clear();assert.equal(h.unread().state,'unavailable');
-});
-
-test('TGZ徽标异常与未知图标不猜零，也不靠自定义文件夹的相同图标猜All',async()=>{
-  const h=unreadFixture('telegram-z');let dom=zFolders(h,'side','99+');h.unread();await tick();assert.equal(h.unread().state,'unavailable');
-  dom=zFolders(h,'side',4);assert.equal(h.unread().count,4);dom.rows[1].children[0].children.shift();assert.equal(h.unread().state,'unavailable');
-  dom=zFolders(h,'top',5);h.roots.delete('#FoldersSidebar .custom-scroll');dom.rows[1].children.push(folderNode({tag:'SPAN',text:'7'}));assert.equal(h.unread().state,'unavailable');
-});
-
-test('未读读取只在官方同源正确顶层路径运行，页面离开及模块失败明确不可用',async()=>{
-  const h=unreadFixture();kFolder(h,'side',1);for(const pathname of ['/a/','/other/']){h.location.pathname=pathname;assert.equal(h.unread().reason,'origin-unconfirmed');}h.location.pathname='/k/';
-  h.location.origin='https://untrusted.invalid';assert.equal(h.unread().reason,'origin-unconfirmed');h.location.origin='https://web.telegram.org';h.window.top={};assert.equal(h.unread().reason,'origin-unconfirmed');h.window.top=h.window;
-  assert.equal(h.unread('custom').reason,'origin-unconfirmed');h.listeners.get('pagehide')();assert.equal(h.unread().reason,'models-unconfirmed');
-  const z=unreadFixture('telegram-z');delete z.window[Symbol.for('flyme.telegram.native.v1')];assert.equal(z.unread().reason,'module-unavailable');await tick();assert.equal(z.loads.length,0);
+  counters[0].chatsCount=5;h.global.auth.state='authorizationStateWaitPhoneNumber';
+  assert.equal(read().state,'unavailable');
 });

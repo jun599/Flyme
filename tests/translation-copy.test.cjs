@@ -182,7 +182,7 @@ test('系统菜单复制绑定发起它的聊天view，不依赖菜单回调提�
   const start=source.indexOf("contents.on('context-menu',"),end=source.indexOf("\n  for (const event of",start);assert.ok(start>=0&&end>start);
   const record={},copies=[],failures=[],menus=[];let handler,quitting=false,destroyed=false,live=record,exists=true;
   const contents={on(_event,callback){handler=callback;},isDestroyed:()=>destroyed,copy:()=>copies.push('originating-child'),getURL:()=> 'https://web.whatsapp.com/'};
-  const scope={contents,record,id:'public-pure',navigationEpoch:0,activationTicket:0,views:{get:()=>live},store:{state:{accounts:{some:()=>exists}}},get quitting(){return quitting;},win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{openExternal(){throw Error('Copy must not navigate');}}};
+  const scope={contents,record,id:'public-pure',selectionRevision:0,navigationEpoch:0,activationTicket:0,views:{get:()=>live},store:{state:{accounts:{some:()=>exists}}},get quitting(){return quitting;},win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{openExternal(){throw Error('Copy must not navigate');}}};
   vm.runInNewContext(source.slice(start,end),scope);
   handler({}, {selectionText:'公开译文',isEditable:false});
   const copy=menus[0].find(item=>item.id==='guest-copy-selection');assert.ok(copy?.enabled);assert.equal(copy.role,undefined);
@@ -198,7 +198,7 @@ function imageMenuFixture(){
   const start=source.indexOf("contents.on('context-menu',"),end=source.indexOf("\n  for (const event of",start);
   const record={},copies=[],menus=[],failures=[];let handler;
   const contents={on(_event,callback){handler=callback;},isDestroyed:()=>false,copy:()=>copies.push('text'),copyImageAt:(x,y)=>copies.push([x,y]),getURL:()=> 'https://web.whatsapp.com/'};
-  const scope={contents,record,id:'public-image',navigationEpoch:2,activationTicket:4,currentView:record,views:new Map([['public-image',record]]),store:{state:{accounts:[{id:'public-image'}]}},quitting:false,win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{}};
+  const scope={contents,record,id:'public-image',selectionRevision:0,navigationEpoch:2,activationTicket:4,currentView:record,views:new Map([['public-image',record]]),store:{state:{accounts:[{id:'public-image'}]}},quitting:false,win:{},Menu:{buildFromTemplate(template){menus.push(template);return{popup(){}};}},reportView:(_record,error)=>failures.push(error),shell:{}};
   vm.runInNewContext(source.slice(start,end),scope);
   return {scope,copies,failures,open:params=>{handler({},params);return menus.at(-1);}};
 }

@@ -8,10 +8,32 @@ function harness(){
   const record={navigationRevision:1,view:{webContents:{isDestroyed:()=>false}}},views=new Map([['account',record]]),account={id:'account',platform:'telegram-k',isOff:false},timers=new Map(),writes=[],queries=[];let timerId=0,snapshotReads=0,errors=0;
   const options={views,getAccount:()=>account,getSnapshot:()=>{snapshotReads++;return{jobs:[structuredClone(job)]};},getJob:id=>id===job.id?job:null,binding:async()=>({ready:true,ownerId:'10001'}),query:async(_record,input)=>{queries.push(input);return{ready:true,updates:[{id:'public-operation:0',index:0,state:'applied'}]};},update:input=>{
     assert.deepEqual(Object.keys(input).sort(),['accountId','assetId','attemptId','index','jobId','localUpdateId','ownerId','state','uid']);writes.push(input);for(const receipt of mediaSyncReceipts(findMediaSyncMembers(job,input.uid,input.attemptId),input.index).pending)receipt.localUpdateState=input.state;
-  },onError:()=>errors++,setTimer:(fn,delay)=>{assert.equal(delay,1000);const timer={id:++timerId,unref(){}};timers.set(timer.id,{fn,timer});return timer;},clearTimer:timer=>timers.delete(timer.id)};
+  },onError:()=>errors++,setTimer:(fn,delay)=>{assert.ok([1000,10000].includes(delay));const timer={id:++timerId,unref(){}};timers.set(timer.id,{fn,timer,delay});return timer;},clearTimer:timer=>timers.delete(timer.id)};
   const sync=new MediaLocalSync(options);
-  return{sync,options,job,record,account,views,timers,writes,queries,get snapshotReads(){return snapshotReads;},get errors(){return errors;},fire:async()=>{const next=timers.values().next().value;assert.ok(next,'Expected scheduled own probe');timers.delete(next.timer.id);next.fn();await flush();}};
+  return{sync,options,job,record,account,views,timers,writes,queries,get snapshotReads(){return snapshotReads;},get errors(){return errors;},fire:async(delay=1000)=>{const next=[...timers.values()].find(timer=>timer.delay===delay);assert.ok(next,'Expected scheduled probe/deadline '+delay);timers.delete(next.timer.id);next.fn();await flush();}};
 }
+
+for(const stage of ['binding','query'])test(stage+'只读超时释放槽位；同attempt重读后旧结果也不得写入',async()=>{
+  const h=harness();let release;const original=h.sync[stage];h.sync[stage]=()=>new Promise(resolve=>release=resolve);h.sync.start();await h.fire();await h.fire(10000);
+  assert.equal(h.sync.entries.size,0);assert.equal(h.timers.size,0);assert.equal(h.errors,1);assert.equal(h.writes.length,0);assert.equal(h.job.members[0].status,'complete');
+  h.sync[stage]=original;h.sync.start();release(stage==='binding'?{ready:true,ownerId:'10001'}:{ready:true,updates:[{id:'public-operation:0',index:0,state:'failed'}]});await flush();assert.equal(h.writes.length,0);
+  await h.fire();assert.equal(h.writes.length,1);assert.equal(h.writes[0].state,'applied');assert.equal(h.sync.entries.size,0);
+});
+for(const action of ['drop','close'])test(action+'立即清理挂起只读计时器且迟到拒绝不报错',async()=>{
+  const h=harness();let reject;h.sync.query=()=>new Promise((_,fail)=>reject=fail);h.sync.start();await h.fire();h.sync[action]('account');assert.equal(h.sync.entries.size,0);assert.equal(h.timers.size,0);reject(Error('public late read'));await flush();assert.equal(h.errors,0);assert.equal(h.writes.length,0);
+});
+for(const invalidateQueued of [false,true])test('32个永久挂起观察超时后第33个可执行且重扫不插队，排队owner失效='+invalidateQueued,async()=>{
+  const h=harness(),jobs=Array.from({length:33},(_,index)=>({...structuredClone(h.job),id:'job-'+index}));h.sync.getSnapshot=()=>({jobs});h.sync.getJob=id=>jobs.find(job=>job.id===id);
+  // Each job has a unique read identity, while all share one account.
+  jobs.forEach((job,index)=>{const member=job.members[0];member.attemptId='operation-'+index;member.mediaResults[0].localUpdateId=member.attemptId+':0';});
+  const reads=[];h.sync.query=async(_record,input)=>{reads.push(input.operationId);if(input.operationId!=='operation-32')return new Promise(()=>{});return{ready:true,updates:[{id:'operation-32:0',index:0,state:'applied'}]};};
+  h.sync.update=input=>{h.writes.push(input);jobs[32].members[0].mediaResults[0].localUpdateState=input.state;};
+  h.sync.start();assert.equal(h.sync.entries.size,32);for(let n=0;n<32;n++)await h.fire();assert.equal(reads.length,32);
+  if(invalidateQueued)jobs[32].ownerId='another-owner';
+  await h.fire(10000);h.sync.start();assert.ok(h.sync.entries.size<=32);await h.fire();
+  if(invalidateQueued){assert.equal(reads.includes('operation-32'),false);assert.equal(h.writes.length,0);}else{assert.equal(reads.at(-1),'operation-32');assert.equal(h.writes.length,1);assert.equal(h.writes[0].jobId,'job-32');assert.equal(h.writes[0].state,'applied');}
+  h.sync.close();assert.equal(h.timers.size,0);assert.equal(h.sync.waiting.size,0);
+});
 test('已知ACK的本地同步终态只更新九字段，不改提交/任务结果且不反复复制整个任务库',async()=>{
   const h=harness();h.sync.start();h.sync.start();assert.equal(h.sync.entries.size,1);assert.equal(h.timers.size,1);await h.fire();
   assert.equal(h.writes.length,1);assert.equal(h.job.members[0].mediaResults[0].localUpdateState,'applied');assert.equal(h.job.members[0].mediaResults[0].messageId,'42');assert.equal(h.job.members[0].status,'complete');assert.equal(h.sync.entries.size,0);assert.equal(h.snapshotReads,2);assert.equal(h.errors,0);

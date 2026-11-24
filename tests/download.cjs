@@ -40,7 +40,17 @@ async function main() {
     assert.ok(html.includes('EXE 安装版'));assert.ok(html.includes('覆盖升级'));
     assert.ok(!html.includes('ZIP 便携版 · 无需安装 Node.js'));
     assert.deepEqual(fs.readdirSync(publicDir).sort(),['downloads','index.html','latest.json']);
-    assert.deepEqual(fs.readdirSync(path.join(publicDir,'downloads')).sort(),[path.basename(zip),path.basename(zip)+'.sha256']);
+    const files=[path.basename(zip),path.basename(zip)+'.sha256'];
+    if (fs.existsSync(path.join(build.payload,'resources/signal/runtime.json'))) {
+      const name=`Flyme-${version}-Signal-source.zip`,local=path.join(publicDir,'downloads',name);
+      const sourceHash=await sha256(path.join(path.dirname(build.artifact),name));
+      assert.deepEqual(latest.signalSource,{url:'downloads/'+name,size:fs.statSync(local).size,sha256:sourceHash});
+      assert.equal(await sha256(local),sourceHash);
+      assert.equal(fs.readFileSync(local+'.sha256','utf8'),sourceHash+'  '+name+'\n');
+      assert.ok(html.includes('href="downloads/'+name+'"'));
+      files.push(name,name+'.sha256');
+    }
+    assert.deepEqual(fs.readdirSync(path.join(publicDir,'downloads')).sort(),files.sort());
     console.log('PASS: 安装版页面、版本、SHA-256、EXE 身份与源安装包完全一致，载荷清单通过且不含本机数据；不替代实际安装验收。');
     return;
   }

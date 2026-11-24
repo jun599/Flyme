@@ -2,6 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),{createHash}=require('node:crypto'),{spawnSync}=require('node:child_process');
 const {planRuntimeDependencies}=require('../scripts/copy-runtime-dependencies.cjs');
 const {runtimeFiles,runtimeDirectories}=require('../scripts/package.cjs');
+const {sha256:hashFile}=require('../scripts/prepare-runtime.cjs');
 const root=path.resolve(__dirname,'..');
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const slash=value=>value.replaceAll('\\','/');
@@ -13,15 +14,36 @@ function files(directory,directories=[]){
       const file=path.join(current,entry.name),local=relative?relative+'/'+entry.name:entry.name,stat=fs.lstatSync(file);
       assert.equal(stat.isSymbolicLink(),false,'便携验收拒绝链接：'+file);
       if(stat.isDirectory()){directories.push(local);visit(file,local);}
-      else{assert.ok(stat.isFile(),'便携验收拒绝非普通文件：'+file);result[local]=hash(fs.readFileSync(file));}
+      else{assert.ok(stat.isFile(),'便携验收拒绝非普通文件：'+file);result[local]=hashFile(file);}
     }
   }
   assert.equal(fs.lstatSync(directory).isSymbolicLink(),false,'便携验收拒绝链接目录');visit(directory);return result;
 }
 function cleanEnvironment(input=process.env){
   const env={...input};
-  for(const key of Object.keys(env))if(/^(?:FREE_REBUILD_.*|NODE_PATH|NODE_OPTIONS|ELECTRON_.*|VSCODE_INSPECTOR_OPTIONS|NODE_INSPECT_RESUME_ON_START|PWDEBUG|DEBUG|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$/i.test(key))delete env[key];
+  for(const key of Object.keys(env))if(/^(?:FREE_REBUILD_.*|FREE_SIGNAL_.*|FLYME_SIGNAL_.*|SIGNAL_.*|NODE_CONFIG.*|NODE_PATH|NODE_OPTIONS|ELECTRON_.*|VSCODE_INSPECTOR_OPTIONS|NODE_INSPECT_RESUME_ON_START|PWDEBUG|DEBUG|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$/i.test(key))delete env[key];
   return env;
+}
+function expectedSignal(expected,directories){
+  assert.ok(process.env.FREE_SIGNAL_DISTRIBUTION,'请指定 FREE_SIGNAL_DISTRIBUTION，以便从独立的 Signal win-unpacked 构建核对安装载荷');
+  const source=JSON.parse(fs.readFileSync(path.join(root,'runtime/signal/runtime.json'),'utf8'));
+  assert.equal(source.schema,1);
+  assert.equal(source.protocol,3);
+  const clientDirectories=[];
+  const client=files(path.resolve(process.env.FREE_SIGNAL_DISTRIBUTION),clientDirectories);
+  const prefix='resources/signal/';
+  for(const directory of clientDirectories)directories.add(prefix+'client/'+directory);
+  for(const [file,digest] of Object.entries(client))expected[prefix+'client/'+file]=digest;
+  const artifacts={
+    'client/Signal.exe':client['Signal.exe'],
+    'client/resources/app.asar':client['resources/app.asar'],
+    'SignalWindowHost.exe':hashFile(source.windowHost)
+  };
+  for(const digest of Object.values(artifacts))assert.match(digest,/^[a-f0-9]{64}$/);
+  const metadata={schema:2,protocol:3,upstreamVersion:source.upstreamVersion,upstreamCommit:source.upstreamCommit,artifacts};
+  expected[prefix+'SignalWindowHost.exe']=artifacts['SignalWindowHost.exe'];
+  expected[prefix+'runtime.json']=hash(JSON.stringify(metadata,null,2)+'\n');
+  return {bundles:source.artifacts,version:source.upstreamVersion,files:Object.keys(client).length};
 }
 function expectedPayload(){
   // An independent enumeration prevents a broad packager copy from silently
@@ -47,8 +69,9 @@ function expectedPayload(){
   expected['README.md']=hash(fs.readFileSync(path.join(root,'scripts/package-readme.md')));
   expected['docs/source-provenance.md']=hash(fs.readFileSync(path.join(root,'scripts/package-source-provenance.md')));
   expected['启动.bat']=hash('@echo off\r\ncd /d "%~dp0"\r\nstart "" "Free-Rebuild.exe"\r\n');
+  const signal=expectedSignal(expected,directories);
   for(const file of Object.keys(expected)){let directory=path.posix.dirname(file);while(directory!=='.'){directories.add(directory);directory=path.posix.dirname(directory);}}
-  return {version:metadata.version,electron:fs.readFileSync(path.join(root,'runtime/version'),'utf8').trim(),sourceCount:Object.keys(source).length,dependencyFileCount:Object.keys(dependencyFiles).length,dependencies:plan.packages.map(({name,version,location})=>({name,version,location})),inputs:{'package.json':hash(fs.readFileSync(path.join(root,'package.json'))),'package-lock.json':hash(fs.readFileSync(path.join(root,'package-lock.json')))},source:Object.fromEntries(Object.entries(source).map(([file,digest])=>['src/'+file,digest])),dependencyFiles,directories:[...directories].sort(),files:expected};
+  return {version:metadata.version,electron:fs.readFileSync(path.join(root,'runtime/version'),'utf8').trim(),signal,sourceCount:Object.keys(source).length,dependencyFileCount:Object.keys(dependencyFiles).length,dependencies:plan.packages.map(({name,version,location})=>({name,version,location})),inputs:{'package.json':hash(fs.readFileSync(path.join(root,'package.json'))),'package-lock.json':hash(fs.readFileSync(path.join(root,'package-lock.json')))},source:Object.fromEntries(Object.entries(source).map(([file,digest])=>['src/'+file,digest])),dependencyFiles,directories:[...directories].sort(),files:expected};
 }
 function verifyPayload(target,manifest){
   assert.ok(fs.statSync(path.join(target,'Free-Rebuild.exe')).isFile(),'必须显式指定本次便携候选目录');
@@ -84,7 +107,7 @@ async function main(){
     fs.cpSync(target,candidate,{recursive:true,errorOnExist:true,force:false});verifyPayload(candidate,manifest);
     Object.assign(report,{external,candidate,cwd,profile:path.join(external,'fixture-data')});
     fs.writeFileSync(manifestFile,JSON.stringify({...manifest,sourceRoot:root,target,candidate,external,cwd,profile:report.profile},null,2));
-    const result=spawnSync(process.execPath,[path.join(__dirname,'package-runtime.cjs'),manifestFile,path.join(output,'runtime-results.json')],{cwd,env:cleanEnvironment(),stdio:'inherit',windowsHide:true,timeout:120000});
+    const result=spawnSync(process.execPath,[path.join(__dirname,'package-runtime.cjs'),manifestFile,path.join(output,'runtime-results.json')],{cwd,env:cleanEnvironment(),stdio:'inherit',windowsHide:true,timeout:manifest.signal?270000:120000});
     if(result.error)throw result.error;
     assert.equal(result.status,0,'树外便携运行验收失败：'+result.status);
     const runtime=JSON.parse(fs.readFileSync(path.join(output,'runtime-results.json'),'utf8'));assert.equal(runtime.passed,true);

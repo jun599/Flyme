@@ -3,6 +3,15 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const model=require('../src/account-status.cjs');
 const {resolveAccountStatus:resolve,presentAccountStatus:present}=model;
 const ready={viewExists:true,pageReady:true,pageReadySource:'application-ui'};
+test('WA 单次扫码标记、加载中或与原生连接矛盾时暂缓确认，原生解除配对和持续扫码才提示登录',()=>{
+  const pairing=(state,nativeState,loading=false)=>resolve({viewExists:true,loading,connection:{state,source:'platform-ui'},nativeConnection:nativeState&&{state:nativeState,source:'platform-native'}});
+  for(const result of [pairing('pairing-observed'),pairing('login-required','connected'),pairing('login-required',undefined,true)]){
+    assert.equal(result.state,'confirming-login');assert.equal(result.label,'正在确认登录状态');assert.equal(result.connected,null);
+  }
+  assert.equal(pairing('pairing-observed','login-required',true).state,'login-required');
+  assert.equal(pairing('login-required').state,'login-required');
+  assert.equal(pairing('pairing-observed','offline').state,'offline');
+});
 test('关闭、未开、加载、错误均独立于选中态，不能假称已连接',()=>{
   for(const [input,state]of [[{},'dormant'],[{isOff:true,...ready},'closed'],[{...ready,loading:true},'loading'],[{...ready,error:'private URL/key must not leak'},'error']]){
     const status=resolve(input);assert.equal(status.state,state);assert.equal(status.tone,'neutral');assert.notEqual(status.connected,true);assert.equal(present(status,false).className,'account-not-running');assert.equal(present(status,true).className,'account-not-running');assert.doesNotMatch(status.label,/private|URL|key/);

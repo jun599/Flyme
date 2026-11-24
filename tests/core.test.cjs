@@ -9,6 +9,23 @@ const testRoot=path.resolve(__dirname,'../output/tests');
 fs.mkdirSync(testRoot,{recursive:true});
 const temporary=()=>fs.mkdtempSync(path.join(testRoot,'run-'));
 
+test('退役通知配置仅在内存忽略，保存保留账号、翻译及凭据',()=>{
+  const dir=temporary();try{
+    const file=path.join(dir,'state.json'),store=new Store(file,value=>'sealed:'+value);
+    store.saveAccount({platform:'demo',name:'fixture'});
+    store.saveSettings({theme:'dark',translation:{provider:'openai',endpoint:'https://api.example.test/v1',model:'fixture',apiKey:'fixture-key'}});
+    const expected=structuredClone(new Store(file).state);
+    assert.equal(Object.hasOwn(expected.settings,'messageNotice'),false);assert.equal(Object.hasOwn(expected.settings,'messageSound'),false);
+    for(const mode of ['always','background','off']){
+      fs.writeFileSync(file,JSON.stringify({...expected,settings:{...expected.settings,messageNotice:mode,messageSound:true}}));
+      const before=fs.readFileSync(file,'utf8'),loaded=new Store(file);
+      assert.deepEqual(loaded.state,expected);assert.equal(fs.readFileSync(file,'utf8'),before,'读取旧盘不写盘');
+      loaded.saveSettings({messageNotice:mode,messageSound:true});assert.deepEqual(new Store(file).state,expected);
+      assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(file,'utf8')).settings,'messageNotice'),false);
+    }
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('语音服务默认关闭，独立模型/服务配置复用翻译凭据而不改文字配置',()=>{
   const dir=temporary();try{
     const store=new Store(path.join(dir,'state.json'),value=>'sealed:'+value);

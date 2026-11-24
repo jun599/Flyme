@@ -33,7 +33,7 @@ async function until(callback, timeout = 7000) {
   throw last || new Error('Guest fixture wait timed out');
 }
 const config = platform => ({ platform, translation: { incoming: true, outgoing: true, from: 'auto', to: 'zh', outgoingTo: 'en', group: false, fontSize: 16, fontColor: '#123456' }, settings: { historyTranslation: false, confirmSend: true, doubleInput: false, removeEndpoint: false }, serviceReady: true, ...(platform === 'custom' ? { customSelectors: { incoming: '.custom-message', composer: '#custom-composer', send: '#custom-send' } } : {}) });
-const hostEvents = (id, channel) => electronApp.evaluate((_electron, { id, channel }) => global.chatFixture.events.filter(event => event.guest === id && event.channel === (channel==='new-message'&&['whatsapp','whatsapp-pure'].includes(global.chatFixture.platform(id))?'arrival-candidate':channel)).map(event => event.payload), { id, channel });
+const hostEvents = (id, channel) => electronApp.evaluate((_electron, { id, channel }) => global.chatFixture.events.filter(event => event.guest === id && event.channel === channel).map(event => event.payload), { id, channel });
 const configure = (id, value) => electronApp.evaluate((_electron, { id, value }) => global.chatFixture.config(id, value), { id, value });
 const translations = id => electronApp.evaluate((_electron, id) => global.chatFixture.translations.filter(value => value.guest === id), id);
 let commandSequence = 0;
@@ -51,9 +51,49 @@ async function draft(page, id, text, trigger = 'enter') {
   assert.equal(result.text, text); assert.equal(await page.evaluate(() => fixture.value()), text);
   return result;
 }
+async function verifyWhatsAppSendGuard() {
+  const id = await electronApp.evaluate(() => global.chatFixture.open('whatsapp-guard'));
+  const page = await until(() => electronApp.windows().find(page => page.url() === 'https://web.whatsapp.com/'));
+  await page.waitForFunction(() => !!window.fixture);
+  const editor = page.locator('#main [contenteditable="true"]').first();
+  const results = [];
+  async function attempt(phase, gesture, text) {
+    await editor.fill(text);
+    const before = await page.evaluate(() => fixture.sent.length);
+    if (gesture === 'Enter') await editor.press('Enter');
+    else await page.locator('footer button[aria-label="发送"]').click();
+    const {count, draft} = await page.evaluate(() => ({count:fixture.sent.length, draft:fixture.value()}));
+    results.push({phase, gesture, blocked:count === before, preserved:draft === text});
+  }
+  await attempt('配置加载前', 'Enter', '待加载中文');
+  await attempt('配置加载前', 'click', '待加载中文按钮');
+  const policy = {...config('whatsapp'), translation:{outgoing:false,incoming:false,prohibitChinese:true}};
+  await configure(id, {...policy, translation:{}});
+  await attempt('缺少禁发设置', 'click', 'Pending policy');
+  await configure(id, {...policy, pageToken:'previous-document', translation:{...policy.translation,prohibitChinese:false}});
+  await attempt('上一页的配置', 'Enter', '旧配置');
+  await configure(id, policy);
+  await until(async () => (await hostEvents(id,'status')).some(status => status.supported && status.canCompose));
+  await editor.evaluate(node => {
+    node.dataset.testid = 'conversation-compose-box-input';
+    document.querySelector('#main footer').before(node);
+  });
+  await attempt('备用输入框', 'Enter', 'Edited 草稿');
+  await attempt('备用输入框', 'click', '修改后的草稿');
+  assert.deepEqual(results.filter(item => !item.blocked || !item.preserved), [], '原站发送次数和草稿内容');
+  await editor.fill('Ready');
+  await editor.press('Enter');
+  assert.equal(await page.evaluate(() => fixture.sent.length), 1, '配置加载后允许英文正文');
+  await editor.fill('Ready again');
+  await page.locator('footer button[aria-label="发送"]').click();
+  assert.equal(await page.evaluate(() => fixture.sent.length), 2, '备用输入框的英文按钮发送');
+  await page.close();
+  checks.push('WhatsApp 配置加载前和备用输入框的回车、点击均拦住并保留草稿，配置加载后可发英文');
+}
 async function run() {
   const env = { ...process.env, FREE_CHAT_TEST_PROFILE: profile }; delete env.ELECTRON_RUN_AS_NODE;
   electronApp = await playwright._electron.launch({ executablePath: path.join(fixtureRuntime, 'electron.exe'), cwd: root, env, timeout: 25000 });
+  await verifyWhatsAppSendGuard();
   for (const platform of ['whatsapp', 'telegram-k', 'telegram-z', 'custom', 'demo']) {
     let page, id;
     if (platform === 'whatsapp') { page = await electronApp.firstWindow(); id = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.id); }
@@ -80,13 +120,13 @@ async function run() {
     assert.equal((await translations(id)).length, 1);
     assert.equal((await hostEvents(id, 'context')).at(-1).conversationType, 'private');
     assert.ok((await translations(id))[0].conversationId);
-    const directArrivals=['demo','custom'].includes(platform)?1:0;
-    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'WA/TG DOM cannot bypass native arrival admission; custom/demo retain direct events');
+    const directArrivals=0;
+    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'DOM translation must not publish retired host notification events');
     assert.equal(await page.locator('[data-free-translation] .hg-translate-res').locator('..').evaluate(element => element.style.fontSize), '16px');
     const incomingId = await page.locator('#messages > div').nth(2).getAttribute(platform === 'telegram-k' ? 'data-mid' : platform === 'telegram-z' ? 'data-message-id' : 'data-id');
     await page.evaluate(id => fixture.append('Incoming fixture', { id }), incomingId);
     await delay(100); assert.equal((await translations(id)).length, 1, 'the same message ID must not be uploaded twice');
-    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'duplicate messages must not inflate local new-message counts');
+    assert.equal((await hostEvents(id, 'new-message')).length, directArrivals, 'duplicate messages must not create host notification events');
     const beforeOwn = await translations(id), ownId = await page.evaluate(() => { const id=fixture.append('Own new message', { own: true }); document.body.dataset.unrelated = 'change'; return id; });
     if (platform.startsWith('telegram-')) {
       const ownRow = page.locator(platform==='telegram-k'?`[data-mid="${ownId}"]`:`[data-message-id="${ownId}"]`);
@@ -310,7 +350,7 @@ async function run() {
     const diagnosticResult = await command(id, null, 'get-diagnostics', undefined, '', pageToken);
     assert.equal(diagnosticResult.ok, true, diagnosticResult.error);
     const diagnostics = diagnosticResult.diagnostics;
-    assert.deepEqual(Object.keys(diagnostics).sort(), ['adapter', 'canCompose', 'canRead', 'conversationType', 'events', 'hasStableConversation', 'observedNewMessages', 'pendingCount', 'supported', 'translatedCount']);
+    assert.deepEqual(Object.keys(diagnostics).sort(), ['adapter', 'canCompose', 'canRead', 'conversationType', 'events', 'hasStableConversation', 'pendingCount', 'supported', 'translatedCount']);
     assert.equal(diagnostics.conversationType, 'unknown'); assert.equal(diagnostics.hasStableConversation, false);
     assert.equal(diagnostics.events.length, 100, 'preload diagnostic events are a bounded ring');
     for (const event of diagnostics.events) {
@@ -319,7 +359,7 @@ async function run() {
       assert.ok(['ready', 'config', 'context', 'incoming-error', 'prepare', 'command', 'cancel'].includes(event.kind));
       if (event.code) assert.ok(['unavailable', 'invalid-input', 'cancelled', 'state-changed', 'translation-failed', 'command-failed', 'other'].includes(event.code));
     }
-    for (const name of ['translatedCount', 'pendingCount', 'observedNewMessages']) assert.ok(Number.isInteger(diagnostics[name]) && diagnostics[name] >= 0 && diagnostics[name] <= 100000);
+    for (const name of ['translatedCount', 'pendingCount']) assert.ok(Number.isInteger(diagnostics[name]) && diagnostics[name] >= 0 && diagnostics[name] <= 100000);
     assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE_DIAGNOSTIC|1001@c\.us|1002@c\.us|chat-A|Business original|https?:|file:|pageToken|conversationKey|cookie|apiKey|storage/i);
     assert.equal((await command(id, null, 'get-diagnostics', undefined, '', 'old-page-token')).ok, false);
     assert.equal((await command(id, null, 'get-diagnostics', undefined, '')).ok, false, 'diagnostics require the ready page token');
@@ -332,7 +372,7 @@ async function run() {
     await page.evaluate(() => fixture.removeButton());
     assert.equal((await command(id, missingButton.draftId, 'send', 'No button')).ok, false);
     assert.equal(await page.evaluate(() => fixture.value()), '中文 Keep me');
-    checks.push(platform + ': isolated preload; stable private/group/unknown context; group off and unknown do not upload; object change invalidates drafts; append-only recipient-bound fill; explicit 0/1/10-message context reads with sender evidence, plain text and length limits, stale recipient rejection, no API/send side effect; empty-key local display/clear commands preserve original messages; bounded whitelist diagnostics include no body/storage/identity/credentials and require current ready token even for unknown context; history baseline; real new-message counting; fill/send/cancel and duplicate commands; independent Han guard blocks Enter/button with translation off and all language selections while non-Han or a disabled guard allows native zero-API sends; missing button and stale draft rejected');
+    checks.push(platform + ': isolated preload; stable private/group/unknown context; group off and unknown do not upload; object change invalidates drafts; append-only recipient-bound fill; explicit 0/1/10-message context reads with sender evidence, plain text and length limits, stale recipient rejection, no API/send side effect; empty-key local display/clear commands preserve original messages; bounded whitelist diagnostics include no body/storage/identity/credentials and require current ready token even for unknown context; history baseline; no duplicate host notification; fill/send/cancel and duplicate commands; independent Han guard blocks Enter/button with translation off and all language selections while non-Han or a disabled guard allows native zero-API sends; missing button and stale draft rejected');
   }
   for(const platform of ['telegram-k','telegram-z']){
     const windows=new Set(electronApp.windows()),id=await electronApp.evaluate((_electron,platform)=>global.chatFixture.open(platform),platform);
@@ -430,7 +470,7 @@ async function run() {
   assert.equal((await translations(modernId)).length,0);
   await modernPage.evaluate(()=>{fixture.append('Modern incoming without tail',{direction:false});fixture.append('Modern own without tail',{own:true,direction:false});fixture.append('Unclassified row remains local',{model:false});fixture.append('Wrong remote remains local',{remoteUser:'90099'});});
   await until(async()=>(await translations(modernId)).length===2);
-  assert.equal((await hostEvents(modernId,'new-message')).length,1,'the first incoming row of an empty current chat is new, not swallowed as initial history');
+  assert.equal((await hostEvents(modernId,'new-message')).length,0,'translation does not create host notification events');
   assert.equal((await translations(modernId))[0].text,'Modern incoming without tail');
   assert.equal((await translations(modernId))[1].text,'Modern own without tail');
   assert.equal((await translations(modernId))[1].direction,'self','today own text follows enabled outgoing translation, independently of unread counting');
@@ -470,7 +510,7 @@ async function run() {
   await until(async()=>(await hostEvents(modernId,'context')).at(-1)?.conversationKey==='');
   const conflictAPI=(await translations(modernId)).length,conflictBlocked=(await hostEvents(modernId,'blocked-send')).length;
   await modernPage.locator('[contenteditable]').fill('中文 Conflict draft stays local');await modernPage.locator('[contenteditable]').press('Enter');
-  assert.equal((await until(async()=>(await hostEvents(modernId,'blocked-send'))[conflictBlocked])).code,'unidentified-conversation');
+  assert.equal((await until(async()=>(await hostEvents(modernId,'blocked-send'))[conflictBlocked])).code,'conversation-conflict');
   await modernPage.evaluate(()=>fixture.append('Native header peer incoming despite stale selected row'));
   await until(async()=>(await translations(modernId)).length===conflictAPI+1);
   assert.equal((await translations(modernId)).at(-1).sourceKind,'native-message');
@@ -664,18 +704,18 @@ async function run() {
   assert.equal((await translations(frontierCase.id)).length,0,'a new model without mounted body is not read');
   await frontierCase.page.evaluate(() => fixture.append('New model before its DOM row',{id:'delayed-dom-model',existingModel:true,direction:false}));
   await until(async()=>(await translations(frontierCase.id)).length===1);
-  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,1,'new model eligibility survives later DOM mounting');
+  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,0,'translation does not create host notification events');
   await frontierCase.page.evaluate(() => fixture.remount('delayed-dom-model','New model before its DOM row'));
   await delay(150);
   assert.equal((await translations(frontierCase.id)).length,1,'remounting a previously processed stable ID does not upload it again');
-  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,1);
+  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,0,'translation does not create host notification events');
   await frontierCase.page.evaluate(() => fixture.reuse('reused-row-new-model','A new ID in a reused old DOM row'));
   await until(async()=>(await translations(frontierCase.id)).length===2);
-  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,2,'stable new IDs override the old DOM WeakSet identity');
+  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,0,'translation does not create host notification events');
   await frontierCase.page.evaluate(() => { fixture.removeModel('reused-row-new-model'); fixture.append('Native message remains translatable without an unread tail',{id:'unanchored-model'}); });
   await until(async()=>(await translations(frontierCase.id)).length===3);
   assert.equal((await translations(frontierCase.id)).at(-1).sourceKind,'native-message','losing an unread frontier cannot hide a verified native message');
-  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,2);
+  assert.equal((await hostEvents(frontierCase.id,'new-message')).length,0,'translation does not create host notification events');
   const emptyUnknownCase = await openModernBaselineFixture();
   await emptyUnknownCase.page.evaluate(() => { fixture.clear(); fixture.loading({__x_noEarlierMsgs:false}); });
   await configure(emptyUnknownCase.id,config('whatsapp-pure'));
@@ -698,13 +738,13 @@ async function run() {
   assert.equal((await hostEvents(loadingCase.id,'new-message')).length,0,'an unresolved load batch cannot be reported as new incoming messages');
   await loadingCase.page.evaluate(() => fixture.append('Confirmed append after loading ended',{id:'confirmed-post-loading-model'}));
   await until(async()=>(await translations(loadingCase.id)).length===1);
-  assert.equal((await hostEvents(loadingCase.id,'new-message')).length,1,'a subsequent stable post-frontier append is new');
+  assert.equal((await hostEvents(loadingCase.id,'new-message')).length,0,'translation does not create host notification events');
   await loadingCase.page.evaluate(() => fixture.missingCollection());
   await delay(150);
   const missingCollectionDraft=await draft(loadingCase.page,loadingCase.id,'中文 Outgoing stays usable without incoming model readiness');
   assert.equal((await command(loadingCase.id,missingCollectionDraft.draftId,'cancel')).ok,true);
   assert.equal((await translations(loadingCase.id)).length,1,'missing collection metadata does not fall back to an empty DOM shell');
-  checks.push('Modern WA model frontier only controls unread: ready one-to-sixteen prepended old history stays local; delayed DOM preserves post-frontier eligibility; stable IDs survive reused/remounted nodes; verified native messages remain translatable after a lost collection tail; unknown age stays manual during loading and absent collection does not disable outgoing');
+  checks.push('Modern WA translation history frontier: ready one-to-sixteen prepended old history stays local; delayed DOM preserves post-frontier eligibility; stable IDs survive reused/remounted nodes; verified native messages remain translatable after a lost collection tail; unknown age stays manual during loading and absent collection does not disable outgoing');
   // History and manual classification are explicit local operations, independent of providers.
   const historyPages = new Set(electronApp.windows());
   const historyId = await electronApp.evaluate(() => global.chatFixture.open('custom'));
@@ -918,11 +958,11 @@ async function run() {
   const firstSmart=(await until(async()=>(await hostEvents(smartId,'smart-reply-request')).at(-1))),smartKey=firstSmart.conversationKey,smartToken=firstSmart.pageToken;
   assert.deepEqual(Object.keys(firstSmart).sort(),['configRevision','conversationId','conversationKey','pageToken','replyId'].sort(),'smart invoke carries a bounded request capability, never message text');
   const anchored=await command(smartId,null,'get-context','',smartKey,smartToken,{replyId:firstSmart.replyId});assert.equal(anchored.ok,true);assert.equal(anchored.emotion,'正常');assert.equal(anchored.messages.length,10);
-  assert.deepEqual(anchored.messages[0],{sender:'self',text:'Public context 2'});assert.deepEqual(anchored.messages[1],{sender:'other',text:'译文：Public context 3'});assert.deepEqual(anchored.messages.at(-1),{sender:'other',text:'译文：Public context 11'});
-  assert.equal(anchored.messages.some(value=>/context 1[23]$/.test(value.text)),false,'messages following clicked anchor never enter its context');
+  assert.deepEqual(anchored.messages[0],{sender:'self',text:'Public context 4'});assert.deepEqual(anchored.messages[1],{sender:'other',text:'Public context 5'});assert.deepEqual(anchored.messages.at(-1),{sender:'other',text:'Public context 13'});
+  assert.equal(anchored.messages.some(value=>/context 1[23]$/.test(value.text)),true,'latest original messages after the clicked anchor are included');
   assert.equal((await command(smartId,null,'fill-smart-reply','Fixed public reply',smartKey,smartToken,{replyId:firstSmart.replyId})).ok,true);
   await electronApp.evaluate((_electron,id)=>global.chatFixture.finishSmartReply(id,{filled:true}),smartId);await until(()=>smartButton().isEnabled());assert.equal(await smartPage.locator('#message').inputValue(),'Fixed public reply');assert.equal(await smartPage.evaluate(()=>fixture.sent.length),0);assert.equal(await smartPage.evaluate(()=>fixture.attempts.length),0);
-  checks.push('message-level smart reply: trusted button under translated incoming message; bounded click capability; selected message plus preceding ten with translated-text priority and X/Y sender evidence; future messages excluded; one native replacement without a send');
+  checks.push('message-level smart reply: trusted button under translated incoming message; bounded click capability; latest ten original messages with X/Y sender evidence; clicking an earlier message does not exclude later messages; one native replacement without a send');
 
   await smartButton().click();const secondSmart=await until(async()=>(await hostEvents(smartId,'smart-reply-request'))[1]);
   assert.equal((await command(smartId,null,'get-context','',smartKey,smartToken,{replyId:secondSmart.replyId})).ok,true);

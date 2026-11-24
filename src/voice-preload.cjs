@@ -105,7 +105,7 @@ function reconcileVoiceInMainWorld(command) {
   if(command.action==='scan') {
     // Admissions are a short native-arrival backlog, not retained chat history.
     for(const [key,arrived]of state.arrivals){if(Date.now()-arrived<180000)break;state.arrivals.delete(key);}
-    let automaticReady=false;const telegramNew=new Set();
+    let automaticReady=false;const telegramNew=new Set(),telegramKnown=new Set();
     if(command.automatic===true&&wa){
       let socket;try{socket=field(Reflect.apply(loader,window,['WAWebSocketModel']),'Socket');}catch{}
       const connected=()=>field(socket,'state')==='CONNECTED'&&field(socket,'hasSynced')===true;
@@ -124,7 +124,7 @@ function reconcileVoiceInMainWorld(command) {
           if(!state.telegramBaseline&&Number.isSafeInteger(snapshot.frontier)&&snapshot.frontier>0){state.telegramFrontier=snapshot.frontier;state.telegramBaseline=true;}
           // Keep the initial native history boundary. A higher visible text ID
           // does not prove that a lower new voice has already mounted its media.
-          else if(state.telegramBaseline)for(const value of snapshot.messages||[]){const mid=Number(value.messageId);if(Number.isSafeInteger(mid)&&mid>state.telegramFrontier&&value.self===false&&Number.isSafeInteger(value.timestamp)&&value.timestamp>=state.baselineSecond)telegramNew.add(String(mid));}
+          else if(state.telegramBaseline)for(const value of snapshot.messages||[]){const mid=Number(value.messageId);if(Number.isSafeInteger(mid)&&typeof value.self==='boolean'&&Number.isSafeInteger(value.timestamp)&&value.timestamp>0){telegramKnown.add(String(mid));if(mid>state.telegramFrontier&&value.self===false&&value.timestamp>=state.baselineSecond)telegramNew.add(String(mid));}}
           automaticReady=state.telegramBaseline;
         }
       }catch{}
@@ -136,7 +136,16 @@ function reconcileVoiceInMainWorld(command) {
       if(!item){item={...next,anchor:crypto.randomUUID()};}
       const logical=wa?item.key:String(item.mid),arrived=state.arrivals.get(logical),prior=state.identities.get(logical);
       const admitted=wa?arrived!==undefined&&Date.now()-arrived<180000:telegramNew.has(logical);
-      if(!prior&&state.identities.size<10000)state.identities.set(logical,{identity:crypto.randomUUID(),isNew:automaticReady&&item.self===false&&admitted});
+      if(!prior&&state.identities.size<10000){
+        const unresolved=!wa&&command.automatic===true&&state.telegramBaseline&&Number(logical)>state.telegramFrontier&&item.self===false&&item.timestamp>=state.baselineSecond&&!telegramKnown.has(logical);
+        state.identities.set(logical,{identity:crypto.randomUUID(),isNew:automaticReady&&item.self===false&&admitted,pendingAdmission:unresolved?{message:item.message,owner:tgz?item.owner:item.manager}:null});
+      }
+      // Only an unresolved new candidate may be reconsidered. History, self
+      // messages and a prior definitive rejection never gain auto permission.
+      if(prior?.pendingAdmission){
+        const bound=prior.pendingAdmission.message===item.message&&prior.pendingAdmission.owner===(tgz?item.owner:item.manager);
+        if(!bound||automaticReady&&telegramKnown.has(logical)){prior.pendingAdmission=null;prior.isNew=bound&&admitted&&item.self===false&&item.timestamp>=state.baselineSecond;}
+      }
       state.arrivals.delete(logical);
       item.identity=state.identities.get(logical)?.identity||item.anchor;item.isNew=state.identities.get(logical)?.isNew===true;
       candidates.push(item);if(candidates.length>=100)break;
@@ -204,7 +213,7 @@ function reconcileVoiceInMainWorld(command) {
 (function startVoiceAdapter(){
   const {ipcRenderer,contextBridge}=require('electron');
   if(process.isMainFrame===false||window.top!==window)return;
-  const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[];let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='';
+  const pageToken=crypto.randomUUID(),controls=new Map(),operations=new Map(),queue=[];let config=null,voiceConfig=null,challenge='',enabled=false,stopped=false,generation=0,timer=null,busy=null,lastStatus='',resuming=null,resumeSource='',resumeChallenge='';
   const context=()=>{const key=config?.conversationKey??'',prefix=(config?.platform??'')+':';return key.startsWith(prefix)?{conversationId:key.slice(prefix.length),conversationKey:key}:null;};
   const voiceEnabled=()=>voiceConfig?voiceConfig.enabled:config?.settings?.voiceEnabled===true;
   const translationAllowed=()=>config?.translation?.incoming===true&&(config?.conversationType==='private'||['group','channel'].includes(config?.conversationType)&&config.accountGroupTranslation!==false&&config.translation.group===true);
@@ -213,7 +222,7 @@ function reconcileVoiceInMainWorld(command) {
   const native=(action,anchor,automatic=false)=>contextBridge.executeInMainWorld({func:reconcileVoiceInMainWorld,args:[{action,platform:config?.platform,pageToken,conversationId:context()?.conversationId??'',anchor,automatic:action==='scan'?automaticAllowed():automatic}]});
   function publish(state,reason,count=0){const value={pageToken,challenge,state,reason,count},signature=JSON.stringify(value);if(challenge&&signature!==lastStatus){lastStatus=signature;ipcRenderer.send('free:voice:status',value);}}
   function cancel(showCancelled=false){if(!busy)return;const task=busy;busy=null;try{native('cancel',task.anchor,task.automatic);}catch{}if(task.requestId)ipcRenderer.send('free:voice:cancel',{...task.capability,requestId:task.requestId});if(task.timer)clearInterval(task.timer);task.rejectExtraction?.(new Error('语音翻译已取消'));task.control.operation.state='cancelled';task.control.operation.output='已取消';task.control.button.disabled=false;task.control.cancel.hidden=true;if(showCancelled)task.control.output.textContent=task.control.operation.output;}
-  function disable(){enabled=false;generation++;cancel();queue.length=0;clearInterval(timer);timer=null;for(const control of controls.values())control.wrapper.remove();controls.clear();operations.clear();try{native('disable');}catch{}publish('paused','inspection-or-disabled');}
+  function disable(){enabled=false;resuming=null;generation++;cancel();queue.length=0;clearInterval(timer);timer=null;for(const control of controls.values())control.wrapper.remove();controls.clear();operations.clear();try{native('disable');}catch{}publish('paused','inspection-or-disabled');}
   function current(task){if(!enabled||stopped||busy!==task||generation!==task.generation||!task.control.wrapper.isConnected||task.control.wrapper.parentElement!==task.control.row||task.control.row.getAttribute('data-free-voice-anchor')!==task.anchor)return false;try{return native('validate',task.anchor).state==='current';}catch{return false;}}
   function enqueue(anchor,control,automatic){
     if(!enabled||!challenge||!context()||['queued','running'].includes(control.operation.state))return;
@@ -257,7 +266,7 @@ function reconcileVoiceInMainWorld(command) {
     for(const item of items){
       if(typeof item.anchor!=='string'||!/^[-\w]{8,100}$/.test(item.anchor)||typeof item.identity!=='string'||!/^[-\w]{8,100}$/.test(item.identity))continue;
       const title=automaticAllowed()&&(snapshot.reason==='voice-history-limit'||operations.size>=10000)?'当前会话自动语音记录已达上限，可点击翻译此条语音':automaticAllowed()&&snapshot.automaticReady===false?'自动识别暂不可用，可点击翻译此条语音':'点击后将该条音频发送到你配置的音频转写 API';
-      if(controls.has(item.anchor)){controls.get(item.anchor).button.title=title;continue;}
+      if(controls.has(item.anchor)){const control=controls.get(item.anchor);control.button.title=title;if(item.isNew===true&&item.self===false&&automaticAllowed()&&operations.size<10000&&!control.operation.claimed)enqueue(item.anchor,control,true);continue;}
       const rows=document.querySelectorAll(`[data-free-voice-anchor="${item.anchor}"]`);if(rows.length!==1)continue;
       const wrapper=document.createElement('div');wrapper.setAttribute('data-free-voice-ui','');wrapper.style.cssText='font:13px/1.5 "Microsoft YaHei",sans-serif;white-space:pre-wrap;margin:5px 0;color:inherit';
       const button=document.createElement('button');button.type='button';button.textContent='语音翻译';button.title=title;button.style.cssText='font:inherit;color:#159b75;background:#effaf6;border:1px solid #b9ddd0;border-radius:3px;padding:2px 7px;cursor:pointer';
@@ -276,10 +285,28 @@ function reconcileVoiceInMainWorld(command) {
   function style(control){const size=Number(config?.translation?.fontSize),color=config?.translation?.fontColor;control.output.style.fontSize=`${Number.isFinite(size)?Math.max(10,Math.min(32,size)):16}px`;control.output.style.color=/^#[\da-f]{6}$/i.test(color??'')?color:'#18a058';}
   function semantic(payload){if(!payload||typeof payload!=='object')return '';const {contextOnly,...value}=payload,{fontSize,fontColor,...translation}=payload.translation??{},{voiceEnabled,voiceAuto,...settings}=payload.settings??{};return JSON.stringify({...value,configRevision:0,translation,settings});}
   function configure(){if(stopped||!voiceEnabled()||!translationAllowed()||!['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(config?.platform)||config?.settings?.readOnlyInspection!==false)return;enabled=true;if(challenge)ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();timer=setInterval(scan,400);}
-  ipcRenderer.on('free:voice:challenge',(_event,payload)=>{if(stopped||!payload||Object.keys(payload).length!==1||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;cancel(true);clearQueue();challenge=payload.challenge;lastStatus='';if(enabled){ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();}});
+  function finishResume(){if(!resuming?.restored||challenge===resuming.voiceChallenge)return;resuming=null;configure();}
+  ipcRenderer.on('free:chat:resume',(_event,payload)=>{
+    if(stopped||!enabled&&!resuming||!payload||Object.keys(payload).length!==2||typeof payload.pageToken!=='string'||!payload.pageToken||payload.pageToken!==config?.pageToken&&payload.pageToken!==resumeSource||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge)||payload.challenge===resumeChallenge)return;
+    // The old document remains alive. Revoke work immediately, but keep its
+    // history boundary and claimed operations through the empty-context config.
+    resumeSource=payload.pageToken;resumeChallenge=payload.challenge;
+    resuming={original:resuming?.original??config,voiceChallenge:challenge,nextToken:'',restored:false};generation++;cancel(true);clearQueue();enabled=false;clearInterval(timer);timer=null;
+  });
+  ipcRenderer.on('free:voice:challenge',(_event,payload)=>{if(stopped||!payload||Object.keys(payload).length!==1||typeof payload.challenge!=='string'||!/^[-\w]{8,100}$/.test(payload.challenge))return;cancel(true);clearQueue();challenge=payload.challenge;lastStatus='';if(resuming){finishResume();return;}if(enabled){ipcRenderer.send('free:voice:ready',{pageToken,challenge});scan();}});
   ipcRenderer.on('free:voice:clear',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||payload.pageToken!==pageToken||payload.challenge!==challenge)return;generation++;cancel();queue.length=0;for(const control of controls.values()){control.operation.claimed=true;control.operation.state='manual';control.operation.output='';control.output.textContent='';control.button.disabled=false;control.cancel.hidden=true;}});
   ipcRenderer.on('free:voice:config',(_event,payload)=>{if(!payload||Object.keys(payload).length!==2||typeof payload.enabled!=='boolean'||payload.automatic!==true)return;disable();voiceConfig={enabled:payload.enabled,automatic:payload.automatic};configure();});
   ipcRenderer.on('free:chat:config',(_event,payload)=>{
+    if(resuming){
+      const token=payload?.pageToken,old=resuming.original;
+      if(typeof token==='string'&&/^[-\w]{8,100}$/.test(token)&&token!==old.pageToken&&(!resuming.nextToken||resuming.nextToken===token)&&payload.platform===old.platform){
+        resuming.nextToken=token;
+        if(payload.conversationKey===''&&payload.conversationType==='unknown'){config=payload;return;}
+        if(semantic({...payload,pageToken:old.pageToken})===semantic(old)){config=payload;resuming.restored=true;finishResume();return;}
+      }
+      // A different recipient or policy starts a genuinely new voice scope.
+      disable();config=payload;configure();return;
+    }
     if(enabled&&semantic(config)===semantic(payload)&&voiceEnabled()) {if(config?.configRevision!==payload?.configRevision){generation++;cancel(true);clearQueue();}config=payload;for(const control of controls.values())style(control);scan();return;}
     disable();config=payload;
     configure();

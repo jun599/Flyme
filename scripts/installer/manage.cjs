@@ -1,6 +1,9 @@
 'use strict';
 // Executed by the bundled Electron in Node mode. Never loads application state.
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
+// Electron treats .asar as a virtual directory. Install, verify and roll back
+// the physical archive as one file, exactly as the build-time Node process did.
+const fs=process.versions.electron?require('original-fs'):require('node:fs');
+const path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
 const PRODUCT='free-rebuild-local',MANIFEST='install-manifest.json';
 const UNINSTALL_REGISTRY='Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FreeRebuildLocal';
 const ROOT_FILES=new Set(['Free-Rebuild.exe','README.md','启动.bat','chrome_100_percent.pak','chrome_200_percent.pak','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','ffmpeg.dll','icudtl.dat','LICENSE','LICENSES.chromium.html','resources.pak','snapshot_blob.bin','v8_context_snapshot.bin','version','vk_swiftshader_icd.json','vk_swiftshader.dll','vulkan-1.dll'].map(value=>value.toLowerCase()));
@@ -63,17 +66,31 @@ function checkFiles(root,manifest,{missingAllowed=false}={}){
     if(!fs.statSync(full).isFile()||fs.statSync(full).size!==entry.size||sha256(fs.readFileSync(full))!==entry.sha256)throw Error('程序文件已更改，保留该文件并停止：'+entry.path);
   }
 }
-function powershell(script,target,extra={}){
+function powershell(script,target,extra={},timeout=20000){
   const executable=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
   const testRun=process.env.FREE_INSTALLER_TEST_RUN_SUBKEY;
   if(testRun&&!/^Software\\FreeRebuildInstallerTests\\[0-9a-f-]{36}\\Run$/i.test(testRun))throw Error('测试自启注册表路径不在专属隔离范围');
-  const result=spawnSync(executable,['-NoLogo','-NoProfile','-NonInteractive','-Command','[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);'+script],{windowsHide:true,encoding:'utf8',timeout:20000,env:{...process.env,FREE_REBUILD_INSTALL_TARGET:path.resolve(target),FREE_REBUILD_INSTALL_HELPER_PID:String(process.pid),FREE_REBUILD_INSTALL_RUN_SUBKEY:testRun||'Software\\Microsoft\\Windows\\CurrentVersion\\Run',...extra}});
+  const result=spawnSync(executable,['-NoLogo','-NoProfile','-NonInteractive','-Command','[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);'+script],{windowsHide:true,encoding:'utf8',timeout,env:{...process.env,FREE_REBUILD_INSTALL_TARGET:path.resolve(target),FREE_REBUILD_INSTALL_HELPER_PID:String(process.pid),FREE_REBUILD_INSTALL_RUN_SUBKEY:testRun||'Software\\Microsoft\\Windows\\CurrentVersion\\Run',...extra}});
   if(result.error)throw Error('Windows安装检查无法执行：'+result.error.message);
   return result;
 }
-function checkRunning(target){
-  const result=powershell("$ErrorActionPreference='Stop'; try { $target=[IO.Path]::GetFullPath((Join-Path $env:FREE_REBUILD_INSTALL_TARGET 'Free-Rebuild.exe')); $found=@(Get-CimInstance Win32_Process -Filter \"Name = 'Free-Rebuild.exe'\" | Where-Object { $_.ProcessId -ne [int]$env:FREE_REBUILD_INSTALL_HELPER_PID -and [string]::Equals($_.ExecutablePath,$target,[StringComparison]::OrdinalIgnoreCase) }); if($found.Count -gt 0){ exit 23 }; exit 0 } catch { exit 24 }",target);
-  if(result.status===23)throw Error('此安装目录的 Flyme 仍在运行，请正常退出窗口及托盘后重试；安装器不会强制关闭程序');
+function checkRunning(target,waitMs=0){
+  const result=powershell(String.raw`$ErrorActionPreference='Stop'; try {
+    $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($file in 'Free-Rebuild.exe','resources\signal\client\Signal.exe','resources\signal\SignalWindowHost.exe'){
+      [void]$paths.Add([IO.Path]::GetFullPath((Join-Path $env:FREE_REBUILD_INSTALL_TARGET $file)))
+    }
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while($true){
+      $found=@(Get-CimInstance Win32_Process -Filter "Name='Free-Rebuild.exe' OR Name='Signal.exe' OR Name='SignalWindowHost.exe'" | Where-Object {
+        $_.ProcessId -ne [int]$env:FREE_REBUILD_INSTALL_HELPER_PID -and $paths.Contains($_.ExecutablePath)
+      })
+      if(-not $found.Count){exit 0}
+      if($timer.ElapsedMilliseconds -ge [int]$env:FREE_REBUILD_INSTALL_EXIT_WAIT){exit 23}
+      Start-Sleep -Milliseconds 750
+    }
+  } catch {exit 24}`,target,{FREE_REBUILD_INSTALL_EXIT_WAIT:String(waitMs)},waitMs+20000);
+  if(result.status===23)throw Object.assign(Error('此安装目录的 Flyme 仍在运行，请正常退出窗口及托盘后重试；安装器不会强制关闭程序'),{exitCode:waitMs?23:1});
   if(result.status!==0)throw Error('无法确认此安装目录的程序是否已退出，未改动文件');
 }
 function clearStartup(target){
@@ -165,7 +182,9 @@ function installPayload(source,target,previousHash,currentHash,{running=checkRun
   for(const entry of next.files){const full=below(target,entry.path);if(fs.existsSync(full)&&!oldPaths.has(entry.path.toLowerCase()))throw Error('目标包含同名未知文件，已保留：'+entry.path);}
   const uninstaller=path.join(target,'Uninstall.exe');noLinks(uninstaller);
   if(!previous&&fs.existsSync(uninstaller))throw Error('目标包含未知卸载程序，拒绝覆盖');
-  running(target);links(target);fs.mkdirSync(target,{recursive:true});
+  // Released updaters inherit FLYME_UPDATE_PLAN when they launch this installer.
+  // Their main process may have exited while its embedded clients are still closing.
+  running(target,previous&&process.env.FLYME_UPDATE_PLAN?120000:0);links(target);fs.mkdirSync(target,{recursive:true});
   const recordMap=new Map((previous?.files||[]).map(entry=>[entry.path.toLowerCase(),[entry.path,null]]));for(const entry of next.files)recordMap.set(entry.path.toLowerCase(),[entry.path,entry.sha256]);recordMap.set(MANIFEST,[MANIFEST,currentHash||sha256(fs.readFileSync(path.join(source,MANIFEST)))]);
   if(fs.existsSync(path.join(source,'Uninstall.exe')))recordMap.set('uninstall.exe',['Uninstall.exe',sha256(fs.readFileSync(path.join(source,'Uninstall.exe')))]);
   const records=new Map(recordMap.values()),state=beginTransaction(target,records,{transaction,source,system,writePlan});let mutations=0;
@@ -216,7 +235,7 @@ if(require.main===module){
     }
   }catch(error){
     if(process.env.FREE_REBUILD_INSTALLER_ERROR)try{fs.writeFileSync(process.env.FREE_REBUILD_INSTALLER_ERROR,error.message,'utf16le');}catch{}
-    console.error(error.message);process.exitCode=1;
+    console.error(error.message);process.exitCode=error.exitCode===23?23:1;
   }
 }
 module.exports={PRODUCT,MANIFEST,sha256,relativeFile,noLinks,parseManifest,readManifest,createManifest,checkFiles,installPayload,checkUninstall,beginUninstall,rollbackTransaction,finalizeTransaction,directories};

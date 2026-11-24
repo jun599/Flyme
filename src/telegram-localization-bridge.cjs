@@ -60,15 +60,30 @@ class TelegramLocalizationBridge {
   register(record){
     if(this.entries.has(record.id))this.drop(this.entries.get(record.id).record);
     if(this.getAccount(record.id)?.platform!=='telegram-k')return;
-    const entry={record,epoch:0,timer:null,pending:null,claimed:false,bootstrap:false,signature:'',wake:false};this.entries.set(record.id,entry);record.telegramLocalization=null;
-    const contents=record.view.webContents;
-    contents.on('did-start-navigation',(details,_url,inPlace,mainFrame)=>{if(details?.isMainFrame===true||mainFrame===true){this.reset(entry);if(details?.isSameDocument??inPlace)this.schedule(entry,0);}});
-    contents.on('dom-ready',()=>{this.reset(entry);this.schedule(entry,0);});
-    contents.once('destroyed',()=>this.drop(record));
+    const entry={record,epoch:0,timer:null,pending:null,claimed:false,bootstrap:false,signature:'',wake:false,navigating:false};this.entries.set(record.id,entry);record.telegramLocalization=null;
+    const contents=record.view.webContents;let readyFrame=null,recovery=null;
+    contents.on('did-start-navigation',(details,_url,inPlace,mainFrame)=>{
+      if(!(details?.isMainFrame??mainFrame))return;
+      if(details?.isSameDocument??inPlace){this.reset(entry);this.schedule(entry,0);return;}
+      recovery??=readyFrame===contents.mainFrame?{frame:readyFrame,url:readyFrame.url}:null;
+      entry.navigating=true;this.reset(entry);
+    });
+    contents.on('did-navigate',()=>{readyFrame=null;recovery=null;});
+    contents.on('dom-ready',()=>{readyFrame=contents.mainFrame;recovery=null;entry.navigating=false;this.reset(entry);this.schedule(entry,0);});
+    contents.on('did-stop-loading',()=>{
+      if(!recovery||contents.isDestroyed()||contents.isLoadingMainFrame())return;
+      const prior=recovery;recovery=null;
+      if(contents.mainFrame!==prior.frame||contents.mainFrame.url!==prior.url)return;
+      entry.navigating=false;
+      // reset at navigation start already retired old async results. Restart
+      // observation once; native language ownership/operation guards stay intact.
+      this.schedule(entry,0);
+    });
+    contents.once('destroyed',()=>{readyFrame=null;recovery=null;this.drop(record);});
   }
   reset(entry){entry.epoch++;if(entry.timer!==null)this.clearTimer(entry.timer);if(entry.pending?.watchdog!==undefined)this.clearTimer(entry.pending.watchdog);entry.timer=null;entry.pending=null;entry.claimed=false;entry.bootstrap=false;entry.signature='';entry.record.telegramLocalization=null;}
   current(entry,epoch=entry.epoch){
-    if(this.closed||this.isReadOnly()||this.entries.get(entry.record.id)!==entry||entry.epoch!==epoch||this.views.get(entry.record.id)!==entry.record||entry.record.view.webContents.isDestroyed())return false;
+    if(this.closed||this.isReadOnly()||entry.navigating||this.entries.get(entry.record.id)!==entry||entry.epoch!==epoch||this.views.get(entry.record.id)!==entry.record||entry.record.view.webContents.isDestroyed())return false;
     try{const account=this.getAccount(entry.record.id),contents=entry.record.view.webContents;return account?.platform==='telegram-k'&&!account.isOff&&telegramURL(contents.mainFrame?.url||contents.getURL());}catch{return false;}
   }
   report(entry,status){if(this.entries.get(entry.record.id)!==entry)return;if(JSON.stringify(entry.record.telegramLocalization)===JSON.stringify(status))return;entry.record.telegramLocalization=status;this.onState(entry.record,status);}

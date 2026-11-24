@@ -23,6 +23,15 @@ test('update descriptor rejects foreign URLs, package types, versions and unboun
   assert.equal(validateLatest(latest,'0.2.0').newer,false);
   for(const patch of [{url:'https://evil.invalid/app.exe'},{url:'downloads/../app.exe'},{version:'0.1.35;calc'},{version:'01.1.35'},{size:1024**3+1},{size:-1},{sha256:'bad'},{packageType:'portable'},{platform:'darwin'},{arch:'ia32'}])assert.throws(()=>validateLatest({...latest,...patch},'0.1.34'));
 });
+test('the completed download deadline cannot cancel the installer readiness handshake',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {update,records}=fixture(t,{prepare:async(_plan,{signal})=>{
+    t.mock.timers.tick(10*60*1000);
+    assert.equal(signal.aborted,false);
+  }});
+  assert.equal((await update.run()).phase,'installing');
+  assert.equal(records.quit,1);
+});
 test('download verifies exact bytes before handing off; concurrent clicks share one operation',async t=>{
   const {update,records}=fixture(t);const first=update.run();assert.equal(update.run(),first);await first;
   assert.equal(records.quit,1);assert.equal(records.prepared.length,1);assert.equal(records.requests.length,2);
@@ -97,4 +106,39 @@ test('preparation failure with an unconfirmed process preserves its diagnostics 
 
 test('successful commit transfers ownership without cancelling the prepared helper',async t=>{
   let cancelled=0;const {update,records}=fixture(t,{prepare:async()=>({cancel:async()=>{cancelled++;}})});await update.run();assert.equal(cancelled,0);assert.equal(records.quit,1);
+});
+
+test('one click starts the helper only after a 125-second Signal shutdown',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']});
+  let finish,started;
+  const stopping=new Promise(resolve=>{started=resolve;});
+  const {update,records}=fixture(t,{
+    pauseClients:()=>{started();return new Promise(resolve=>{finish=resolve;});}
+  });
+  const result=update.run();
+  await Promise.race([stopping,result]);
+  assert.equal(records.prepared.length,0);
+  t.mock.timers.tick(125000);
+  assert.equal(records.quit,0);
+  assert.equal(records.prepared.length,0);
+  finish();
+  assert.equal((await result).phase,'installing');
+  assert.equal(records.prepared.length,1);
+  assert.equal(records.quit,1);
+});
+
+test('failed shutdown, cancellation and helper preparation release paused accounts without committing',async t=>{
+  for(const step of ['shutdown','cancel','helper']){
+    let resumed=0,helpers=0;
+    const {update,records,directory}=fixture(t,{
+      pauseClients:async()=>{if(step==='shutdown')throw Error('Signal 退出失败');if(step==='cancel')update.close();},
+      resumeClients:async()=>{resumed++;},
+      prepare:async()=>{helpers++;throw Error('安装助手失败');}
+    });
+    await assert.rejects(update.run(),step==='shutdown'?/退出失败/:step==='cancel'?/取消/:/助手失败/);
+    assert.equal(resumed,1);
+    assert.equal(helpers,step==='helper'?1:0);
+    assert.equal(records.quit,0);
+    assert.deepEqual(fs.readdirSync(path.join(directory,'cache')),[]);
+  }
 });

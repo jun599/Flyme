@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('free',Object.freeze({
   onView:callback=>subscribe('free:view',callback),
   onChat:callback=>subscribe('free:chat',callback),
   onAI:callback=>subscribe('free:ai',callback),
+  onSmartReplyResult:callback=>subscribe('free:smart-reply-result',callback),
   onMessageJobs:callback=>subscribe('free:message-jobs',callback),
   onNotice:callback=>subscribe('free:notice',callback)
 }));

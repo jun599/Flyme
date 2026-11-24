@@ -1,7 +1,7 @@
 'use strict';
 
 const SEND_TYPES=Object.freeze(['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm']);
-function supportsTaskMedia(platform,refs){return ['whatsapp','telegram-k'].includes(platform)&&Array.isArray(refs)&&refs.length>0&&refs.length<=50&&refs.every(ref=>ref&&SEND_TYPES.includes(ref.type)&&typeof ref.assetId==='string'&&typeof ref.sha256==='string');}
+function supportsTaskMedia(platform,refs){return ['whatsapp','telegram-k','telegram-z'].includes(platform)&&Array.isArray(refs)&&refs.length>0&&refs.length<=50&&refs.every(ref=>ref&&SEND_TYPES.includes(ref.type)&&typeof ref.assetId==='string'&&typeof ref.sha256==='string');}
 
 // This fixed function alone is serialized into the account's main world. It
 // receives bounded chunks of already-owned task bytes, never paths or secrets.
@@ -12,9 +12,9 @@ async function runTaskMediaPlatform(input) {
   const own=(object,key)=>object&&(typeof object==='object'||typeof object==='function')?Object.getOwnPropertyDescriptor(object,key):undefined;
   const read=(object,key)=>{for(let at=object,n=0;at&&n<8;at=Object.getPrototypeOf(at),n++){const d=own(at,key);if(d)return Object.hasOwn(d,'value')?d.value:typeof d.get==='function'?Reflect.apply(d.get,object,[]):undefined;}};
   const denied=code=>({ready:false,submitted:false,state:'not-submitted',code});
-  if(!input||!['restore-progress','allocate','append','finish','commit-item','commit-album','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k'].includes(input.platform))return denied('invalid-media-operation');
-  if(input.platform==='whatsapp'?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!/^\/k(?:\/|$)/.test(location.pathname))return denied('platform-origin-unconfirmed');
-  const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':'free.rebuild.message.telegram.v1'),state=own(window,slot)?.value;
+  if(!input||!['restore-progress','allocate','append','finish','commit-item','commit-album','release','sync-status','retain-cache','clear-cache'].includes(input.action)||!['whatsapp','telegram-k','telegram-z'].includes(input.platform))return denied('invalid-media-operation');
+  if(input.platform==='whatsapp'?location.origin!=='https://web.whatsapp.com':location.origin!=='https://web.telegram.org'||!(input.platform==='telegram-k'?/^\/k(?:\/|$)/:/^\/a(?:\/|$)/).test(location.pathname))return denied('platform-origin-unconfirmed');
+  const slot=Symbol.for(input.platform==='whatsapp'?'free.rebuild.message.whatsapp.v2':input.platform==='telegram-k'?'free.rebuild.message.telegram.v1':'flyme.telegram.a.jobs.v1'),state=own(window,slot)?.value;
   const types=['image/png','image/jpeg','image/gif','image/webp','video/mp4','video/quicktime','video/webm'];
   const validMedia=ref=>ref&&types.includes(ref.type)&&Number.isSafeInteger(ref.size)&&ref.size>=1&&ref.size<=100*1024*1024&&typeof ref.name==='string'&&ref.name.length>0&&ref.name.length<=255&&!/[\0-\x1f/\\]/.test(ref.name)&&typeof ref.sha256==='string'&&/^[0-9a-f]{64}$/.test(ref.sha256)&&typeof ref.assetId==='string';
   const mediaKey=ref=>JSON.stringify([ref.assetId,ref.name,ref.type,ref.size,ref.sha256]);
@@ -36,7 +36,7 @@ async function runTaskMediaPlatform(input) {
     state.mediaFileReferences=references;return{ready:true,submitted:false,cacheRetained:true};
   }
   if(typeof input.operationId!=='string'||!/^[-\w]{8,100}$/.test(input.operationId))return denied('invalid-media-operation');
-  const operation=state?.operations.get(input.operationId);
+  const operation=state?.operations.get(input.operationId)??(input.action==='release'?state?.nativeMediaOperations?.get(input.operationId):undefined);
   if(input.action==='sync-status'){
     const updates=state?.localUpdates;if(!(updates instanceof Map))return{ready:true,submitted:false,updates:[]};
     return{ready:true,submitted:false,updates:[...updates.values()].filter(value=>value.ownerId===input.ownerId&&value.operationId===input.operationId).map(value=>({id:value.id,index:value.index,state:value.state}))};
@@ -44,9 +44,16 @@ async function runTaskMediaPlatform(input) {
   if(!operation||operation.ownerId!==input.ownerId||operation.prepared!==true||typeof operation.current!=='function')return denied('prepared-operation-unavailable');
   if(input.action==='release'){
     if(operation.mediaActive)return{ready:false,submitted:false,uncertain:true,code:'native-submit-result-uncertain'};
-    operation.transfer=null;operation.mediaBatch=null;state.operations.delete(input.operationId);return{ready:true,released:true,submitted:false};
+    // Local acceptance is a durable receipt, not completion of the native
+    // sender. Keep the host's target turn until all original calls settle.
+    operation.releasing=true;
+    if(operation.nativePending?.size)await Promise.allSettled([...operation.nativePending]);
+    if(input.platform==='telegram-z')await operation.releaseMedia?.();
+    operation.transfer=null;operation.mediaBatch=null;
+    if(state.operations.get(input.operationId)===operation)state.operations.delete(input.operationId);
+    return{ready:true,released:true,submitted:false,...(input.platform==='telegram-z'&&operation.nativeFailed?{code:'native-submit-failed-after-acceptance'}:{})};
   }
-  const current=(allowCancelled=false)=>operation.current(allowCancelled)&&state.operations.get(input.operationId)===operation;
+  const current=(allowCancelled=false)=>!operation.releasing&&operation.current(allowCancelled)&&state.operations.get(input.operationId)===operation;
   if(!current())return denied('login-session-changed');
   const advanceCursor=index=>{while(operation.mediaSkipped?.has(index))index++;return index;};
   if(input.action==='restore-progress'){
@@ -107,9 +114,11 @@ async function runTaskMediaPlatform(input) {
           if([getPn,getLid,raw,create,prepRaw,send,keyClass,keyToString].some(fn=>typeof fn!=='function')||keyToString===Object.prototype.toString||read(resultKinds,'OK')===undefined)return denied('native-media-contract-unavailable');
           transfer.contract={prefs,getPn,getLid,rawModule,raw,opaque,create,prepModule,prepRaw,send,resultKinds,keyClass,keyPrototype,keyToString};
         }catch{return denied('native-media-contract-unavailable');}
+      }else if(input.platform==='telegram-z'){
+        if(typeof operation.prepareMedia!=='function'||typeof operation.commitMedia!=='function')return denied('native-media-contract-unavailable');
       }else if(typeof operation.manager!=='function'||!operation.inputPeer)return denied('native-media-contract-unavailable');
       let metadata=transfer.metadata;
-      if(input.platform==='telegram-k'&&!metadata){
+      if(['telegram-k','telegram-z'].includes(input.platform)&&!metadata){
         if(ref.type.startsWith('image/')){
           const bitmap=await createImageBitmap(file);try{metadata={width:bitmap.width,height:bitmap.height};}finally{bitmap.close();}
           if(ref.type==='image/gif'){
@@ -145,7 +154,7 @@ async function runTaskMediaPlatform(input) {
   if(!transfer.file||!current())return denied('media-transfer-unavailable');
   if((input.action==='commit-item'||albumCommit)&&!transfer.native)return denied('media-preparation-required');
   if(album&&input.action==='commit-item')return denied('media-album-commit-required');
-  const captionIndex=input.platform==='telegram-k'||input.platform==='whatsapp'&&operation.kind==='broadcast'?0:operation.mediaList.length-1;
+  const captionIndex=input.platform==='whatsapp'&&operation.kind==='cron'?operation.mediaList.length-1:0;
   const caption=input.index===captionIndex?operation.text:'';
   const receipt=(messageId,extra={})=>({ready:true,ownerId:operation.ownerId,submitted:true,state:'submitted',mediaSubmitted:1,receipts:[{index:input.index,assetId:ref.assetId,messageId,status:'submitted',...extra}],...extra});
   const batch=albumCommit?operation.mediaBatch:[{index:input.index,ref,transfer}];
@@ -155,6 +164,23 @@ async function runTaskMediaPlatform(input) {
   }
   operation.mediaActive=true;let handedOff=false;
   try{
+    if(input.platform==='telegram-z'){
+      // The A adapter owns its captured native API/chat and receipt correlation.
+      // Shared bytes, metadata and cache stay here; preparation cannot send.
+      if(input.action==='finish'){
+        const prepared=await operation.prepareMedia({file:transfer.file,ref,index:input.index,metadata:transfer.metadata});
+        if(!current()||operation.transfer!==transfer)return denied('native-media-interrupted');
+        if(!prepared||typeof prepared!=='object')return denied('native-media-preparation-unconfirmed');
+        transfer.native=prepared;return{ready:true,finished:true,itemPrepared:true,submitted:false};
+      }
+      transfer.called=true;handedOff=true;
+      const result=await operation.commitMedia({prepared:transfer.native,index:input.index,caption});
+      if(!current(true))return unknown('native-media-result-uncertain');
+      if(result?.submitted!==true)return result?.submitted===false?result:unknown('native-media-result-unconfirmed');
+      const item=result.receipts?.[0];
+      if(result.ready!==true||result.ownerId!==operation.ownerId||typeof operation.targetUid!=='string'||result.targetUid!==operation.targetUid||result.state!=='submitted'||result.uncertain===true||result.mediaSubmitted!==1||!Array.isArray(result.receipts)||result.receipts.length!==1||item?.index!==input.index||item.assetId!==ref.assetId||item.status!=='submitted'||typeof item.messageId!=='string'||!item.messageId||item.messageId.length>512||/[\0-\x1f]/.test(item.messageId))return unknown('native-media-result-unconfirmed');
+      operation.mediaCursor=advanceCursor(input.index+1);operation.transfer=null;return result;
+    }
     if(input.platform==='whatsapp'){
       const loader=state.loader,load=name=>Reflect.apply(loader,window,[name]),serial=wid=>{const user=read(wid,'user'),server=read(wid,'server'),value=read(wid,'_serialized');return typeof user==='string'&&value===user+'@'+server?user+'@'+(server==='s.whatsapp.net'?'c.us':server):'';};
       const{prefs,getPn,getLid,rawModule,raw,opaque,create,prepModule,prepRaw,send,resultKinds,keyClass,keyPrototype,keyToString}=transfer.contract||{};
@@ -244,6 +270,9 @@ async function runTaskMediaPlatform(input) {
         // Do not cancel or replace this promise after local acceptance: native
         // code still sets FAILED on its model if upload/send later fails.
         const nativeResult=Promise.resolve(Reflect.apply(send,undefined,[{chat:operation.chat,prep,options}])).then(result=>({result}),error=>({error}));
+        const pending=operation.nativePending??=new Set(),nativeOperations=state.nativeMediaOperations;
+        pending.add(nativeResult);nativeOperations.set(input.operationId,operation);
+        nativeResult.then(()=>{pending.delete(nativeResult);if(!pending.size&&nativeOperations.get(input.operationId)===operation)nativeOperations.delete(input.operationId);});
         checkLocal();outcome=await Promise.race([nativeResult,localAccepted]);
         // A synchronous native failure can follow the final model event in the
         // same turn. Never retain the earlier acceptance over its failed model.

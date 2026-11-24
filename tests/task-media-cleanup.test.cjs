@@ -14,7 +14,7 @@ function harness(t){
   // cleanup must not rely on a test-only reimplementation of their ordering.
   const main=fs.readFileSync(path.resolve(__dirname,'../src/main.cjs'),'utf8'),start=main.indexOf('onStateChange:manager=>{const removed='),end=main.indexOf('}});',start),actionStart=main.indexOf('messageJobAction:async '),actionEnd=main.indexOf(',\n  saveAIHistory:',actionStart);
   assert.ok(start>=0&&end>start&&actionStart>=0&&actionEnd>actionStart);
-  const context=vm.createContext({messageJobCount:0,quitting:false,messageJobProgress:{publish(){},read(){return manager.snapshot();}},messageJobMetrics:{setActive(){}},mediaTransferTurns:new Map(),mediaLocalSync:{start(){}},retainTaskMediaCaches(){},taskMediaBridge:bridge,nativeSubmits:{pending:()=>false}});
+  const context=vm.createContext({messageJobCount:0,quitting:false,messageJobProgress:{publish(){},read(){return manager.snapshot();}},messageJobMetrics:{setActive(){}},mediaLocalSync:{start(){}},retainTaskMediaCaches(){},taskMediaBridge:bridge,nativeSubmits:{pending:()=>false}});
   const onStateChange=vm.runInContext('('+main.slice(start+'onStateChange:'.length,end+1)+')',context);
   manager=new MessageJobs({storage:{load:()=>h.saved,save:async state=>{if(h.fail)throw Error('Public fixture write failed');if(h.hold)await h.hold.promise;h.saved=structuredClone(state);}},supportsMedia:true,onStateChange});context.messageJobs=manager;
   const action=vm.runInContext('('+main.slice(actionStart+'messageJobAction:'.length,actionEnd)+')',context);

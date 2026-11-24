@@ -74,7 +74,7 @@ test('平台未读变化保留已聚焦按钮和其他平台节点，不重建�
     h.scope.accountUnread.set('wa-one',count);h.scope.accountUnread.set('wa-two',900);h.render();
     assert.equal(h.button('whatsapp'),button,'未读变化不得替换键盘正在使用的平台按钮');assert.equal(h.button('telegram-k'),other);assert.equal(button.isConnected,true);assert.equal(h.document.activeElement,button);
     const badge=button.querySelector('.unread-badge');
-    if(!count)assert.equal(badge,null);else{assert.equal(badge.tagName,'SMALL');assert.equal(String(badge.textContent),String(Math.min(99,count)));assert.equal(badge.getAttribute('title'),`未读 / 本地新消息 ${count} 条，按各账号来源汇总`);assert.equal(badge.getAttribute('aria-label'),`未读 / 本地新消息 ${count} 条`);}
+    if(!count)assert.equal(badge,null);else{assert.equal(badge.tagName,'SMALL');assert.equal(String(badge.textContent),String(Math.min(99,count)));assert.equal(badge.getAttribute('title'),`平台未读合计 ${count}`);assert.equal(badge.getAttribute('aria-label'),`平台未读合计 ${count}`);}
   }
   assert.equal(h.rail.replacements,1);assert.equal(h.document.focusCalls,1,'刷新不能通过抢回焦点掩盖节点被替换');
 });
@@ -107,4 +107,16 @@ test('平台排序、图标、激活入口和账号增删仍按当前结构更�
   h.scope.activePlatformFamily='telegram-k';h.render();assert.doesNotMatch(h.button('whatsapp').getAttribute('class'),/ active$/);assert.match(h.button('telegram-k').getAttribute('class'),/ active$/);
   h.state.accounts=h.state.accounts.filter(account=>account.platform!=='telegram-k');h.render();assert.deepEqual(order(),['whatsapp']);
   h.state.accounts.push({id:'pure-one',platform:'whatsapp-pure'});h.render();assert.deepEqual(order(),['whatsapp','whatsapp-pure']);assert.equal(h.button('whatsapp-pure').querySelector('.unread-badge'),null);
+});
+
+
+test('平台聚合有未同步账号显示问号及已知小计，关闭账号不阻止同步完成',()=>{
+  const h=platformRailFixture();h.state.accounts.find(account=>account.id==='wa-two').isOff=false;
+  h.scope.accountUnread.set('wa-one',5);h.scope.accountUnread.set('wa-two',null);h.render();
+  const button=h.button('whatsapp');button.focus();const badge=button.querySelector('.unread-badge');
+  assert.equal(badge.textContent,'?');assert.match(badge.getAttribute('title'),/1 个账号待同步.*合计 5/);
+  h.scope.accountUnread.set('wa-two',2);h.render();assert.equal(button.querySelector('.unread-badge'),badge);assert.equal(String(badge.textContent),'7');assert.equal(badge.getAttribute('title'),'平台未读合计 7');
+  h.scope.accountUnread.set('wa-two',null);h.state.accounts.find(account=>account.id==='wa-two').isOff=true;h.render();assert.equal(String(badge.textContent),'5');
+  h.scope.accountUnread.set('wa-one',null);h.render();assert.equal(badge.textContent,'?');assert.match(badge.getAttribute('title'),/1 个账号待同步/);
+  assert.equal(h.document.activeElement,button);assert.equal(h.rail.replacements,1);
 });

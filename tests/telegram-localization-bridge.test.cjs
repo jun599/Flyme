@@ -4,13 +4,29 @@ const {TelegramLocalizationBridge,statusOf,telegramURL}=require('../src/telegram
 const intentId='11111111-1111-4111-8111-111111111111';
 const defer=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
 function harness({enabled=true,readOnly=false,url='https://web.telegram.org/k/',platform='telegram-k'}={}){
-  const contents=new EventEmitter();contents.mainFrame={url};contents.getURL=()=>contents.mainFrame.url;contents.isDestroyed=()=>false;
+  const contents=new EventEmitter();contents.mainFrame={url};contents.getURL=()=>contents.mainFrame.url;contents.isDestroyed=()=>false;contents.loading=false;contents.isLoadingMainFrame=()=>contents.loading;
   const record={id:'public-a',navigationRevision:1,view:{webContents:contents}},account={id:record.id,platform,isOff:false},views=new Map([[record.id,record]]),timers=new Set(),calls=[],reports=[];let intent=enabled?{id:intentId,revision:1}:null,claims=0,claimFailure=false,handler;
   const settings={enabled,readOnly};const bridge=new TelegramLocalizationBridge({views,getAccount:()=>account,getEnabled:()=>settings.enabled,isReadOnly:()=>settings.readOnly,getIntent:()=>intent,claimAccount:()=>{if(claimFailure)throw Error('Public journal write failure');claims++;return {...intent,bootstrap:claims===1};},run:(record,input)=>{calls.push({...input});return handler?handler(record,input):{...receipt(input),state:'ready',appliedLanguage:'zh-hans',persisted:true,markerEstablished:true};},onState:(record,status)=>reports.push(status),setTimer:(fn,ms)=>{const timer={fn,ms};timers.add(timer);return timer;},clearTimer:timer=>timers.delete(timer)});
   bridge.register(record);const entry=()=>bridge.entries.get(record.id),tick=()=>bridge.tick(entry());
   return {bridge,record,account,views,contents,timers,calls,reports,settings,entry,tick,setIntent:value=>intent=value,setHandler:value=>handler=value,setClaimFailure:value=>claimFailure=value,get claims(){return claims;}};
 }
 const receipt=input=>({accountId:input.accountId,intentId:input.intentId,revision:input.revision,state:'waiting',code:'',markerEstablished:false});
+
+test('取消TG导航重新启动语言观察，旧操作回执无效，重复stop不重置新观察',async()=>{
+ const h=harness(),gate=defer();h.contents.emit('dom-ready');h.setHandler(()=>gate.promise);const old=h.tick();
+ h.contents.loading=true;h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});h.contents.emit('did-stop-loading');assert.equal(h.timers.size,0);
+ h.contents.loading=false;h.contents.emit('did-stop-loading');assert.equal(h.timers.size,1);assert.equal([...h.timers][0].ms,0);const epoch=h.entry().epoch;
+ h.contents.emit('did-stop-loading');assert.equal(h.entry().epoch,epoch);assert.equal(h.timers.size,1);
+ gate.resolve({...receipt(h.calls[0]),state:'ready',appliedLanguage:'zh-hans'});await old;assert.equal(h.record.telegramLocalization,null);
+ h.setHandler((_record,input)=>({...receipt(input),state:'ready',appliedLanguage:'zh-hans'}));await h.tick();assert.equal(h.record.telegramLocalization.state,'ready');assert.equal(h.calls.length,2);h.bridge.close();
+});
+
+test('TG已提交新文档或frame/URL改变不得恢复旧观察，正常dom-ready和同文档不会重复初始化',()=>{
+ for(const change of [h=>{h.contents.mainFrame={url:h.contents.mainFrame.url};},h=>{h.contents.mainFrame.url+='other';},h=>h.contents.emit('did-navigate'),h=>h.contents.emit('dom-ready'),h=>h.bridge.close(),h=>h.settings.readOnly=true,h=>h.account.isOff=true,h=>h.views.clear()]){
+  const h=harness();h.contents.emit('dom-ready');h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});change(h);const timers=h.timers.size,epoch=h.entry()?.epoch;h.contents.emit('did-stop-loading');assert.equal(h.timers.size,timers);assert.equal(h.entry()?.epoch,epoch);h.bridge.close();
+ }
+ const h=harness();h.contents.emit('dom-ready');h.contents.emit('did-start-navigation',{isMainFrame:true,isSameDocument:true});const epoch=h.entry().epoch;h.contents.emit('did-stop-loading');assert.equal(h.entry().epoch,epoch);assert.equal(h.timers.size,1);h.bridge.close();
+});
 
 test('默认false无历史意图、readonly、非TGK和非精确来源均不会调用网页语言函数',async()=>{
   const disabled=harness({enabled:false});await disabled.tick();assert.deepEqual(disabled.record.telegramLocalization,{state:'off'});assert.equal(disabled.calls.length,0);assert.equal(disabled.claims,0);

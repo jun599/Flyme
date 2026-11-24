@@ -1,6 +1,6 @@
 'use strict';
 const {performance,monitorEventLoopDelay}=require('node:perf_hooks');
-const PHASES=new Set(['media-queue','binding','target-total','read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']);
+const PHASES=new Set(['interval-configured','interval-remaining','dispatch-overdue','target-cycle','target-prepare','target-finalize','state-save','media-queue','binding','target-total','read-verify','media-transfer','native-prepare','durable-intent','native-submit','durable-ack']);
 
 // Bounded local diagnostic numbers only: no recipients, message text or keys.
 class MessageJobMetrics {

@@ -13,7 +13,17 @@
     if(input.isOff===true)return result('closed','会话已关闭','session-closed',{connected:false});
     if(input.error===true||typeof input.error==='string'&&input.error.length>0)return result('error','网页异常','view-error',{connected:false});
     if(!exists)return result('dormant','网页未打开','view-not-created');
-    const c=input.connection;
+    const page=input.connection;
+    const native=input.nativeConnection?.source==='platform-native'?input.nativeConnection:null;
+    const pairing=page?.source==='platform-ui'&&['pairing-observed','login-required'].includes(page.state);
+    let c=native??page;
+    if(page?.state==='offline')c=page;
+    if(pairing&&native?.state!=='login-required'&&native?.state!=='offline'){
+      if(page.state==='pairing-observed'||native?.state==='connected'||input.loading===true){
+        return result('confirming-login','正在确认登录状态','pairing-unconfirmed',{running:true,source:'platform-ui'});
+      }
+      c=page;
+    }
     const state=c&&typeof c==='object'&&!Array.isArray(c)&&connectionSources.has(c.source)?c.state:'unknown';
     const source=state!=='unknown'?c.source:'host';
     // Explicit loss of connectivity/login supersedes a previously ready UI.

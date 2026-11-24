@@ -352,12 +352,12 @@ test('Google选择保留自购API配置，实际服务不带密钥，换地址�
 
 test('明确本地设置字段完整持久化、无效值不会部分保存',()=>isolated(store=>{
   assert.equal(store.state.settings.ai.endpoint,'https://api.openai.com/v1');assert.equal(store.state.settings.ai.model,'');
-  const input={locale:'vi',layout:'vertical',historyTranslation:true,doubleInput:true,confirmSend:false,removeEndpoint:true,startMinimized:true,hardwareAcceleration:false,messageSound:false,messageNotice:'off',helperStyle:'page',closeToTray:true,spellcheck:true,pauseTransFromSelf:false,tgChinese:true,wsArchive:false};
+  const input={locale:'vi',layout:'vertical',historyTranslation:true,doubleInput:true,confirmSend:false,removeEndpoint:true,startMinimized:true,hardwareAcceleration:false,helperStyle:'page',closeToTray:true,spellcheck:true,pauseTransFromSelf:false,tgChinese:true,wsArchive:false};
   store.saveSettings(input);const restored=new Store(store.file);
   for (const [key,value] of Object.entries(input)) assert.equal(restored.state.settings[key],value,key);
   const snapshot=JSON.stringify(store.state);
   assert.throws(()=>store.saveSettings({theme:'dark',layout:'grid'}),/无效/);
-  assert.throws(()=>store.saveSettings({messageSound:'false'}),/开关/);
+  assert.throws(()=>store.saveSettings({hardwareAcceleration:'false'}),/开关/);
   assert.equal(JSON.stringify(store.state),snapshot);
 }));
 

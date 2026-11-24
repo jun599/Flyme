@@ -7,7 +7,7 @@ const rendererSource=fs.readFileSync(require.resolve('../src/renderer/app.js'),'
 // This does not load an original script, Electron, a real profile or any OS API.
 function uiHarness(persisted=false){
   const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,value:'',checked:false,disabled:false,hidden:true,textContent:'',dataset:{},closest:()=>null});return nodes.get(id);};
-  const values={'setting-theme':'light','setting-layout':'horizontal','setting-helper-style':'panel','setting-message-notice':'background','setting-client-show-type':'1','setting-client-close-type':'2','setting-translation-provider':'none','setting-ai-endpoint':'https://api.openai.com/v1','setting-locale':'zh-CN'};
+  const values={'setting-theme':'light','setting-layout':'horizontal','setting-helper-style':'panel','setting-client-show-type':'1','setting-client-close-type':'2','setting-translation-provider':'none','setting-ai-endpoint':'https://api.openai.com/v1','setting-locale':'zh-CN'};
   for(const[id,value]of Object.entries(values))node(id).value=value;node('setting-auto-launch').checked=persisted;
   const calls=[],toasts=[];let gate=Promise.resolve();
   const serviceSettings=require('./fixtures/service-settings-double.cjs')(node);

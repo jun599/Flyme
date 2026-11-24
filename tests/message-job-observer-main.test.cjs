@@ -48,10 +48,10 @@ test('实际main任务/计时IPC保留可信桌面校验，非法token、未知�
 });
 
 test('实际onStateChange保留state引用而不深clone成员，外层结束但媒体Promise未结算时继续资源采样',()=>{
-  const publications=[],active=[],sync=[],retains=[],scope={messageJobCount:0,quitting:false,mediaTransferTurns:new Map(),messageJobProgress:{publish:()=>publications.push(true)},messageJobMetrics:{setActive:value=>active.push(value)},mediaLocalSync:{start:value=>sync.push(value)},retainTaskMediaCaches:value=>retains.push(value),taskMediaBridge:{collect:()=>assert.fail('No task was removed')},structuredClone:()=>assert.fail('Main observer must not clone state')};
+  const publications=[],active=[],sync=[],retains=[],scope={messageJobCount:0,quitting:false,messageJobProgress:{publish:()=>publications.push(true)},messageJobMetrics:{setActive:value=>active.push(value)},mediaLocalSync:{start:value=>sync.push(value)},retainTaskMediaCaches:value=>retains.push(value),taskMediaBridge:{collect:()=>assert.fail('No task was removed')},structuredClone:()=>assert.fail('Main observer must not clone state')};
   const observe=vm.runInNewContext('('+observerSource+')',scope),manager=new MessageJobs({readOnly:true,storage:{load:()=>({version:1,jobs:[]}),save:()=>assert.fail('Read-only observer fixture must not write')},onChange:()=>assert.fail('Production callback must use the lazy-state path'),onStateChange:observe});
   let memberReads=0;const job=mediaJob({mediaList:[]});Object.defineProperty(job,'members',{get(){memberReads++;return [{uid:'public-unread',status:'waiting'}];}});manager.state={version:1,jobs:[job]};manager.snapshot=()=>assert.fail('Observer must not call MessageJobs.snapshot');
-  manager.notify();manager.active.set('a',{});manager.notify();manager.active.clear();scope.mediaTransferTurns.set('a',Promise.resolve());manager.notify();scope.quitting=true;manager.notify();
+  manager.notify();manager.active.set('a',{});manager.notify();manager.active.clear();manager.lateExecutions.set('public-attempt',{});manager.notify();scope.quitting=true;manager.notify();
   assert.equal(manager.observerError,'');assert.equal(memberReads,0);assert.equal(publications.length,4);assert.ok(sync.every(value=>value===manager.state));assert.ok(retains.every(value=>value===manager));assert.deepEqual(active,[false,true,true,false]);
 });
 
@@ -81,7 +81,7 @@ test('真实did-start-navigation先递增revision再排clear-cache，旧排队re
   const wc=h.a.view.webContents;wc.getURL=()=> 'https://web.whatsapp.com/';
   h.a.permissions=new (require('../src/permissions.cjs').ViewPermissions)(wc,()=>true);
   h.a.permissions.grant(h.a.permissions.scope(wc,'media',{mediaTypes:['audio']}));
-  Object.assign(h.scope,{contents,record:h.a,id:'a',navigationEpoch:1,clipboardWriteGesture:{public:true},viewCreationErrors:new Map([['a','public-old-error']]),chatBridge:{beginNavigation:record=>navigations.push(record.navigationRevision)},reportView(){}});
+  Object.assign(h.scope,{contents,record:h.a,id:'a',nativeUnread:new Map(),navigationEpoch:1,clipboardWriteGesture:{public:true},viewCreationErrors:new Map([['a','public-old-error']]),chatBridge:{beginNavigation:record=>navigations.push(record.navigationRevision)},reportView(){}});
   vm.runInContext(section("  contents.on('did-start-navigation'","  contents.on('render-process-gone'"),h.context);
   h.scope.retainTaskMediaCaches({state:{jobs:[mediaJob()]}});
   contents.emit('did-start-navigation',{isMainFrame:false,isSameDocument:false});assert.equal(h.a.navigationRevision,1);assert.notEqual(h.a.taskMediaCacheReferences,null);

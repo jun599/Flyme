@@ -38,7 +38,7 @@ function walk(node,visitor) {
   }
 }
 
-function discoverTelegramContract(source) {
+function discoverTelegramContract(source,kind='store') {
   if(typeof source!=='string')throw new TypeError('Telegram module source must be text');
   let ast;
   try{ast=parse(source,{ecmaVersion:'latest',sourceType:'module'});}
@@ -63,6 +63,22 @@ function discoverTelegramContract(source) {
     if(candidates.length!==1)throw unsupported(name,candidates.length);
     return candidates[0];
   };
+  if(kind==='unread'){
+    const getter=find('All-folder unread counters',fn=>{
+      const expr=soleReturn(fn);
+      if(!params(fn,0)||expr?.type!=='SequenceExpression'||expr.expressions.length!==2)return false;
+      const [guard,cache]=expr.expressions,init=call(guard.right);
+      if(guard.type!=='LogicalExpression'||guard.operator!=='||'||!identifier(guard.left)||!init||init.arguments.length||!identifier(init.callee)||!functions.has(init.callee.name)||!member(cache,null,'unreadCountersByFolderId'))return false;
+      // The native notification total consumes this same getter at All (0).
+      return [...functions.values()].some(other=>{
+        const value=soleReturn(other);
+        if(!params(other,0)||value?.operator!=='||'||!literal(value.right,0)||!member(value.left,null,'notificationsCount'))return false;
+        const all=unchain(value.left).object,invoke=call(all.object);
+        return all.computed&&literal(all.property,0)&&invoke?.arguments.length===0&&identifier(invoke.callee,fn.id.name);
+      });
+    });
+    return {exports:{getUnreadCounters:exportAlias(getter)}};
+  }
 
   // Establish the native store first. Optional observers/selectors must not
   // disable consumers that only need a different part of this same store.
@@ -100,43 +116,7 @@ function discoverTelegramContract(source) {
     return branch?.type==='IfStatement'&&!branch.alternate&&member(branch.test,item.value.name,'length')&&last?.type==='MemberExpression'&&last.computed&&identifier(last.object,item.value.name)&&sub?.type==='BinaryExpression'&&sub.operator==='-'&&member(sub.left,item.value.name,'length')&&literal(sub.right,1);
   }
 
-  function serverClock(fn) {
-    if(fn.params.length)return false;
-    const sum=soleReturn(fn),floor=call(sum?.left),division=floor?.arguments?.[0],now=call(division?.left);
-    return sum?.type==='BinaryExpression'&&sum.operator==='+'&&identifier(sum.right)&&literal(variables.get(sum.right.name),0)&&floor?.arguments.length===1&&member(floor.callee,'Math','floor')&&division?.type==='BinaryExpression'&&division.operator==='/'&&literal(division.right,1000)&&now?.arguments.length===0&&member(now.callee,'Date','now');
-  }
-
-  const result={exports:{getGlobal:exportAlias(facade.getGlobal)},capabilities:{context:false,arrivals:false,voice:false},unavailable:{}};
-  try{
-    result.exports.getCurrentList=exportAlias(find('current message list',currentList));
-    result.capabilities.context=true;
-  }catch(error){
-    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
-    result.unavailable.context=error.message;
-  }
-  try{
-    const observer=property(facade.shape,'addActionHandler');
-    if(!identifier(observer)||!actionObserver(functions.get(observer.name)))throw unsupported('action observer');
-    const aliases=[...variables].filter(([name,value])=>exportAlias(name)&&member(value,facade.name,'addActionHandler'));
-    if(aliases.length!==1)throw unsupported('action observer export',aliases.length);
-    const clock=exportAlias(find('server clock',serverClock));
-    Object.assign(result.exports,{addActionHandler:exportAlias(aliases[0][0]),clock});
-    result.capabilities.arrivals=true;
-  }catch(error){
-    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
-    result.unavailable.arrivals=error.message;
-  }
-
-  try{
-    if(!result.capabilities.context)throw unsupported('voice current message list');
-    const voiceNames={
-      getMessage:find('message getter',fn=>messageGetter(fn,functions)),
-      getVoice:find('voice getter',fn=>contentGetter(fn,'voice')),
-      getAudio:find('audio getter',fn=>contentGetter(fn,'audio')),
-      getMediaHash:find('media hash',fn=>mediaHash(fn,functions)),
-      callApi:find('API dispatcher',apiDispatcher),
-      cancelProgress:find('API progress cancellation',cancelProgress)
-    };
+  function globalCallbacks() {
     const callbacks=[];
     for(const [local,fn]of functions){
       if(!exportAlias(local))continue;
@@ -155,12 +135,66 @@ function discoverTelegramContract(source) {
       if(updatesGlobal)callbacks.push({subscribe:local,unsubscribe:removes[0][0]});
     }
     if(callbacks.length!==1)throw unsupported('global callbacks',callbacks.length);
+    return callbacks;
+  }
+  const result={exports:{getGlobal:exportAlias(facade.getGlobal)},capabilities:{context:false,arrivals:false,voice:false,jobs:false},unavailable:{}};
+  try{
+    result.exports.getCurrentList=exportAlias(find('current message list',currentList));
+    result.capabilities.context=true;
+  }catch(error){
+    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
+    result.unavailable.context=error.message;
+  }
+  try{
+    const observer=property(facade.shape,'addActionHandler');
+    if(!identifier(observer)||!actionObserver(functions.get(observer.name)))throw unsupported('action observer');
+    const aliases=[...variables].filter(([name,value])=>exportAlias(name)&&member(value,facade.name,'addActionHandler'));
+    if(aliases.length!==1)throw unsupported('action observer export',aliases.length);
+    result.exports.addActionHandler=exportAlias(aliases[0][0]);
+    result.capabilities.arrivals=true;
+  }catch(error){
+    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
+    result.unavailable.arrivals=error.message;
+  }
+
+  try{
+    if(!result.capabilities.context)throw unsupported('voice current message list');
+    const voiceNames={
+      getMessage:find('message getter',fn=>messageGetter(fn,functions)),
+      getVoice:find('voice getter',fn=>contentGetter(fn,'voice')),
+      getAudio:find('audio getter',fn=>contentGetter(fn,'audio')),
+      getMediaHash:find('media hash',fn=>mediaHash(fn,functions)),
+      callApi:find('API dispatcher',apiDispatcher),
+      cancelProgress:find('API progress cancellation',cancelProgress)
+    };
+    const callbacks=globalCallbacks();
     Object.assign(voiceNames,callbacks[0]);
     Object.assign(result.exports,Object.fromEntries(Object.entries(voiceNames).map(([name,local])=>[name,exportAlias(local)])));
     result.capabilities.voice=true;
   }catch(error){
     if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
     result.unavailable.voice=error.message;
+  }
+  // Sending uses the same native store/API, independently of voice selectors
+  // and the currently displayed conversation. Actions are only used to finish
+  // the native active/archive dialog lists, never to target a send.
+  try{
+    const observer=property(facade.shape,'addActionHandler');
+    if(!identifier(observer)||!actionObserver(functions.get(observer.name)))throw unsupported('jobs action observer');
+    const observerAliases=[...variables].filter(([name,value])=>exportAlias(name)&&member(value,facade.name,'addActionHandler'));
+    if(observerAliases.length!==1)throw unsupported('jobs action observer export',observerAliases.length);
+    const actionAliases=[...variables].filter(([name,value])=>exportAlias(name)&&(member(value,facade.name,'getActions')||member(value,facade.name,'getPromiseActions')));
+    // Both getters refer to the same native action table. Prefer the promise
+    // alias when available; multiple aliases for one member are ambiguous.
+    const promiseAliases=actionAliases.filter(([,value])=>member(value,facade.name,'getPromiseActions'));
+    const aliases=promiseAliases.length?promiseAliases:actionAliases;
+    if(aliases.length!==1)throw unsupported('jobs actions export',aliases.length);
+    const jobs={getActions:aliases[0][0],addActionHandler:observerAliases[0][0],callApi:find('jobs API dispatcher',apiDispatcher),...globalCallbacks()[0]};
+    Object.assign(result.exports,Object.fromEntries(Object.entries(jobs).map(([name,local])=>[name,exportAlias(local)])));
+    result.capabilities.jobs=true;
+  }catch(error){
+    if(error.code!=='TELEGRAM_CONTRACT_UNSUPPORTED')throw error;
+    result.unavailable.jobs=error.message;
   }
   return result;
 }
