@@ -4,13 +4,13 @@ const source=fs.readFileSync(path.resolve(__dirname,'../src/chat-preload.cjs'),'
 const settle=()=>new Promise(setImmediate);
 
 function guest(platform){
-  const elements=[],requests=[],pending=[],handlers=new Map(),shown=[];
+  const elements=[],requests=[],pending=[],handlers=new Map(),shown=[],cancelled=[];
   const context=vm.createContext({
     document:{readyState:'loading',addEventListener(){},querySelectorAll:()=>[]},window:{addEventListener(){}},
-    location:{href:'https://public.invalid/',origin:'https://public.invalid'},crypto:{randomUUID:()=> 'priority-public-page'},
+    location:{href:'https://public.invalid/',origin:'https://public.invalid'},crypto:require('node:crypto'),
     Node:{DOCUMENT_POSITION_FOLLOWING:4},setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},console,
     fixtureElements:elements,fixtureShow:(element,record)=>{shown.push({id:element.id,state:record.state,result:record.result});},
-    require(name){assert.equal(name,'electron');return{contextBridge:{},ipcRenderer:{on:(channel,handler)=>handlers.set(channel,handler),send(){},invoke:(channel,payload)=>{assert.equal(channel,'free:chat:translate');requests.push(payload);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}}};}
+    require(name){assert.equal(name,'electron');return{contextBridge:{},ipcRenderer:{on:(channel,handler)=>handlers.set(channel,handler),send(channel,payload){if(channel==='free:chat:cancel-ephemeral')cancelled.push(payload);},invoke:(channel,payload)=>{assert.equal(channel,'free:chat:translate');requests.push(payload);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}}};}
   });
   const run=code=>vm.runInContext(code,context);run(source);run('fixtureRefreshContext=refreshContext');
   context.fixturePlatform=platform;
@@ -29,7 +29,7 @@ function guest(platform){
     showTranslation=fixtureShow;advanceTelegramFrontier=()=>{telegramIncomingFrontier=Math.max(telegramIncomingFrontier,...fixtureElements.map(element=>Number(element.id)));};`);
   function add(text,{arrival=false,id=String(100+elements.length),timestamp=Math.floor(Date.now()/1000)}={}){
     const element={id,text,timestamp,isConnected:true,contains:()=>false,
-      closest:()=>element,getAttribute:name=>['data-id','data-mid','data-message-id'].includes(name)?element.id:null,
+      closest:selector=>selector.includes('[hidden]')?null:element,getClientRects:()=>[{}],getAttribute:name=>['data-id','data-mid','data-message-id'].includes(name)?element.id:null,
       cloneNode(){return{textContent:this.text,querySelectorAll:()=>[]};}};
     elements.push(element);context.fixtureElement=element;
     run('whatsappMessageDirections.set(fixtureElement.id,{nativeMessageId:fixtureElement.id,fromMe:false,remoteId:context.conversationId,timestamp:fixtureElement.timestamp,star:false})');
@@ -37,7 +37,7 @@ function guest(platform){
     else run('remember(fixtureElement)');
     return element;
   }
-  return{run,add,elements,requests,pending,shown,scan:()=>run('scan()'),records:()=>run('[...messages.values()]'),
+  return{run,add,elements,requests,pending,shown,cancelled,scan:()=>run('scan()'),records:()=>run('[...messages.values()]'),
     remount:(element,text=element.text)=>{element.isConnected=false;return add(text,{id:element.id,timestamp:element.timestamp});},
     resolve:async(index)=>{pending[index].resolve({text:'公开译文 '+requests[index].text});await settle();},
     reject:async(index)=>{pending[index].reject(Error('Public temporary HTTP 503'));await settle();},
@@ -48,6 +48,27 @@ function guest(platform){
 }
 
 for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z']){
+  test(platform+' 群限时消息只随原气泡，旧请求迟到不能恢复，重试离开也取消',async t=>{
+    const g=guest(platform);t.after(g.close);
+    g.run(`context.conversationType='group';config.translation.group=true;const initialPolicy=messagePolicy;
+      messagePolicy=element=>({...initialPolicy(element),sourceConversationType:'group',ephemeral:true});`);
+    const first=g.add('Public ephemeral body');
+    g.scan();const discarded=g.records()[0];
+    assert.equal(g.requests[0].ephemeral,true);
+    const next=g.remount(first);g.scan();
+    assert.equal(g.cancelled[0].ephemeralRequestId,g.requests[0].ephemeralRequestId);
+    assert.notEqual(g.requests[1].ephemeralRequestId,g.requests[0].ephemeralRequestId);
+    assert.equal(discarded.text,'');assert.equal(discarded.element,null);
+    await g.resolve(0);assert.equal(discarded.settledResult,undefined);
+    assert.equal(g.shown.length,0);
+    await g.resolve(1);g.scan();assert.equal(g.records()[0].element,next);
+    assert.ok(g.records()[0].result);
+    g.run("queueIncomingRetry([...messages.values()][0],'google');pump()");
+    assert.equal(g.requests[2].ephemeral,true);assert.equal(g.requests[2].retry,true);
+    next.isConnected=false;g.scan();await g.resolve(2);
+    assert.equal(g.cancelled[1].ephemeralRequestId,g.requests[2].ephemeralRequestId);
+    assert.equal(g.records().length,0);
+  });
   for(const completion of ['resolve','reject'])test(platform+' 在途操作立即重挂新DOM，结果或失败仍归同一消息且不再次请求 '+completion,async t=>{
     const g=guest(platform);t.after(g.close);
     const original=g.add('Public remount while translating',{arrival:true});g.scan();const operation=g.records()[0];

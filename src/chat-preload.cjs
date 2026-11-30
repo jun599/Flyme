@@ -88,6 +88,7 @@ let guestButtonLocale = null;
 const guestButtonText = key => Object.hasOwn(GUEST_BUTTON_LABELS,key) ? GUEST_BUTTON_LABELS[key][guestButtonLocale] || key : key;
 let pending = null, activeCommit = null, activeNativeEdit = null, approved = null, editing = 0, suppressedEnter = null, scanTimer, statusTimer, lastStatus = '', lastStatusAt = 0;
 let incomingSignature = '', outgoingSignature = '', incomingGeneration = 0, activeTranslations = 0, stopped = false;
+let googleCoolingOrRecovering = false;
 let fullMessageScan = true, scannedMessageElements = [];
 const dirtyMessageScopes = new Set();
 let baselineNeeded = true, lastMessage = null, lastConversation = '', translationsVisible = true;
@@ -656,7 +657,17 @@ function readWhatsAppIdentityInMainWorld(contextOnly = false) {
     // an enumeration of historical messages. An absent modern identity still
     // takes the complete reader so native rows cannot become a legacy fallback.
     if (contextOnly && (header || active || editor || modelSeen)) {
-      return {state,...(state==='matched'?{id:header.id,type:header.type}:{})};
+      let groupExpiryDisabled=false;
+      if(state==='matched'&&header.type==='group'){
+        const group=own(header.model,'__x_groupMetadata')??field(header.model,'groupMetadata');
+        const duration=own(group,'__x_ephemeralDuration')??field(group,'ephemeralDuration');
+        const afterRead=own(group,'__x_afterReadDuration')??field(group,'afterReadDuration');
+        const groupId=widIdentity(own(group,'__x_id')??field(group,'id'));
+        // Group settings live on groupMetadata. Never infer "off" from an
+        // unloaded group or the chat's independent direct-message settings.
+        groupExpiryDisabled=groupId?.id===header.id&&duration===0&&(afterRead==null||afterRead===0);
+      }
+      return {state,...(state==='matched'?{id:header.id,type:header.type}:{}),...(groupExpiryDisabled?{groupExpiryDisabled:true}:{})};
     }
     const aliases=new Set(header?[...header.aliases,...(samePeer?active.aliases:[]),...(same(header,editor)?editor.aliases:[])]:[]);
     const nativeModels=new Map();
@@ -693,7 +704,8 @@ function readWhatsAppIdentityInMainWorld(contextOnly = false) {
         if(messageId!==id){let serialized=field(key,'_serialized');const stringify=field(key,'toString');if(!serialized&&typeof stringify==='function'&&stringify!==Object.prototype.toString)serialized=Reflect.apply(stringify,key,[]);if(messageId!==serialized)return null;}
         const message=key===value?nativeModels.get(`${fromMe}:${remote.id}:${id}`)||value:value;
         const timestamp=own(message,'__x_t')??field(message,'t'),star=own(message,'__x_star')??field(message,'star');
-        return {fromMe,nativeMessageId:id,nativeRemoteId:remote.id,remoteId:header?.id||remote.id,type:remote.type,aliases:header?[...aliases]:[remote.id],timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,star:star===true};
+        const ttl=remote.type==='group'&&message!==key?Object.fromEntries(['type','ephemeralDuration','afterReadDuration','expiredTimestamp','kicState'].map(name=>[name,own(message,'__x_'+name)??field(message,name)])):undefined;
+        return {fromMe,nativeMessageId:id,nativeRemoteId:remote.id,remoteId:header?.id||remote.id,type:remote.type,aliases:header?[...aliases]:[remote.id],timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,star:star===true,...(ttl?{ttl}:{})};
       });
       if (metadata) {
         const prior = byMessageId.get(messageId);
@@ -732,7 +744,8 @@ function readWhatsAppStarredInMainWorld() {
     if(!row.getClientRects().length||row.closest('[hidden],[aria-hidden="true"]'))continue;
     const prior=rows.find(value=>value.messageId===id);
     if(prior){if(prior.remoteId!==remoteId||prior.fromMe!==fromMe)return [];continue;}
-    rows.push({messageId:id,remoteId,fromMe,star:true,timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,type:remoteId.endsWith('@g.us')?'group':remoteId.endsWith('@newsletter')?'channel':'private'});
+    const ttl=remoteId.endsWith('@g.us')?Object.fromEntries(['type','ephemeralDuration','afterReadDuration','expiredTimestamp','kicState'].map(name=>[name,own(model,'__x_'+name)??own(model,name)])):undefined;
+    rows.push({messageId:id,remoteId,fromMe,star:true,timestamp:Number.isFinite(timestamp)&&timestamp>0?timestamp:null,type:remoteId.endsWith('@g.us')?'group':remoteId.endsWith('@newsletter')?'channel':'private',...(ttl?{ttl}:{})});
   }}catch{return [];}
   return rows;
 }
@@ -789,7 +802,7 @@ function telegramModelIdentity(candidateId) {
   const reason=Object.hasOwn(TELEGRAM_CONTEXT_REASONS,value?.reason)?value.reason:'native-metadata-unavailable';
   if(value?.state!=='matched')return {state:['absent','conflict'].includes(value?.state)?value.state:'unavailable',reason};
   if(!/^-?[1-9]\d{0,19}$/.test(value.id||'')||!['private','group','channel','unknown'].includes(value.type))return {state:'unavailable',reason:'native-contract-unavailable'};
-  return {state:'matched',id:value.id,type:value.type,...(value.type==='unknown'?{reason:Object.hasOwn(TELEGRAM_CONTEXT_REASONS,value.reason)?value.reason:'native-type-unknown'}:{})};
+  return {state:'matched',id:value.id,type:value.type,...(value.type==='group'&&value.groupExpiryDisabled===true?{groupExpiryDisabled:true}:{}),...(value.type==='unknown'?{reason:Object.hasOwn(TELEGRAM_CONTEXT_REASONS,value.reason)?value.reason:'native-type-unknown'}:{})};
 }
 function whatsappMessageSourceId(metadata,bound) {
   // Native aliases establish the same peer; existing local settings determine
@@ -814,7 +827,7 @@ function detectContext(contextOnly = false) {
   if (inspectionOnly()) return { conversationId: '', conversationKey: '', conversationType: 'unknown', reason: '只读检查期间不读取聊天对象或正文' };
   if(!contextOnly)refreshWhatsAppStarred();
   const element = composer();
-  let id = '', type = 'unknown', identityReason = '';
+  let id = '', type = 'unknown', identityReason = '', groupExpiryDisabled=false;
   // Reading a native peer/message does not require a writable editor.
   // A new-contact or read-only pane can expose the stable peer before its footer.
   if (adapter && (element || ['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(adapterName))) {
@@ -831,7 +844,7 @@ function detectContext(contextOnly = false) {
           return [value.messageId,value];
         }));
       }
-      if (model?.state === 'matched') { id = model.id; type = model.type; }
+      if (model?.state === 'matched') { id = model.id; type = model.type;groupExpiryDisabled=model.groupExpiryDisabled===true; }
       else identityReason=WHATSAPP_CONTEXT_REASONS[model?.state]||'';
       // Message data-id contains the chat JID, not the displayed contact name.
       // Legacy DOM/JID is a fallback only when no modern model was found. A
@@ -846,7 +859,7 @@ function detectContext(contextOnly = false) {
       const value = root?.getAttribute('data-peer-id') || root?.getAttribute('data-chat-id') || active?.getAttribute('data-peer-id') || active?.getAttribute('data-chat-id') || location.hash.match(/^#(-?\d+)(?:$|[/?_])/u)?.[1];
       const native=telegramModelIdentity(/^-?[1-9]\d{0,19}$/.test(value||'')?value:undefined);
       if(native.state==='matched'){
-        id=native.id;type=native.type;
+        id=native.id;type=native.type;groupExpiryDisabled=native.groupExpiryDisabled===true;
         refreshTelegramMessages(false,id);
         if(type==='unknown')identityReason=TELEGRAM_CONTEXT_REASONS[native.reason];
       }else{telegramMessageMetadata.clear();identityReason=TELEGRAM_CONTEXT_REASONS[native.reason];}
@@ -872,7 +885,7 @@ function detectContext(contextOnly = false) {
     const kind = typeof manual === 'string' ? manual : manual?.kind;
     if (['private', 'group'].includes(kind)) { type = kind; identityReason = ''; }
   }
-  return { conversationId: id, conversationKey: key, conversationType: type, reason: identityReason||(!id ? '尚未识别稳定会话标识，自动翻译已暂停' : type === 'unknown' ? '会话类型未知，请在本地标记私聊或群聊；自动翻译已暂停' : '') };
+  return { conversationId: id, conversationKey: key, conversationType: type, ...(contextOnly&&groupExpiryDisabled?{groupExpiryDisabled:true}:{}),reason: identityReason||(!id ? '尚未识别稳定会话标识，自动翻译已暂停' : type === 'unknown' ? '会话类型未知，请在本地标记私聊或群聊；自动翻译已暂停' : '') };
 }
 function conversationKey() { return detectContext(true).conversationKey; }
 function closeTranslationMenu() { if(translationMenu){translationMenu.node.remove();document.removeEventListener('click',translationMenu.outside);translationMenu=null;} }
@@ -943,17 +956,34 @@ function whatsappMessageContents(candidates) {
   for(const element of candidates){const row=whatsappBodyRow(element);if(!rows.has(row))rows.set(row,element);}
   return [...rows.values()].map(element=>whatsappMessageContent(element));
 }
+function whatsappGroupLifetime(metadata) {
+  const ttl=metadata?.ttl;
+  // A msgKey or partial model cannot establish whether this message may be cached.
+  if(!ttl)return {ephemeral:true};
+  const {type,ephemeralDuration,afterReadDuration,expiredTimestamp,kicState}=ttl;
+  const fields=[ephemeralDuration,afterReadDuration,expiredTimestamp];
+  if(fields.some(value=>value!=null&&(!Number.isSafeInteger(value)||value<0)))return {ephemeral:true};
+  if(type==='revoked'||type==='protocol')return {ephemeral:true,unsupportedEphemeral:true};
+  if(!fields.some(value=>value>0))return type||fields.some(value=>value===0)?{}:{ephemeral:true};
+  if(type&&type!=='chat')return {ephemeral:true,unsupportedEphemeral:true};
+  // WAWebMsgGetters prefers the explicit native deadline. Kept messages
+  // remain visible after that deadline, still without storing their text.
+  const deadline=expiredTimestamp||((metadata.timestamp>0&&ephemeralDuration>0)?metadata.timestamp+ephemeralDuration:0);
+  return {ephemeral:true,...(deadline&&kicState!=='KEPT'&&Number.isSafeInteger(deadline*1000)?{expiresAt:deadline*1000}:{})};
+}
 function messagePolicy(element,isNew) {
   if (googleAdapter()) return { self: googleDirection(element) === 'self', ...googleHistory(element), star: false };
   if (lineZoomAdapter()) return lineZoomPolicy(element);
   if (telegramAdapter()) {
     const value=telegramMessageNumber(element),metadata=value===null?null:telegramMessageMetadata.get(String(value)),timestamp=metadata?.timestamp??null;
-    return {self:metadata?.self===true,timestamp,star:false,isOld:timestamp===null||timestamp*1000<historyBoundary,historyUnknown:timestamp===null};
+    const lifetime=context.conversationType==='group'&&metadata?.ephemeral!==false?{ephemeral:true,...(metadata?.unsupportedEphemeral?{unsupportedEphemeral:true}:{}),...(Number.isSafeInteger(metadata?.expiresAt)&&metadata.expiresAt>0?{expiresAt:metadata.expiresAt}:{})}:{};
+    return {self:metadata?.self===true,timestamp,star:false,isOld:timestamp===null||timestamp*1000<historyBoundary,historyUnknown:timestamp===null,...lifetime};
   }
   if(['whatsapp','whatsapp-pure'].includes(adapterName)) {
     const rowId=element.closest('[data-id]')?.getAttribute('data-id'),native=whatsappMessageDirections.get(rowId),starred=whatsappStarredDirections.get(rowId),metadata=native?.nativeMessageId?native:starred||native;
     const source=native?.nativeMessageId?native:starred;
-    return {self:whatsappSender(element)==='self',timestamp:metadata?.timestamp??null,star:metadata?.star??null,isOld:metadata?.star===true?false:Number.isFinite(metadata?.timestamp)?metadata.timestamp*1000<historyBoundary:null,...(source?{sourceConversationId:source.remoteId,sourceConversationKey:adapterName+':'+source.remoteId,sourceConversationType:source.type,...(source===native?{sourceKind:'native-message'}:{})}:{})};
+    const lifetime=(source?.type||context.conversationType)==='group'?whatsappGroupLifetime(metadata):{};
+    return {self:whatsappSender(element)==='self',timestamp:metadata?.timestamp??null,star:metadata?.star??null,isOld:metadata?.star===true?false:Number.isFinite(metadata?.timestamp)?metadata.timestamp*1000<historyBoundary:null,...lifetime,...(source?{sourceConversationId:source.remoteId,sourceConversationKey:adapterName+':'+source.remoteId,sourceConversationType:source.type,...(source===native?{sourceKind:'native-message'}:{})}:{})};
   }
   return {self:false,isOld:!isNew};
 }
@@ -1051,7 +1081,7 @@ function refreshContext() {
     invalidate('聊天对象已变化'); generation++;
     if(['whatsapp','whatsapp-pure'].includes(adapterName)){
       messageReplyRequest=null;clearComposerStatus();closeTranslationMenu();
-      for(const [element,record]of messages)if(!record.sourceConversationId)discardIncomingMessage(element,record);
+      for(const [element,record]of messages)if(record.ephemeral||!record.sourceConversationId)discardIncomingMessage(element,record);
     }else{incomingGeneration++;clearMessages();}
     lastMessage = null; lastConversation = next.conversationKey; whatsappIncomingBaseline = null; telegramIncomingFrontier = null;telegramBaselineSecond=null;telegramMessageMetadata.clear();
     if (auxiliaryInput) auxiliaryInput.value = '';
@@ -1095,7 +1125,8 @@ function readContext(expectedKey,replyId) {
   if(replyId&&(!reply||reply.replyId!==replyId||!validMessageReply(reply)))throw new Error('消息、草稿或聊天对象已变化，请重新生成');
   if(reply&&!bothSides)throw new Error('当前平台尚未确认双向消息来源，逐消息智能回复未读取正文');
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
-  const candidates = all(adapter.context || adapter.incoming).filter(node => visible(node) && !node.closest('[data-free-translation], [data-free-draft-controls], .is-service, .reply, .reply-message, .quoted-mention, blockquote') && (!wa||!node.closest(MESSAGE_NON_BODY)&&whatsappContextRowMatches(node)) && (bothSides || !node.closest('.is-out, .own, .message-out'))).slice(-300);
+  const candidates = all(adapter.context || adapter.incoming).filter(node => visible(node) && !node.closest('[data-free-translation], [data-free-draft-controls], .is-service, .reply, .reply-message, .quoted-mention, blockquote') && (!wa||!node.closest(MESSAGE_NON_BODY)&&whatsappContextRowMatches(node)) && (bothSides || !node.closest('.is-out, .own, .message-out'))).slice(-300)
+    .filter(node=>!(wa||telegramAdapter())||!messagePolicy(node,false).ephemeral);
   if(reply)return readReplyContext(reply,candidates,key);
   const rows = new Map();
   if(wa){
@@ -1214,7 +1245,7 @@ function renderComposerStatus() {
   positionComposerStatus();
 }
 function messageReplyAllowed(element,record) {
-  if(!incomingDisplayEnabled(record)||!record||record.self||!record.id||!adapter?.contextSelf&&!telegramAdapter()||!context.conversationId||!context.conversationKey)return false;
+  if(!incomingDisplayEnabled(record)||!record||record.ephemeral||record.self||!record.id||!adapter?.contextSelf&&!telegramAdapter()||!context.conversationId||!context.conversationKey)return false;
   if(telegramAdapter()&&telegramDirection(element)!=='other')return false;
   if(!record.sourceConversationId||record.sourceConversationId===context.conversationId)return true;
   if(!['whatsapp','whatsapp-pure'].includes(adapterName)||record.sourceKind!=='native-message')return false;
@@ -1458,13 +1489,31 @@ function incomingOperationIdentity(id,policy) {
 function bindIncomingMessage(element,record,bodyRow) {
   if(record.element&&record.element!==element){record.node?.remove();record.node=null;record.renderState=null;messages.delete(record.element);}
   record.element=element;
+  if(record.ephemeral)record.displayConversationKey=context.conversationKey;
   if(bodyRow)record.bodyRow=bodyRow;
   messages.set(element,record);
 }
 function discardIncomingMessage(element,record) {
   record.disposed=true;record.node?.remove();record.node=null;record.renderState=null;
+  if(record.ephemeral){
+    clearTimeout(record.expiryTimer);
+    if(record.ephemeralRequestId)send('free:chat:cancel-ephemeral',{pageToken,ephemeralRequestId:record.ephemeralRequestId});
+    delete record.ephemeralRequestId;
+    if(translationMenu?.record===record)closeTranslationMenu();
+    record.text='';record.result='';record.element=null;record.bodyRow=null;
+    if(lastMessage===element&&!element.isConnected)lastMessage=null;
+  }
   delete record.settledResult;
   if(messages.get(element)===record)messages.delete(element);
+}
+function scheduleIncomingExpiry(record) {
+  if(!record.expiresAt)return;
+  const expire=()=>{
+    const remaining=record.expiresAt-Date.now();
+    if(remaining<=0){discardIncomingMessage(record.element,record);return;}
+    record.expiryTimer=setTimeout(expire,Math.min(remaining,0x7fffffff));
+  };
+  expire();
 }
 function transitionIncomingMessage(record,state,values={}) {
   Object.assign(record,values);record.state=state;
@@ -1475,11 +1524,17 @@ function queueIncomingRetry(record,actionSwitchType) {
 }
 function beginIncomingRequest(record) {
   record.requestRevision=(record.requestRevision||0)+1;
+  if(record.ephemeral)record.ephemeralRequestId=crypto.randomUUID();
   transitionIncomingMessage(record,'loading',{failureReason:''});
   return record.requestRevision;
 }
 function ownsIncomingRequest(record,revision) {
-  return !stopped&&!record.disposed&&record.generation===incomingGeneration&&record.requestRevision===revision;
+  if(stopped||record.disposed||record.generation!==incomingGeneration||record.requestRevision!==revision)return false;
+  if(record.ephemeral){
+    delete record.ephemeralRequestId;
+    if(!currentIncomingMessage(record.element,record)){discardIncomingMessage(record.element,record);return false;}
+  }
+  return true;
 }
 function settleIncomingRequest(record,revision,result) {
   if(!ownsIncomingRequest(record,revision))return;
@@ -1495,11 +1550,12 @@ function failIncomingRequest(record,revision,error) {
 }
 const sameMessageSource=(left,right)=>['sourceKind','sourceConversationId','sourceConversationKey','sourceConversationType'].every(key=>(left?.[key]??'')===(right?.[key]??''));
 function sameIncomingBody(record,id,text,policy,imageSignature) {
-  return record?.id===id&&record.text===text&&(record.imageSignature||'')===imageSignature&&record.self===policy.self&&record.timestamp===policy.timestamp&&record.star===policy.star&&sameMessageSource(record,policy);
+  return record?.id===id&&record.text===text&&(record.imageSignature||'')===imageSignature&&record.self===policy.self&&record.timestamp===policy.timestamp&&record.star===policy.star&&record.ephemeral===policy.ephemeral&&record.expiresAt===policy.expiresAt&&sameMessageSource(record,policy);
 }
 const INCOMING_OPERATION_LIMIT=300;
 const INCOMING_CAPACITY_REASON='待恢复的翻译已达300条；请先处理已有失败消息或刷新账号，再重新操作';
 function holdsIncomingOperation(record) {
+  if(record.ephemeral)return false;
   return record.retry===true||(record.sourceKind==='native-message'||telegramAdapter()&&record.id&&Number.isSafeInteger(record.timestamp)&&record.timestamp>0)&&record.generation===incomingGeneration&&['queued','loading','settled','failed'].includes(record.state);
 }
 function retainIncomingOperation(element,record) {
@@ -1519,6 +1575,8 @@ function incomingRetryCapacity(record) {
 }
 function incomingMessageMatches(element,record,current,{id,text,policy,body,imageSignature}) {
   const wa=['whatsapp','whatsapp-pure'].includes(adapterName);
+  if(policy.unsupportedEphemeral||record.ephemeral!==policy.ephemeral||record.expiresAt!==policy.expiresAt||record.expiresAt<=Date.now())return false;
+  if(record.ephemeral&&(record.displayConversationKey!==current.conversationKey||!visible(element)))return false;
   return record.generation===incomingGeneration&&messages.get(element)===record&&element.isConnected&&(record.sourceConversationId||current.conversationKey===lastConversation)&&id===record.id&&sameMessageSource(record,policy)&&text===record.text&&(!wa||body.element===element&&body.row===record.bodyRow)&&(!(wa||telegramAdapter())||policy.self===record.self&&policy.timestamp===record.timestamp&&policy.star===record.star)&&imageSignature===(record.imageSignature||'');
 }
 function currentIncomingMessage(element,record,rescan=true) {
@@ -1593,7 +1651,7 @@ function showTranslation(element, record) {
         const menu=document.createElement('div');menu.className='custom-context-menu';menu.setAttribute('data-free-translation','');menu.setAttribute('role','menu');menu.style.cssText='position:fixed;pointer-events:auto;background:#fff;border:1px solid #ccc;box-shadow:0 2px 5px #0003;z-index:100000;overflow:hidden;border-radius:8px;padding:8px 0;margin:0;font-family:Arial,sans-serif;color:#000;';menu.style.left=`${event.clientX}px`;menu.style.top=`${event.clientY}px`;
         for(const [label,type]of [[guestButtonLocale==='en-US'?'Retranslate using AI':'使用 AI 重新翻译','gpt'],['使用谷歌重新翻译','google']]){const item=button(label,event=>manual(event,type));item.className='custom-menu-item';item.setAttribute('role','menuitem');item.style.cssText='padding:7px 15px;font:14px Arial,sans-serif;color:#000;background:#fff;border:0;cursor:pointer;display:flex;width:100%;justify-content:space-between;align-items:center;';item.addEventListener('mouseenter',()=>item.style.background='#f0f0f0');item.addEventListener('mouseleave',()=>item.style.background='#fff');menu.append(item);}
         menu.addEventListener('mousedown',event=>event.preventDefault());document.body.append(menu);const bounds=menu.getBoundingClientRect();if(bounds.bottom>innerHeight)menu.style.top=`${Math.max(0,innerHeight-bounds.height-5)}px`;if(bounds.right>innerWidth)menu.style.left=`${Math.max(0,innerWidth-bounds.width-5)}px`;
-        const outside=click=>{if(!menu.contains(click.target))closeTranslationMenu();};translationMenu={node:menu,outside};document.addEventListener('click',outside);
+        const outside=click=>{if(!menu.contains(click.target))closeTranslationMenu();};translationMenu={node:menu,outside,record};document.addEventListener('click',outside);
       });refresh.append(toggle);
     }
     if(state.reply){const reply=button('智能回复',event=>requestMessageReply(event,element,record,reply));reply.className='lw-auto-reply-btn';reply.title='使用当前会话最近最多10条原文，按我方语言生成回复';reply.style.cssText='display:inline-block;margin-left:10px;padding:0 10px;line-height:26px;text-align:center;background:#f2f2f2;font-size:12px;border:0;border-radius:4px;color:#666;cursor:pointer;';for(const type of ['pointerdown','mousedown'])reply.addEventListener(type,event=>{if(event.button===0){event.preventDefault();event.stopPropagation();}});for(const type of ['keydown','keypress','keyup'])reply.addEventListener(type,event=>event.stopPropagation());node.append(reply);}
@@ -1626,19 +1684,28 @@ function publishIncomingResult(element,record) {
 }
 function pump() {
   if (!adapter || inspectionOnly() || stopped) return;
-  if (activeTranslations >= 2) { status(); return; }
+  // When both normal IPC requests are parked behind Google's shared cooldown,
+  // let the host see one live arrival from the displayed chat before older work.
+  const reserveArrival = googleCoolingOrRecovering && presentationActive && config.serviceProvider === 'google';
+  const limit = reserveArrival ? 3 : 2;
+  if (activeTranslations >= limit) { status(); return; }
   // Prioritize waiting user actions and confirmed arrivals without replacing
   // either already-running request. Equal priorities retain scan order.
   const priority=record=>record.retry===true?0:record.newArrival===true?1:2;
   const queued=[...messages].filter(([,record])=>record.state==='queued').sort(([,left],[,right])=>priority(left)-priority(right));
   for (const [element, record] of queued) {
-    if (activeTranslations >= 2) break;
+    if (activeTranslations >= limit) break;
+    if (activeTranslations >= 2 && (record.newArrival !== true || record.isOld !== false || record.retry ||
+        !context.conversationKey || (record.sourceConversationKey && record.sourceConversationKey !== context.conversationKey))) continue;
     if (record.state !== 'queued') continue;
     if(!incomingAllowed(record))continue;
     if(config.translation?.incoming!==true){transitionIncomingMessage(record,'manual',{manual:'received',retry:false,actionSwitchType:undefined});showTranslation(element,record);continue;}
-    if(record.retry&&!currentIncomingMessage(element,record,false))continue;
+    if((record.ephemeral||record.retry)&&!currentIncomingMessage(element,record,false)){
+      if(record.ephemeral)discardIncomingMessage(element,record);
+      continue;
+    }
     const requestRevision=beginIncomingRequest(record);activeTranslations++;
-    ipcRenderer.invoke('free:chat:translate', { pageToken,text:record.text,direction:record.self?'self':'incoming',timestamp:record.timestamp,star:record.star,isOld:record.isOld,newArrival:record.newArrival===true,retry:record.retry===true,...(record.sourceConversationId?{sourceConversationId:record.sourceConversationId,sourceConversationKey:record.sourceConversationKey,sourceConversationType:record.sourceConversationType,...(record.sourceKind?{sourceKind:record.sourceKind}:{})}:{}),...(record.actionSwitchType?{actionSwitchType:record.actionSwitchType}:{}),conversationId:context.conversationId,conversationKey:context.conversationKey,conversationType:context.conversationType }).then(result => {
+    ipcRenderer.invoke('free:chat:translate', { pageToken,text:record.text,direction:record.self?'self':'incoming',timestamp:record.timestamp,star:record.star,isOld:record.isOld,newArrival:record.newArrival===true,retry:record.retry===true,...(record.ephemeral?{ephemeral:true,ephemeralRequestId:record.ephemeralRequestId}:{}),...(record.sourceConversationId?{sourceConversationId:record.sourceConversationId,sourceConversationKey:record.sourceConversationKey,sourceConversationType:record.sourceConversationType,...(record.sourceKind?{sourceKind:record.sourceKind}:{})}:{}),...(record.actionSwitchType?{actionSwitchType:record.actionSwitchType}:{}),conversationId:context.conversationId,conversationKey:context.conversationKey,conversationType:context.conversationType }).then(result => {
       settleIncomingRequest(record,requestRevision,result);
     }).catch(error => {
       failIncomingRequest(record,requestRevision,error);
@@ -1720,6 +1787,10 @@ function scan(incremental = false) {
       const dirty=changed(wa?whatsappBodyRow(element):element),body=contents.get(element);
       const text=body?body.text:previous&&!dirty?previous.text:messageText(element),imageSignature=previous&&!dirty?previous.imageSignature||'':messageImageSignature(element);
       const currentPolicy=messagePolicy(element,false);
+      if(currentPolicy.unsupportedEphemeral||currentPolicy.expiresAt<=Date.now()){
+        if(previous)discardIncomingMessage(element,previous);
+        continue;
+      }
       const identity=incomingOperationIdentity(id,currentPolicy);
       // Native metadata may lag a virtual row remount. Keep its original
       // operation until source/time is known again; absence cannot retry it.
@@ -1763,6 +1834,7 @@ function scan(incremental = false) {
       if ((['whatsapp','whatsapp-pure'].includes(adapterName)||telegramAdapter()||googleAdapter()||lineZoomAdapter()||isNew||previous?.id===id||config.settings?.historyTranslation)&&incomingAllowed(policy)&&text&&text.length<=12000&&!skipMessageTranslation(text)) {
         const record = {id,identity:incomingOperationIdentity(id,policy),text,...(imageSignature?{imageSignature}:{}),...policy,newArrival:isNew,generation:incomingGeneration};
         transitionIncomingMessage(record,policy.historyUnknown?'unavailable':'queued');bindIncomingMessage(element,record,body?.row);
+        if(record.expiresAt)scheduleIncomingExpiry(record);
         if(holdsIncomingOperation(record)){
           if(operationCount>=INCOMING_OPERATION_LIMIT)transitionIncomingMessage(record,'manual',{manual:'capacity'});
           else operationCount++;
@@ -1958,8 +2030,9 @@ function prepare(event, element, source = element, sendButton = null) {
   if (pending && validPending(pending)) return;
   const draftId = `${Date.now().toString(36)}-${++sequence}`;
   const inputMode = source === auxiliaryInput ? 'auxiliary' : 'native';
-  pending = { draftId, element, sendScope:textSendScope(element), sendButton, text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: conversationKey(element), href: location.href, generation, composerRevision };
-  send('free:chat:prepare-send', { pageToken, draftId, text, inputMode, emotion:'正常',conversationId: context.conversationId, conversationKey: pending.conversationKey, conversationType: context.conversationType });
+  const destination=detectContext(true);
+  pending = { draftId, element, sendScope:textSendScope(element), sendButton, text, inputMode, stagedNative:inputMode==='native'&&nativeStagedPlatform(), phase: 'translating', snapshot: readDraft(element), sourceElement: source, sourceSnapshot: text, conversationKey: destination.conversationKey, href: location.href, generation, composerRevision };
+  send('free:chat:prepare-send', { pageToken, draftId, text, inputMode, emotion:'正常',conversationId: context.conversationId, conversationKey: pending.conversationKey, conversationType: context.conversationType,...(destination.groupExpiryDisabled&&destination.conversationKey===context.conversationKey?{groupExpiryDisabled:true}:{}) });
   if (auxiliary?.isConnected) renderDoubleInput();
   status();
 }
@@ -2338,6 +2411,11 @@ async function command(payload) {
   send('free:chat:command-result', result); status();
 }
 ipcRenderer.on('free:chat:command', (_event, payload) => { command(payload); });
+ipcRenderer.on('free:chat:google-cooldown', (_event, active) => {
+  if (stopped || typeof active !== 'boolean' || googleCoolingOrRecovering === active) return;
+  googleCoolingOrRecovering = active;
+  if (active) pump();
+});
 ipcRenderer.on('free:chat:staged-status', (_event, payload) => {
   if (inspectionOnly() || payload?.pageToken !== pageToken || payload.state !== 'error' || !(pending?.inputMode==='auxiliary'||pending?.stagedNative) || payload.draftId !== pending.draftId) return;
   invalidate('翻译未完成，原文已保留，请重试'); runtimeReason = '翻译未完成，原文已保留，请重试'; renderDoubleInput(); status();
@@ -2431,7 +2509,7 @@ function start() {
     if (!(pending?.stagedNative && pending.phase === 'staged')) checkPending();
     scheduleMutationScan(records);
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id', 'data-peer-id', 'data-chat-id', 'data-free-conversation', 'data-free-conversation-type', 'aria-selected', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'] });
+  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id','data-mid','data-message-id', 'data-peer-id', 'data-chat-id', 'data-free-conversation', 'data-free-conversation-type', 'aria-selected', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'] });
   // Limited fallback for value assignments and URL changes that emit no DOM/input event.
   const fallback = setInterval(scheduleScan, 3000);
   // Metadata-only polling also sees background/non-open chats whose messages
@@ -2442,7 +2520,7 @@ function start() {
   window.addEventListener('flyme:telegram-context-ready',scheduleScan);
   window.addEventListener('flyme:telegram-context-ready',scheduleTelegramArrivals);
   window.addEventListener('flyme:telegram-arrival',scheduleTelegramArrivals);
-  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();messageReplyRequest=null;clearComposerStatus(); stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(telegramArrivalTimer);telegramArrivalTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
+  window.addEventListener('pagehide', () => { invalidate('页面已离开');clearDoubleInputLayout();for(const [element,record] of messages)if(record.ephemeral)discardIncomingMessage(element,record);messageReplyRequest=null;clearComposerStatus(); stopped = true; observer.disconnect(); clearInterval(fallback); clearInterval(unreadFallback); clearTimeout(unreadReadTimer);unreadReadTimer=null; clearTimeout(telegramArrivalTimer);telegramArrivalTimer=null; clearTimeout(scanTimer); clearTimeout(statusTimer); }, { once: true });
   scheduleScan();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true }); else start();

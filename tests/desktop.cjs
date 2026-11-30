@@ -104,7 +104,9 @@ async function main() {
   assert.equal(await page.locator('#page-workspace #toggle-translation-panel').count(),1,'独立翻译工具入口位于账号工作区');
   checks.push('移除原厂云端占位入口，保留原全局设置账号工具、Google与自定义API及独立工作区翻译入口');
   assert.equal(await page.getByTestId('platform-grid').locator('.platform-card').count(),23);
-  assert.equal(await page.getByTestId('platform-signal').getByRole('button').isDisabled(),!readSignalRuntime(root).available);
+  const signalCard = page.getByTestId('platform-signal');
+  assert.equal(await signalCard.getByRole('button', { name: '添加Signal账号' }).isDisabled(), !readSignalRuntime(root).available);
+  assert.equal(await signalCard.getByRole('button', { name: '更新 Signal', exact: true }).isVisible(), true);
   assert.equal(await page.getByTestId('platform-line').getByRole('button').isDisabled(),true);
   await page.getByTestId('platform-search').fill('离线');
   assert.equal(await page.getByTestId('platform-grid').locator('.platform-card').count(),1);

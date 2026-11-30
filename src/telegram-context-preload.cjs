@@ -72,7 +72,17 @@ function installTelegramContextReaderInMainWorld() {
     const chat=field(field(field(global,'chats'),'byId'),selected);
     if(chat){
       if(id(field(chat,'id'))!==selected)return result('conflict','','unknown','native-peer-conflict');
-      return result('matched',selected,own(zTypes,field(chat,'type'))||'unknown');
+      const identity=result('matched',selected,own(zTypes,field(chat,'type'))||'unknown');
+      if(identity.type==='group'){
+        // Web A's selected-chat auto-delete setting uses this same precedence.
+        // A missing optional value cannot prove a draft will survive.
+        const period=Object.getOwnPropertyDescriptor(chat,'ttlPeriod');
+        if(!period||Object.hasOwn(period,'value')){
+          const full=field(field(field(global,'chats'),'fullInfoById'),selected);
+          if((period?.value??field(full,'ttlPeriod'))===0)identity.groupExpiryDisabled=true;
+        }
+      }
+      return identity;
     }
     const user=!selected.startsWith('-')&&field(field(field(global,'users'),'byId'),selected);
     return result('matched',selected,user&&id(field(user,'id'))===selected?'private':'unknown');
@@ -180,12 +190,46 @@ function installTelegramContextReaderInMainWorld() {
         storage=field(field(field(field(global,'messages'),'byChatId'),peer),'byId');
         lastId=field(field(field(field(global,'chats'),'lastMessageIds'),'all'),peer);
       }
-      const inspect=mid=>{
+      function expiration(message,date) {
+        // Web A cleans up ApiMessage at date + ttlPeriod. Web K retains
+        // MTProto message.ttl_period. Both are per-message Unix seconds.
+        const periodKey=k?'ttl_period':'ttlPeriod';
+        const period=Object.getOwnPropertyDescriptor(message,periodKey);
+        if(period&&(!Object.hasOwn(period,'value')||period.value!=null&&
+          (!Number.isSafeInteger(period.value)||period.value<0)))return {};
+        const expiresAt=period?.value>0&&Number.isSafeInteger(date)&&date>0?(date+period.value)*1000:undefined;
+        const timed=period?.value>0?{ephemeral:true,...(Number.isSafeInteger(expiresAt)?{expiresAt}:{})}:undefined;
+        // Read-triggered media has no deadline derivable from its send time.
+        // Inspect only timer fields; never invoke getters or read the body.
+        const content=Object.getOwnPropertyDescriptor(message,k?'media':'content');
+        const unsupported={...timed,ephemeral:true,unsupportedEphemeral:true};
+        if(content&&!Object.hasOwn(content,'value'))return timed?unsupported:{};
+        if(k?own(message,'_')!=='message':!content?.value)return timed?unsupported:{};
+        if(content?.value!=null){
+          if(typeof content.value!=='object')return timed?unsupported:{};
+          const mediaTimer=Object.getOwnPropertyDescriptor(content.value,k?'ttl_seconds':'ttlSeconds');
+          if(mediaTimer&&(!Object.hasOwn(mediaTimer,'value')||mediaTimer.value!=null&&
+            (!Number.isSafeInteger(mediaTimer.value)||mediaTimer.value<0)))return timed?unsupported:{};
+          if(mediaTimer?.value!=null)return unsupported;
+          if(timed){
+            const media=content.value;
+            if(k){
+              if(own(media,'_')!=='messageMediaEmpty')return unsupported;
+            }else if(!Object.hasOwn(media,'text')||Object.keys(media).some(key=>{
+              if(key==='text')return false;
+              const descriptor=Object.getOwnPropertyDescriptor(media,key);
+              return !Object.hasOwn(descriptor,'value')||descriptor.value!=null;
+            }))return unsupported;
+          }
+        }
+        return timed||{ephemeral:false};
+      }
+      const inspect=(mid,visibleRow=false)=>{
         const message=k?readMessage(mid):field(storage,mid),nativeId=id(field(message,k?'mid':'id')),nativePeer=id(field(message,k?'peerId':'chatId'));
         if(nativeId!==mid||nativePeer!==peer)return null;
         const flags=k?field(message,'pFlags'):null,outgoing=k?field(flags,'out'):field(message,'isOutgoing'),date=field(message,'date');
         if(k&&(!flags||typeof flags!=='object')||outgoing!==undefined&&typeof outgoing!=='boolean')return null;
-        return {messageId:mid,self:outgoing===true,timestamp:Number.isSafeInteger(date)&&date>0?date:null};
+        return {messageId:mid,self:outgoing===true,timestamp:Number.isSafeInteger(date)&&date>0?date:null,...(visibleRow?expiration(message,date):{})};
       };
       let frontier=Number.isSafeInteger(lastId)&&lastId>0&&(!k||inspect(String(lastId)))?lastId:null;
       // Only baseline capture scans cached IDs. An empty cache does not prove
@@ -198,7 +242,7 @@ function installTelegramContextReaderInMainWorld() {
       for(const row of rows){
         const mid=row.getAttribute(k?'data-mid':'data-message-id'),owner=row.closest('[data-peer-id], [data-chat-id]'),rowPeer=owner?.getAttribute('data-peer-id')||owner?.getAttribute('data-chat-id');
         if(rowPeer&&rowPeer!==peer||! /^[1-9]\d*$/.test(mid||''))continue;
-        const value=inspect(mid);if(value)values.push(value);
+        const value=inspect(mid,true);if(value)values.push(value);
       }
       return {state:'ready',messages:values,frontier:includeFrontier?frontier:null};
     }catch{return unavailable;}

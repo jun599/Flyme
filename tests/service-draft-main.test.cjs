@@ -133,7 +133,7 @@ test('独立语音查询和转写不被尚未填完的文字配置阻断；文�
 test('退出清理会取消草稿请求，晚到成功结果不能越过退出边界',async t=>{
   const h=harness(t);let release,closedMenus=0;h.respond(()=>new Promise(resolve=>{release=resolve;}));
   const task=h.invoke('testTranslation',{draft:{model:'public-draft'}}),bytes=fs.readFileSync(h.store.file,'utf8');
-  Object.assign(h.scope,{shown:true,activationTicket:0,nativeContextMenus:{close(){closedMenus++;assert.equal(h.scope.quitting,true);}},appUpdate:null,messageNotices:new Map(),proxyInspector:null,mediaLocalSync:null,messageJobProgress:null,messageJobMetrics:{close(){}},backgroundViews:null,chatBridge:null,messageJobsShutdownTask:Promise.resolve(),taskMediaBridge:null,activityBridge:null,voiceShutdownTask:Promise.resolve(),telegramLocalization:null,aiRequests:new Map(),views:new Map()});
+  Object.assign(h.scope,{googleCooldown:{close(){}},shown:true,activationTicket:0,nativeContextMenus:{close(){closedMenus++;assert.equal(h.scope.quitting,true);}},appUpdate:null,messageNotices:new Map(),proxyInspector:null,mediaLocalSync:null,messageJobProgress:null,messageJobMetrics:{close(){}},backgroundViews:null,chatBridge:null,messageJobsShutdownTask:Promise.resolve(),taskMediaBridge:null,activityBridge:null,voiceShutdownTask:Promise.resolve(),telegramLocalization:null,aiRequests:new Map(),views:new Map()});
   vm.runInNewContext(section('function beginShutdown(','function recordDiagnostic(')+'\nbeginShutdown();',h.scope);
   assert.equal(closedMenus,1,'退出边界必须关闭原生菜单，避免迟到选择执行动作');
   assert.equal(h.calls[0].options.signal.aborted,true);release(Response.json({choices:[{message:{content:'Late'},finish_reason:'stop'}]}));

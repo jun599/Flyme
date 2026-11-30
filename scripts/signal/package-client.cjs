@@ -4,12 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { integrationManifest } = require('./apply-integration.cjs');
 
 // Build from the verified production bundles. Use Signal's locked builder, files,
 // native dependency selection, ASAR integrity resource, locale and fuse hooks.
 function packageClient({ source, electronDist, destination, stickerDependencies, pnpmBin, artifacts }) {
   const upstream = JSON.parse(fs.readFileSync(path.join(source, 'package.json')));
-  if (upstream.version !== '8.35.0' || upstream.main !== 'bundles/main.js') throw Error('Unexpected Signal source version');
+  integrationManifest(upstream.version);
+  if (upstream.main !== 'bundles/main.js') throw Error('Unexpected Signal main entry');
   if (fs.readFileSync(path.join(electronDist, 'version'), 'utf8').trim() !== upstream.devDependencies.electron) throw Error('Unexpected Signal Electron version');
   if (fs.existsSync(destination)) throw Error('Build output already exists: ' + destination);
   fs.mkdirSync(destination, { recursive: true });

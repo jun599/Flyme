@@ -39,7 +39,7 @@ async function main() {
     assert.ok(!fs.existsSync(path.join(build.payload,'data')));
     assert.ok(html.includes('EXE 安装版'));assert.ok(html.includes('覆盖升级'));
     assert.ok(!html.includes('ZIP 便携版 · 无需安装 Node.js'));
-    assert.deepEqual(fs.readdirSync(publicDir).sort(),['downloads','index.html','latest.json']);
+    const directories=['downloads','index.html','latest.json'];
     const files=[path.basename(zip),path.basename(zip)+'.sha256'];
     if (fs.existsSync(path.join(build.payload,'resources/signal/runtime.json'))) {
       const name=`Flyme-${version}-Signal-source.zip`,local=path.join(publicDir,'downloads',name);
@@ -49,7 +49,22 @@ async function main() {
       assert.equal(fs.readFileSync(local+'.sha256','utf8'),sourceHash+'  '+name+'\n');
       assert.ok(html.includes('href="downloads/'+name+'"'));
       files.push(name,name+'.sha256');
+      if (fs.existsSync(path.join(build.payload,'src/signal-component.cjs'))) {
+        assert.deepEqual(fs.readdirSync(path.join(publicDir,'signal')),['v3'],'旧宿主的组件清单和安装包不随本次发布覆写');
+        const componentDir=path.join(publicDir,'signal','v3');
+        const feed=require('../src/signal-component.cjs').manifest(JSON.parse(fs.readFileSync(path.join(componentDir,'latest.json'),'utf8')));
+        const bundled=JSON.parse(fs.readFileSync(path.join(build.payload,'resources/signal/runtime.json'),'utf8'));
+        assert.equal(feed.version,bundled.upstreamVersion);assert.equal(feed.commit,bundled.upstreamCommit);
+        assert.deepEqual(fs.readdirSync(componentDir).sort(),[feed.url,'latest.json'].sort());
+        const archive=path.join(componentDir,feed.url);
+        assert.equal(fs.statSync(archive).size,feed.size);assert.equal(await sha256(archive),feed.sha256);
+        const compared=spawnSync('python',[path.join(__dirname,'verify-signal-download.py'),archive,path.join(build.payload,helper.MANIFEST)],{encoding:'utf8',windowsHide:true});
+        if(compared.error)throw compared.error;
+        assert.equal(compared.status,0,compared.stderr);console.log(compared.stdout.trim());
+        directories.push('signal');
+      }
     }
+    assert.deepEqual(fs.readdirSync(publicDir).sort(),directories.sort());
     assert.deepEqual(fs.readdirSync(path.join(publicDir,'downloads')).sort(),files.sort());
     console.log('PASS: 安装版页面、版本、SHA-256、EXE 身份与源安装包完全一致，载荷清单通过且不含本机数据；不替代实际安装验收。');
     return;

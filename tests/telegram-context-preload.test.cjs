@@ -252,6 +252,69 @@ test('TGK缺少纯缓存getter或getter异常明确不可用，不调用RPC补�
   h.proxy.getMessageByPeer=()=>{throw Error('Native cache unavailable');};assert.equal(h.messages().state,'unavailable');
 });
 
+test('Telegram A 群设置只在原生明确关闭时报告，未设置、已开启和别的群不共用',async()=>{
+  const h=fixture('telegram-z'),peer='-2001';
+  h.read();await tick();h.listTo({chatId:peer});
+  const chat={id:peer,type:'chatTypeBasicGroup'};
+  h.global.chats.byId[peer]=chat;
+  h.global.chats.fullInfoById={'-2002':{ttlPeriod:0}};
+  assert.equal(h.read(peer).groupExpiryDisabled,undefined);
+  h.global.chats.fullInfoById[peer]={ttlPeriod:0};
+  assert.equal(h.read(peer).groupExpiryDisabled,true);
+  chat.ttlPeriod=300;
+  assert.equal(h.read(peer).groupExpiryDisabled,undefined);
+  assert.equal(h.read('-2002').state,'conflict');
+  chat.ttlPeriod=0;
+  assert.equal(h.read(peer).groupExpiryDisabled,true);
+  chat.type='chatTypePrivate';
+  assert.equal(h.read(peer).groupExpiryDisabled,undefined);
+  chat.type='chatTypeBasicGroup';
+  Object.defineProperty(chat,'ttlPeriod',{get(){throw Error('Unknown getter must not certify a draft');}});
+  assert.equal(h.read(peer).groupExpiryDisabled,undefined);
+});
+
+test('Telegram A/K 原生逐条到期时间、普通对照、仅读取开始倒计时的媒体和未知模型',async()=>{
+  const peer='-2001',date=1795700000;
+  for(const k of [false,true]){
+    const platform=k?'telegram-k':'telegram-z';
+    const h=k?messageFixture(peer,{'0_history':{}}):fixture(platform);
+    const records={};
+    if(k)h.proxy.mirrors.messages['0_history']=records;
+    else{
+      h.read();await tick();h.listTo({chatId:peer});
+      h.global.chats.byId[peer]={id:peer,type:'chatTypeBasicGroup',ttlPeriod:0};
+      h.global.messages={byChatId:{[peer]:{byId:records}}};
+    }
+    const timer=k?'ttl_period':'ttlPeriod';
+    for(let mid=1;mid<=8;mid++)records[mid]=k
+      ?{_:'message',mid,peerId:Number(peer),date,pFlags:{}}
+      :{id:mid,chatId:peer,date,isOutgoing:false,content:{text:{}}};
+    records[2][timer]=20;
+    records[3][k?'media':'content']=k?{_:'messageMediaPhoto',ttl_seconds:5}:{photo:{},ttlSeconds:5};
+    records[4][timer]='20';
+    records[5][timer]=30;
+    records[5].date=undefined;
+    records[6][timer]=15;
+    records[6][k?'media':'content']=k?{_:'messageMediaDocument'}:{video:{},text:{}};
+    records[7][k?'peerId':'chatId']=k?-2002:'-2002';
+    Object.defineProperty(records[8],timer,{get(){throw Error('Native accessor must not be invoked');}});
+    const mids=Object.keys(records);
+    if(k)h.rows(mids);
+    else h.document.querySelectorAll=()=>mids.map(mid=>({getAttribute:key=>key==='data-message-id'?mid:null,isConnected:true,getClientRects:()=>[{}],closest:()=>null}));
+    const rows=h.window[SLOT].messages(platform,peer).messages;
+    const privacy=plain(rows.map(({messageId,ephemeral,expiresAt,unsupportedEphemeral})=>({messageId,ephemeral,expiresAt,unsupportedEphemeral})));
+    assert.deepEqual(privacy,[
+      {messageId:'1',ephemeral:false},
+      {messageId:'2',ephemeral:true,expiresAt:(date+20)*1000},
+      {messageId:'3',ephemeral:true,unsupportedEphemeral:true},
+      {messageId:'4'},
+      {messageId:'5',ephemeral:true},
+      {messageId:'6',ephemeral:true,expiresAt:(date+15)*1000,unsupportedEphemeral:true},
+      {messageId:'8'}
+    ],platform);
+  }
+});
+
 function arrivalsFixture(platform='telegram-k',options={}){
   const h=fixture(platform,options),handlers=new Set(),bindings=new Map(),calls=[],cache={};let initial=false,syncing=false,serverTime=1000,timeOffset=0,muted=false,muteRead=null;
   h.window.rootScope={myId:1001,addEventListener:(name,fn)=>{if(!bindings.has(name))bindings.set(name,new Set());bindings.get(name).add(fn);},removeEventListener:(name,fn)=>bindings.get(name)?.delete(fn)};

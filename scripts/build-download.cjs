@@ -4,6 +4,7 @@ const path=require('node:path');
 const {createHash}=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {packageApp}=require('./package.cjs');
+const {manifest:signalManifest}=require('../src/signal-component.cjs');
 const root=path.resolve(__dirname,'..');
 const {version}=require('../package.json');
 const current=require('../site/release.json');
@@ -23,7 +24,8 @@ async function build() {
   if (args.length&&!(args.length===2&&args[0]==='--installer')) throw new Error('用法：npm run build:download -- [--installer <已有安装包.exe>]');
   const installer=args.length>0,packageType=installer?'installer':'portable';
   const filename=installer?installerFilename(args[1],version):`Free-${version}-windows-x64.zip`;
-  let source,sourceBuild,buildInfo,signalSource;
+  let source,sourceBuild,buildInfo,signalSource,signalFeed;
+  const signalFeedDirectory=path.resolve(process.env.FREE_SIGNAL_FEED_DIRECTORY || path.join(root,'runtime/signal-update-feed/v3'));
   if (installer) {
     source=path.resolve(args[1]);sourceBuild=path.join(path.dirname(source),'installer-build.json');
     buildInfo=JSON.parse(fs.readFileSync(sourceBuild,'utf8'));
@@ -33,6 +35,16 @@ async function build() {
     if (fs.existsSync(path.join(buildInfo.payload,'resources/signal/runtime.json'))) {
       const name=`Flyme-${version}-Signal-source.zip`,file=path.join(path.dirname(source),name);
       signalSource={url:'downloads/'+name,size:fs.statSync(file).size,sha256:await sha256(file)};
+      if (fs.existsSync(path.join(buildInfo.payload,'src/signal-component.cjs'))) {
+        signalFeed=signalManifest(JSON.parse(fs.readFileSync(path.join(signalFeedDirectory,'latest.json'),'utf8')));
+        const record=JSON.parse(fs.readFileSync(path.join(buildInfo.payload,'resources/signal/runtime.json'),'utf8'));
+        if (signalFeed.version!==record.upstreamVersion || signalFeed.commit!==record.upstreamCommit)
+          throw new Error('Signal 更新清单与安装包内置版本或提交不符');
+        const component=path.join(signalFeedDirectory,signalFeed.url);
+        if (Object.keys(signalFeed).sort().join(',')!=='arch,commit,platform,protocol,schema,sha256,size,url,version' ||
+            fs.statSync(component).size!==signalFeed.size || await sha256(component)!==signalFeed.sha256)
+          throw new Error('Signal 更新清单字段或组件大小、校验值不符');
+      }
     }
   }
   const output=path.join(root,'release','free-download-'+version);
@@ -48,6 +60,12 @@ async function build() {
       fs.copyFileSync(path.join(path.dirname(source),name),target);
       if (await sha256(target)!==signalSource.sha256) throw new Error('Signal 对应源码复制校验失败');
       fs.writeFileSync(target+'.sha256',signalSource.sha256+'  '+name+'\n');
+    }
+    if (signalFeed) {
+      const destination=path.join(publicDir,'signal','v3');
+      fs.mkdirSync(destination,{recursive:true});
+      fs.copyFileSync(path.join(signalFeedDirectory,signalFeed.url),path.join(destination,signalFeed.url));
+      fs.writeFileSync(path.join(destination,'latest.json'),JSON.stringify(signalFeed,null,2)+'\n');
     }
   } else {
     packageApp(path.join(output,'Free-Rebuild'));

@@ -816,7 +816,59 @@ function waitForGoogleRetry(delay,signal) {
     signal.addEventListener('abort',abort,{once:true});
   });
 }
-async function translate(config,request,decode=String,fetcher=fetch) {
+async function translateGoogleChunk(url, fetcher, request, gate) {
+  const { signal, googlePriority: priority, onGoogleWait: onWait } = request;
+  // Only network work and its short transient backoff spend this chunk's
+  // 20-second budget. Waiting for other accounts' cooldown happens outside.
+  let budget = 20000;
+  for (let attempt = 0; ; attempt++) {
+    let retry;
+    const fetchChunk = async (probe = false) => {
+      signal?.throwIfAborted();
+      const deadline = performance.now() + budget;
+      const timeout = AbortSignal.timeout(Math.ceil(budget));
+      const abortSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let response;
+      try {
+        response = await fetcher(url.href, {signal:abortSignal, redirect:'error', headers:{Accept:'application/json'}});
+        if (!response.ok) {
+          void response.body?.cancel().catch(()=>{});
+          throw Object.assign(new Error(`Google 网页翻译返回 HTTP ${response.status}，请稍后重试或更换服务`), {
+            status:response.status, retryAfter:response.headers?.get('retry-after') ?? null,
+          });
+        }
+        const data = await readJSONResponse(response, {signal:abortSignal, invalidMessage:'Google 网页翻译返回格式已变化', tooLargeMessage:'Google 网页翻译响应过大'});
+        if (!Array.isArray(data?.[0]) || data[0].some(segment=>!Array.isArray(segment)||typeof segment[0]!=='string')) throw new Error('Google 网页翻译返回格式已变化');
+        const chunk = data[0].map(segment=>segment[0]).join('');
+        if (!chunk || (!chunk.trim() && url.searchParams.get('q').trim())) throw new Error('Google 网页翻译没有返回译文');
+        if (data[0].some(segment=>!segment[0])) throw new Error('Google 网页翻译返回格式已变化');
+        if (performance.now() >= deadline) throw new DOMException('The operation was aborted due to timeout','TimeoutError');
+        return chunk;
+      } catch (error) {
+        // An already-received rate limit concerns the entire egress, even if
+        // this particular chat closed as its response headers arrived.
+        if (response?.status === 429) throw error;
+        abortSignal.throwIfAborted();
+        const transient = response && !response.ok ? [408,500,502,503,504].includes(response.status) : transientGoogleTransport(error);
+        if (!probe && attempt === 0 && transient) {
+          const delay = googleRetryDelay(response, deadline);
+          if (delay !== null) retry = {delay, deadline, abortSignal};
+        }
+        if (!response) throw new Error('无法连接 Google 网页翻译，请检查网络或改用其他翻译服务');
+        throw error;
+      }
+    };
+    try {
+      return await (gate ? gate.run(fetchChunk,{signal,priority,onWait}) : fetchChunk());
+    } catch (error) {
+      if (!retry) throw error;
+      await waitForGoogleRetry(retry.delay, retry.abortSignal);
+      budget = retry.deadline - performance.now();
+      if (budget <= 0) throw new DOMException('The operation was aborted due to timeout','TimeoutError');
+    }
+  }
+}
+async function translate(config,request,decode=String,fetcher=fetch,googleGate) {
   const signal=request.signal;
   if(signal!==undefined&&!(signal instanceof AbortSignal))throw new Error('翻译取消信号无效');
   signal?.throwIfAborted();
@@ -839,32 +891,7 @@ async function translate(config,request,decode=String,fetcher=fetch) {
       const url=new URL('https://translate.googleapis.com/translate_a/single');
       const googleLanguage=code=>code==='zh'?'zh-CN':code;
       url.search=new URLSearchParams({client:'gtx',sl:googleLanguage(from),tl:googleLanguage(to),dt:'t',q:remaining.slice(0,cut)}).toString();
-      let chunk;
-      const deadline=performance.now()+20000;
-      const timeout=AbortSignal.timeout(20000);
-      const abortSignal=signal?AbortSignal.any([signal,timeout]):timeout;
-      for(let attempt=0;attempt<2;attempt++){
-        abortSignal.throwIfAborted();
-        if(performance.now()>=deadline)throw new DOMException('The operation was aborted due to timeout','TimeoutError');
-        let response,fetching=true;
-        try{
-          response=await fetcher(url.href,{signal:abortSignal,redirect:'error',headers:{Accept:'application/json'}});fetching=false;
-          if(!response.ok){void response.body?.cancel().catch(()=>{});throw new Error(`Google 网页翻译返回 HTTP ${response.status}，请稍后重试或更换服务`);}
-          const data=await readJSONResponse(response,{signal:abortSignal,invalidMessage:'Google 网页翻译返回格式已变化',tooLargeMessage:'Google 网页翻译响应过大'});
-          if(!Array.isArray(data?.[0])||data[0].some(segment=>!Array.isArray(segment)||typeof segment[0]!=='string'||!segment[0]))throw new Error('Google 网页翻译返回格式已变化');
-          chunk=data[0].map(segment=>segment[0]).join('');
-          if(!chunk)throw new Error('Google 网页翻译没有返回译文');
-          if(performance.now()>=deadline)throw new DOMException('The operation was aborted due to timeout','TimeoutError');
-          break;
-        }catch(error){
-          if(abortSignal.aborted)throw abortSignal.reason||error;
-          const failure=fetching?new Error('无法连接 Google 网页翻译，请检查网络或改用其他翻译服务'):error;
-          const transient=response&&!response.ok?[408,429,500,502,503,504].includes(response.status):transientGoogleTransport(error);
-          const delay=attempt===0&&transient?googleRetryDelay(response,deadline):null;
-          if(delay===null)throw failure;
-          await waitForGoogleRetry(delay,abortSignal);
-        }
-      }
+      const chunk = await translateGoogleChunk(url, fetcher, request, googleGate);
       parts.push(chunk);remaining=remaining.slice(cut);
       signal?.throwIfAborted();
     }

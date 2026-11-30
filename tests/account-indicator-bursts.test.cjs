@@ -28,6 +28,50 @@ function harness() {
   return {context,tabs,microtasks,receive:context.receive,flush:()=>{const pending=microtasks.splice(0);for(const callback of pending)callback();},stats:()=>({allQueries,sidebarRenders}),domWrites:()=>domWrites};
 }
 
+test('断网和重复重连期间保持原色，切换和未读立即更新，确认退出或异常立即变灰',()=>{
+  const h=harness(), id='account-3', tab=h.tabs.get(id);
+  const update=(state,tone)=>{h.receive({accountId:id,accountState:{state,tone,label:state,running:true}});h.flush();};
+  update('connected','normal');
+  update('offline','neutral');
+  assert.ok(tab.classes.has('account-running'));
+  assert.equal(tab.attributes.get('data-account-status'),'offline');
+  assert.match(tab.attributes.get('title'),/会话已打开/);
+  h.receive({accountId:id,nativeUnread:{state:'ready',count:7}});
+  h.context.state.selectedId=id;h.flush();
+  assert.ok(tab.classes.has('account-running-current'));assert.equal(tab.badge.textContent,'7');
+  h.context.state.selectedId='account-0';
+  for(let cycle=0;cycle<3;cycle++){
+    for(const state of ['loading','unknown','confirming-login','offline']){
+      update(state,'neutral');assert.ok(tab.classes.has('account-running'),state);
+    }
+    update('connected','normal');assert.ok(tab.classes.has('account-running'));
+  }
+  for(const state of ['login-required','error','closed','dormant']){
+    update('unknown','neutral');update(state,'neutral');
+    assert.ok(tab.classes.has('account-not-running'),state);
+    update('offline','neutral');assert.ok(tab.classes.has('account-not-running'));
+    update('running','normal');assert.ok(tab.classes.has('account-running'));
+  }
+});
+
+test('网络加载失败保留就绪颜色，移除后重新打开的账号从未就绪开始',()=>{
+  const h=harness(),id='account-4',tab=h.tabs.get(id);
+  const receive=status=>{h.receive({accountId:id,accountState:status});h.flush();};
+  const resolve=require('../src/account-status.cjs').resolveAccountStatus;
+  receive(resolve({viewExists:true,pageReady:true,pageReadySource:'application-ui'}));
+  receive(resolve({viewExists:true,error:'页面加载失败',networkLoadFailure:true}));
+  assert.ok(tab.classes.has('account-running'));assert.equal(tab.attributes.get('data-account-status'),'error');
+  const account=h.context.state.accounts.find(a=>a.id===id);
+  h.context.state.accounts=h.context.state.accounts.filter(a=>a!==account);
+  vm.runInContext('refreshAccountIndicators()',h.context);
+  h.context.state.accounts.push(account);
+  receive(resolve({viewExists:true,loading:true}));
+  assert.ok(tab.classes.has('account-not-running'));
+  receive(resolve({viewExists:true,pageReady:true,pageReadySource:'application-ui'}));
+  receive(resolve({viewExists:true,error:'权限错误'}));
+  assert.ok(tab.classes.has('account-not-running'));
+});
+
 test('36账号密集来信在无动画帧时同步更新计数，同任务只刷新变化账号和平台角标一次',()=>{
   const h=harness();
   for(let i=1;i<=250;i++)for(const id of ['account-3','account-18'])h.receive({accountId:id,observedNewMessages:i,nativeUnread:{state:'ready',source:'whatsapp-native',count:i}});

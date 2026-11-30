@@ -295,6 +295,38 @@ test('原生MsgKey没有完整model时保留稳定来源，时间未知交给展
   Object.defineProperty(message.row,'__reactProps$public',{value:{msgKey:message.key}});
   const result=h.read();assert.equal(result.messages.length,1);assert.equal(result.messages[0].timestamp,null);assert.equal(result.messages[0].star,false);assert.equal(result.messages[0].nativeRemoteId,'12345@lid');
 });
+
+test('群限时逐条读取当前消息期限，不以群开关推断现有消息',()=>{
+  const h=fixture({model:chat('12345','g.us')});
+  const timer=nativeMessage(h,{id:'TIMER',timestamp:1000}),normal=nativeMessage(h,{id:'NORMAL',timestamp:1000}),unknown=nativeMessage(h,{id:'KEY',property:'msgKey'});
+  Object.assign(timer.model,{__x_type:'chat',__x_ephemeralDuration:60,__x_expiredTimestamp:1080});
+  Object.assign(normal.model,{__x_type:'chat',__x_ephemeralSettingTimestamp:1000});
+  Object.defineProperty(unknown.row,'__reactProps$public',{value:{msgKey:unknown.key}});
+  const groupMessages=h.read().messages;
+  const start=source.indexOf('function whatsappGroupLifetime('),end=source.indexOf('\nfunction messagePolicy(',start);
+  const lifetime=metadata=>plain(vm.runInNewContext(source.slice(start,end)+'\nwhatsappGroupLifetime(metadata)',{metadata}));
+  assert.deepEqual(lifetime(groupMessages.find(m=>m.messageId==='TIMER')),{ephemeral:true,expiresAt:1080000});
+  assert.deepEqual(lifetime(groupMessages.find(m=>m.messageId==='NORMAL')),{});
+  assert.deepEqual(lifetime(groupMessages.find(m=>m.messageId==='KEY')),{ephemeral:true});
+  delete timer.model.__x_expiredTimestamp;
+  assert.equal(lifetime(h.read().messages.find(m=>m.messageId==='TIMER')).expiresAt,1060000);
+  timer.model.__x_kicState='KEPT';
+  assert.deepEqual(lifetime(h.read().messages.find(m=>m.messageId==='TIMER')),{ephemeral:true});
+  timer.model.__x_type='image';
+  assert.deepEqual(lifetime(h.read().messages.find(m=>m.messageId==='TIMER')),{ephemeral:true,unsupportedEphemeral:true});
+});
+
+test('草稿只在同一群的原生 groupMetadata 明确关闭两个计时器时允许缓存',()=>{
+  const h=fixture({model:chat('12345','g.us')});
+  h.model.__x_ephemeralDuration=0;
+  assert.equal(h.read(true).groupExpiryDisabled,undefined);
+  const group=h.model.__x_groupMetadata={__x_id:h.model.__x_id,__x_ephemeralDuration:0};
+  assert.equal(h.read(true).groupExpiryDisabled,true);
+  group.__x_afterReadDuration=15;
+  assert.equal(h.read(true).groupExpiryDisabled,undefined);
+  delete group.__x_afterReadDuration;group.__x_id=chat('23456','g.us').__x_id;
+  assert.equal(h.read(true).groupExpiryDisabled,undefined);
+});
 test('释放中的header或集合getter只暂停发送与未读，不清空正常原生消息来源',()=>{
   for(const where of ['header','collection']){
     const h=fixture();nativeMessage(h);

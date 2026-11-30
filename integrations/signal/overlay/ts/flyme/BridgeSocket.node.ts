@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { clearTimeout, setTimeout } from 'node:timers';
+
 type Event =
   | {
       name: 'configuration' | 'clear-translations';
@@ -10,6 +12,7 @@ type Event =
   | { name: 'shutdown'; payload: undefined };
 
 type Pending = {
+  method: 'configuration' | 'translate' | 'cancel';
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -74,7 +77,10 @@ export class BridgeSocket {
     this.#onEvent = onEvent;
     this.#onDisconnect = onDisconnect;
     this.#socket = new NodeWebSocket(url, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Flyme-Translation-Wait': '1',
+      },
     });
     this.#handshakeTimer = setTimeout(() => this.close(), 12000);
     this.#socket.addEventListener('open', () => {
@@ -109,7 +115,7 @@ export class BridgeSocket {
         this.#requests.delete(id);
         reject(new Error('Flyme Signal bridge request timed out'));
       }, 60000);
-      this.#requests.set(id, { resolve, reject, timer });
+      this.#requests.set(id, { method, resolve, reject, timer });
       try {
         this.#socket.send(
           JSON.stringify({ type: 'request', id, method, params })
@@ -183,8 +189,9 @@ export class BridgeSocket {
       try {
         this.#onEvent({ name: 'presentation', payload: { active: frame.active } });
       } catch {
+        // The host may already have hidden this account and superseded the show.
+        // Only the host knows whether a failed presentation is still current.
         this.report({ type: 'presented', id: frame.id, active: frame.active, ok: false });
-        this.close();
         return;
       }
       this.report({ type: 'presented', id: frame.id, active: frame.active, ok: true });
@@ -195,6 +202,21 @@ export class BridgeSocket {
       if (event) {
         this.#onEvent(event);
       } else {
+        this.close();
+      }
+      return;
+    }
+    if (frame.type === 'translation-wait') {
+      if (Object.keys(frame).length !== 2 || typeof frame.id !== 'string') {
+        this.close();
+        return;
+      }
+      const pending = this.#requests.get(frame.id);
+      if (pending?.method === 'translate') {
+        // Only this translation is known to be waiting for Google. If Flyme
+        // stops responding, the ordinary 60-second watchdog still expires.
+        pending.timer.refresh();
+      } else if (pending) {
         this.close();
       }
       return;

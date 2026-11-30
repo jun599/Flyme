@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {TranslationQueue}=require('../src/translation-queue.cjs');
+const {TranslationQueue,parkTranslation}=require('../src/translation-queue.cjs');
 const {translate}=require('../src/core.cjs');
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};};
 
@@ -109,4 +109,55 @@ test('满队列对高优先级明确拒绝且不挤掉旧项，腾出等待位�
   ops.get('history-1').resolve();await history1;assert.deepEqual(started,['active','history-1','manual']);
   ops.get('manual').resolve();await manual;ops.get('history-2').resolve();await history2;
   assert.deepEqual(started,['active','history-1','manual','history-2']);assert.equal(queue.jobs.size,0);assert.equal(queue.metrics().manual.completed,1);
+});
+
+test('Google 冷却让出账号和全局名额，恢复先等本账号名额，原操作只执行一次',async()=>{
+  const account={},other={},continueAfterProbe=deferred(),hold=deferred(),otherHold=deferred();
+  const queue=new TranslationQueue({limit:2,receivingLimit:2,perAccount:1});
+  let originalSignal,runs=0,granted=false;
+  const google=queue.run(account,'incoming',async signal=>{
+    runs++;originalSignal=signal;
+    await continueAfterProbe.promise;return '译文';
+  });
+  const same=queue.run(account,'incoming',()=>hold.promise);
+  const background=queue.run(other,'incoming',()=>otherHold.promise);
+  const resume=parkTranslation(originalSignal);
+  assert.equal(parkTranslation(originalSignal),undefined);
+  assert.equal(parkTranslation(new AbortController().signal),undefined);
+  const resumed=resume().then(()=>{granted=true;});
+  await Promise.resolve();assert.equal(granted,false);
+  otherHold.resolve();await background;assert.equal(queue.active(),1);assert.equal(granted,false);
+  hold.resolve();await same;await resumed;
+  assert.equal(queue.active(account),1);assert.equal(runs,1);
+  continueAfterProbe.resolve();assert.equal(await google,'译文');
+  assert.equal(queue.jobs.size,0);assert.equal(parkTranslation(originalSignal),undefined);
+});
+
+test('冷却计入队列容量和等待耗时，第二次让位与继续正确累计且不重复记账',async()=>{
+  let time=0,signal;
+  const done=deferred(),q=new TranslationQueue({limit:1,pendingLimit:1,now:()=>time});
+  const request=q.run({},'incoming',s=>{signal=s;return done.promise;});
+  time=10;const resume=parkTranslation(signal);assert.equal(q.active(),0);
+  await assert.rejects(q.run({},'incoming',()=>assert.fail('full')),/队列已满/);
+  time=30;await resume();time=40;const secondResume=parkTranslation(signal);
+  time=70;await secondResume();time=75;done.resolve('ok');await request;
+  assert.deepEqual(q.metrics().history,{completed:1,failed:0,cancelled:0,serviceMs:25,queueMs:50,maxQueueMs:50,maxServiceMs:25});
+});
+
+test('已让位和等待重新准入的任务可分别取消且不能复活，退出释放所有预留',async()=>{
+  const q=new TranslationQueue({limit:1,pendingLimit:2}),owner={},done=deferred(),hold=deferred();
+  let signal;
+  const first=q.run(owner,'incoming',s=>{signal=s;return done.promise;});
+  const resume=parkTranslation(signal);
+  const cancelled=assert.rejects(first,/失效/);
+  q.cancel(owner,'失效');await cancelled;await assert.rejects(resume(),/失效/);
+  const newer=q.run(owner,'incoming',s=>{signal=s;return done.promise;});
+  const newerResume=parkTranslation(signal);
+  const blocking=q.run({},'outgoing',()=>hold.promise);
+  const pendingResume=newerResume();
+  const closed=[newer,blocking,pendingResume].map(request=>assert.rejects(request,/退出/));
+  q.close();await Promise.all(closed);
+  done.resolve();hold.resolve();await new Promise(setImmediate);
+  assert.equal(q.jobs.size,0);assert.equal(q.parked,0);assert.equal(q.active(),0);assert.equal(q.waiting.length,0);
+  assert.equal(q.metrics().history.cancelled,2);
 });

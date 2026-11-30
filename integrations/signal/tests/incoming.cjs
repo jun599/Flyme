@@ -46,7 +46,23 @@ function harness(overrides={}) {
   const jsx=(type,props)=>{if(props.ref){props.ref.current=h.node;h.refs.add(props.ref);}return{type,props,node:h.node};};
   const exports={};
   const deps={react,'react/jsx-runtime':{jsx,jsxs:jsx},'../components/conversation/MessageBodyReadMore.dom.tsx':{isFullBodyVisible:(body,limit)=>limit===undefined||body.length<=limit},'../types/BodyRange.std.ts':{BodyRange:{isFormatting:value=>value.style!==undefined,Style:{SPOILER:1}},applyRangesToText:({body})=>({body})},'../util/Attachment.std.ts':{isDownloaded:value=>value.downloaded!==false},'./SignalBridge.std.ts':{flymeMessage:(_locale,zh)=>zh,maxTranslationLength:12000},'./flymeBridge.preload.ts':{useFlymeView:()=>h.view,useFlymeConfiguration:()=>h.config,requestFlymeTranslation:(input,signal)=>new Promise((resolve,reject)=>h.requests.push({input,signal,resolve,reject}))}};
-  vm.runInNewContext(compiled,{exports,require:name=>{assert(Object.hasOwn(deps,name),'Unexpected runtime dependency '+name);return deps[name];},AbortController,performance:{now:()=>h.now}});
+  const timers = new Set();
+  deps['../util/timeout.std.ts'] = {LongTimeout: class {
+    constructor(callback, delay) {
+      this.deadline = h.now + delay;
+      this.callback = callback;
+      timers.add(this);
+    }
+    clear() { timers.delete(this); }
+  }};
+  h.advance = ms => {
+    h.now += ms;
+    for (const timer of timers) {
+      if (timer.deadline <= h.now) { timer.clear(); timer.callback(); }
+    }
+    return h.render();
+  };
+  vm.runInNewContext(compiled,{exports,require:name=>{assert(Object.hasOwn(deps,name),'Unexpected runtime dependency '+name);return deps[name];},AbortController,Date:{now:()=>h.now},performance:{now:()=>h.now}});
   h.render=()=>{h.index=0;h.pending=[];const output=exports.FlymeIncoming({message:h.message,i18n:{getLocale:()=> 'zh-CN'}});if(!output)for(const ref of h.refs)ref.current=null;for(const entry of [...h.pending.filter(item=>item.layout),...h.pending.filter(item=>!item.layout)]){h.slots[entry.index].cleanup?.();h.slots[entry.index].cleanup=entry.fn();}h.output=output;return output;};
   h.translate=async(index=0,text='公开译文')=>{h.requests[index].resolve({text,revision:h.requests[index].input.revision,cached:false});await tick();return h.render();};
   return h;
@@ -78,6 +94,49 @@ test('late own-bubble results cannot appear under a changed message, conversatio
   for(const change of [h=>h.message.id='message-b',h=>h.message.conversationId='conversation-b',h=>h.message.text='Changed body',h=>h.message.direction='incoming',h=>h.view={...h.view,incomingGeneration:2},h=>h.config={...h.config,revision:2}]){
     const h=harness({direction:'outgoing',status:'sent'});h.render();change(h);h.render();assert.equal(h.requests[0].signal.aborted,true);h.requests[0].resolve({text:'stale',revision:1,cached:false});await tick();assert.equal(h.render(),null);
   }
+});
+
+test('disappearing group text uses an uncached request, then removes its translation at the native deadline',async()=>{
+  for(const direction of ['incoming','outgoing']){
+    const h=harness({conversationType:'group',direction,status:'sent',expirationLength:1000});
+    h.render();
+    assert.equal(h.requests[0].input.ephemeral,true);
+    assert.equal((await h.translate()).props.children,'公开译文');
+    // The native read transition supplies a deadline after the request was made.
+    h.message.expirationTimestamp=h.now+1000;
+    h.render();
+    assert.equal(h.advance(999).props.children,'公开译文');
+    assert.equal(h.requests.length,1);
+    assert.equal(h.advance(1),null);
+    assert.equal(h.requests[0].signal.aborted,true);
+    assert.ok(!h.slots.some(slot=>slot.value?.text==='公开译文'));
+  }
+  const ordinary=harness({conversationType:'group'});ordinary.render();
+  assert.equal(Object.hasOwn(ordinary.requests[0].input,'ephemeral'),false);
+});
+
+test('expired, deleted, hidden and unmounted group bubbles cancel work and ignore late completions',async()=>{
+  const expiring={conversationType:'group',expirationLength:1000,expirationTimestamp:500};
+  for(const end of ['expire','delete','hide','unmount','switch']){
+    const h=harness(expiring);h.render();const request=h.requests[0];
+    if(end==='expire')h.advance(400);
+    else if(end==='unmount'){for(const slot of h.slots)slot.cleanup?.();}
+    else{
+      if(end==='delete')h.message.deletedForEveryone=true;
+      if(end==='hide')h.view={...h.view,active:false};
+      if(end==='switch')h.message={...h.message,conversationId:'different-group',id:'different-message'};
+      assert.equal(h.render(),null);
+    }
+    assert.equal(request.signal.aborted,true,end);
+    request.resolve({text:'late translation',revision:1,cached:false});await tick();
+    assert.ok(!h.slots.some(slot=>slot.value?.text==='late translation'),end);
+  }
+  for(const patch of [{expirationTimestamp:99},{isTapToView:true},{deletedForEveryone:true},{isMessageRequestAccepted:false},{bodyRanges:[{style:1,start:0,length:4}]},{displayLimit:3},{textAttachment:{pending:true}}]){
+    const h=harness({...expiring,...patch});h.render();
+    assert.equal(h.requests.length,0,JSON.stringify(patch));
+  }
+  const off=harness(expiring);off.config.translation.group=false;
+  assert.equal(off.render(),null);assert.equal(off.requests.length,0);
 });
 
 function luminance(color){const rgb=color.slice(1).match(/../g).map(value=>parseInt(value,16)/255).map(value=>value<=0.04045?value/12.92:((value+0.055)/1.055)**2.4);return rgb[0]*0.2126+rgb[1]*0.7152+rgb[2]*0.0722;}
@@ -121,4 +180,8 @@ test('child main schema accepts boolean self metadata only on incoming bubble re
   assert.equal(exports.testRequest.safeParse({...base,direction:'incoming',messageId:'message-a',sentAt:1,isSelf:'true'}).success,false);
   assert.equal(exports.testRequest.safeParse({...base,direction:'outgoing',isSelf:true}).success,false);
   assert.equal(exports.testRequest.safeParse({...base,direction:'outgoing'}).success,true);
+  const group={...base,conversationType:'group',direction:'incoming',messageId:'group-message',sentAt:1,isSelf:false};
+  assert.equal(exports.testRequest.parse({...group,ephemeral:true}).ephemeral,true);
+  assert.equal(exports.testRequest.safeParse({...group,ephemeral:false}).success,false);
+  assert.equal(exports.testRequest.safeParse({...base,direction:'outgoing',ephemeral:true}).success,false);
 });

@@ -1,0 +1,110 @@
+{
+  "commit": "9825e3d4dd695eb1231f84f3598fdd4ee75416f7",
+  "patch": "v8.35.0.patch",
+  "files": {
+    "app/user_config.main.ts": {
+      "blob": "f96fe70a42f350edef67af352b39cdd179ea87a6",
+      "patchedSha256": "8492cbc04b49ac45a0944fe983f6ceb5bbf482773dfef4eeb62109f2273df87b"
+    },
+    "app/main.main.ts": {
+      "blob": "62e702915b282bf237a61893fbbe0df336a93f47",
+      "patchedSha256": "3479b08e5288354c805301b250e8a965fec1a395b67acd3a936c0f64d5178e45"
+    },
+    "ts/background.preload.ts": {
+      "blob": "60f307e2acdabeea11e5b860fda2deb8ffcc088d",
+      "patchedSha256": "182a11c45f2fca6899be7810261efcb7413d644fe8e1517e7acff11f0aa9257d"
+    },
+    "ts/state/smart/CompositionArea.preload.tsx": {
+      "blob": "606b036fc94cfa74a4dc4882ea709995d3bd159d",
+      "patchedSha256": "148b39549580e2c2c0ba8841ac33c663908f3b703f26a431979c23e6902f77c7"
+    },
+    "ts/components/SimpleQuillWrapper.dom.tsx": {
+      "blob": "22bf96d0c58ffcb8084091806cbdfd45dab96d5d",
+      "patchedSha256": "9e54f940692cd51fb5b961f16c07d7da32dfceaeb5010875d424ce907984f9df"
+    },
+    "ts/components/CompositionInput.dom.tsx": {
+      "blob": "65d058949ced071974c703200610ec355efacab2",
+      "patchedSha256": "46bf4bd2dbb00ad1bfc93ca23006421484b1519f551c90eae6b41012d5e9870f"
+    },
+    "ts/components/CompositionArea.dom.tsx": {
+      "blob": "f9ed2772be40c8937df0084a8d8d0d7f8da6becf",
+      "patchedSha256": "a25a45d83ac57467d8486163e8442a3795b182944d25efffce2e836cb5e41855"
+    },
+    "ts/components/conversation/MessageBodyReadMore.dom.tsx": {
+      "blob": "213ccc2377fd61677825d0f61c0fb718d3dbbfaa",
+      "patchedSha256": "8628778f9a43f7bd04d7dae0df317367fe2eb2bb766ba580a7a7f8d875e754b6"
+    },
+    "ts/components/conversation/Message.dom.tsx": {
+      "blob": "3edd229f14c90297252b645e09fa6bc95cfbbfeb",
+      "patchedSha256": "e5efae620c63ccf49202b16bee63be66f76b1bb37d3aecd91e82023df554f540"
+    },
+    "ts/components/conversation/TimelineItem.dom.tsx": {
+      "blob": "8f48c829c047a1d5e2e2ca854a65c85976f74fe8",
+      "patchedSha256": "ffb98a910764c76394625012e70179372b15329625658a27c0ec85b74f375898"
+    },
+    "ts/state/smart/TimelineItem.preload.tsx": {
+      "blob": "b5119998196469160cdbbd7a62eea82553224948",
+      "patchedSha256": "1f30e9341f6448fd24cbfc3ca8e5600a7e506068d437d6360c490c4e8ba70121"
+    },
+    "ts/models/conversations.preload.ts": {
+      "blob": "d33bf7e1c222445e322683c05b4503a23575cc9a",
+      "patchedSha256": "14fd9000916ec812d060e24cdd790cbf685e96168c1912d624fe4abe7ad7e23c"
+    },
+    "ts/state/ducks/composer.preload.ts": {
+      "blob": "efc11e6f94a8c3686657c619d9ff9126cefe4057",
+      "patchedSha256": "4829c4b3bd4bf07800b2a0176cd0721bc2d6342fceb744aff24846c4c02af3ae"
+    },
+    "ts/util/maybeForwardMessages.preload.ts": {
+      "blob": "c6096eadb32a145367519d80b2da17ce53ccf77c",
+      "patchedSha256": "6cf6b6c3f56ddaed548b57b3b6e6ece61bafb1c17072f9a684834af265954b44"
+    },
+    "ts/state/smart/ForwardMessagesModal.preload.tsx": {
+      "blob": "2551cfe19c7fefbdcb08085ae088bf1ad92d434c",
+      "patchedSha256": "97150e8dc48ae8f9fba0ed470db21adb0c9452503d3672800944e0dc367a9ac0"
+    },
+    "ts/state/smart/StoryViewer.preload.tsx": {
+      "blob": "c8dc101e205fdb8af2623df8a326507ca4a21ca9",
+      "patchedSha256": "9cec705eb5a4d8e523167992c5402df03b8a32547477e639d7c163a013e0f777"
+    },
+    "ts/components/StoryViewer.dom.tsx": {
+      "blob": "78d8c04e68231c8a14c3441dc7ad28ec38fe6a34",
+      "patchedSha256": "465d794ae61b2203ea63ec2242cfe6c6db7e3661e05dba5847ba2b0b837f0b52"
+    },
+    "ts/components/StoryViewsNRepliesModal.dom.tsx": {
+      "blob": "10434ac1153ce9deb3325cebf2b8c624aee6f68b",
+      "patchedSha256": "99f6536d81aa22c7ee6456d590908208d3d71455a36759e905f7e91bdbb93ef0"
+    },
+    "ts/state/smart/DraftGifMessageSendModal.preload.tsx": {
+      "blob": "1b70cca8b495263adfaf38f21e9c465886ac900c",
+      "patchedSha256": "00a70c9825e7b86cf9ff000edcc88c2411955a572156f288351a5779ca63bf47"
+    },
+    "ts/types/Toast.dom.tsx": {
+      "blob": "263fd422f7e8985b0aace4b74f3d39492bbd22e1",
+      "patchedSha256": "715f2c948339b686909cd6dd1579c94e727fc4c7c1c93aab5338b58d25255994"
+    },
+    "ts/components/ToastManager.dom.tsx": {
+      "blob": "f164290dcc94162eeae19d08b690528b46c48280",
+      "patchedSha256": "f628dc76564a5f02f8c45e20e70d79b76158e8f3e5fe123d9fc134e2f42bb236"
+    },
+    "ts/components/ToastManager.dom.stories.tsx": {
+      "blob": "606001009805f4c2ffc92b4ebdf005e1e6de6d3d",
+      "patchedSha256": "5c977bdfe811bb916c3c5f5b25ddc615bd13954b42ec1b3a61b6cc360362ca22"
+    },
+    "stylesheets/_modules.scss": {
+      "blob": "36b3c2bf280ff933054ec13d0edd7dbd404e7377",
+      "patchedSha256": "16c4e91566aef68a766ca08d8c1c822a467f9d67ef68e7a9952662eb524c6e26"
+    },
+    "stylesheets/components/CompositionArea.scss": {
+      "blob": "a25fa85a2185dcd482968949241b8f51890d11ab",
+      "patchedSha256": "8293bd27f24092cf22003e72051c100506ab1056e0303053e3eefc6367091a84"
+    },
+    "ts/test-mock/bootstrap.node.ts": {
+      "blob": "87c18d4bc00f14b0c4a1f08b0c254ac36827f250",
+      "patchedSha256": "7d1cf4f145a52fd8dfe0bfcc50f3f68ffa4bd3ae2d285e6383f13ab083dda8c0"
+    },
+    "ts/test-mock/playwright.node.ts": {
+      "blob": "818d751805a3e3619304c9e7b1784b7c27ebf17c",
+      "patchedSha256": "cf7d7c5416a5c1b7101322c6225b2798fc4c02b1e96090a39dfd3b2dd4c26584"
+    }
+  }
+}

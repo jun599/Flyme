@@ -11,7 +11,7 @@
     if(!input||typeof input!=='object'||Array.isArray(input))throw new TypeError('账号状态输入必须为对象');
     const exists=input.viewExists===true;
     if(input.isOff===true)return result('closed','会话已关闭','session-closed',{connected:false});
-    if(input.error===true||typeof input.error==='string'&&input.error.length>0)return result('error','网页异常','view-error',{connected:false});
+    if(input.error===true||typeof input.error==='string'&&input.error.length>0)return result('error','网页异常',input.networkLoadFailure===true?'network-load-failed':'view-error',{connected:false});
     if(!exists)return result('dormant','网页未打开','view-not-created');
     const page=input.connection;
     const native=input.nativeConnection?.source==='platform-native'?input.nativeConnection:null;
@@ -35,13 +35,13 @@
     if(input.pageReady===true&&pageSources.has(input.pageReadySource))return result('running','网页就绪，平台连接未验证','application-ready',{running:true,source:input.pageReadySource,normal:true});
     return result('unknown','网页状态待确认','page-unconfirmed',{running:true});
   }
-  function presentAccountStatus(status,selected=false){
+  function presentAccountStatus(status,selected=false,keepReady=false){
     if(!status||typeof status!=='object'||!['normal','neutral'].includes(status.tone))throw new TypeError('账号状态结果无效');
     const current=selected===true;
     return Object.freeze({
-      className:status.tone==='normal'?(current?'account-running-current':'account-running'):'account-not-running',
+      className:status.tone==='normal'||keepReady?(current?'account-running-current':'account-running'):'account-not-running',
       state:status.state,
-      label:(current?'当前窗口 · ':status.running?'后台 · ':'')+status.label,
+      label:(current?'当前窗口 · ':status.running||keepReady?'后台 · ':'')+(keepReady?'会话已打开':status.label),
       source:status.source
     });
   }

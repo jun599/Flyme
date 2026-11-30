@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('free',Object.freeze({
   },
   onState:callback=>subscribe('free:state',callback),
   onAppUpdate:callback=>subscribe('free:app-update',callback),
+  onSignalUpdate:callback=>subscribe('free:signal-update',callback),
   onView:callback=>subscribe('free:view',callback),
   onChat:callback=>subscribe('free:chat',callback),
   onAI:callback=>subscribe('free:ai',callback),

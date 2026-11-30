@@ -108,6 +108,7 @@ class ChatBridge {
       const boundary=payload?.historyBoundary,day=new Date(boundary);
       record.historyBoundary=Number.isFinite(boundary)&&boundary>=0&&boundary<=Date.now()&&day.getHours()===0&&day.getMinutes()===0&&day.getSeconds()===0&&day.getMilliseconds()===0?boundary:null;
       record.chatRevision=(record.chatRevision??0)+1;this.configure(record);this.report(record);
+      if(this.googleCooling)record.view.webContents.send('free:chat:google-cooldown',true);
     });
     ipcMain.on('free:chat:context',(event,payload)=>{
       const record=this.record(event);if (!record||!payload||typeof payload!=='object') return;
@@ -196,6 +197,12 @@ class ChatBridge {
       this.send({stage:'translating',accountId:record.id});
       try{return await this.caption(record,payload);}
       catch(error){this.send({stage:'blocked',accountId:record.id,code:'caption-failed',error:error.message});throw error;}
+    });
+    ipcMain.on('free:chat:cancel-ephemeral',(event,payload)=>{
+      const record=this.record(event);
+      if(record?.pageToken && record.pageToken===payload?.pageToken) {
+        record.ephemeralTranslations?.get(payload.ephemeralRequestId)?.abort(new Error('限时消息已离开，已取消翻译'));
+      }
     });
     ipcMain.on('free:chat:caption-cancel',(event,payload)=>{
       const record=this.record(event),request=record&&this.captionRequests.get(record);
@@ -454,6 +461,13 @@ class ChatBridge {
     if (typeof value!=='string'||!value.trim()||value.length>12000) throw new Error(`${name}必须为1–12000字`);
     return value;
   }
+  setGoogleCooling(active) {
+    this.googleCooling=active;
+    for(const record of this.views.values()){
+      const contents=record.view.webContents;
+      if(record.pageToken&&!contents.isDestroyed())contents.send('free:chat:google-cooldown',active);
+    }
+  }
   translationInput(value,signal) {return Object.defineProperty(value,'signal',{value:signal});}
   signature(record) {return JSON.stringify([record.chatConfigRevision,this.getService(record.id,record.context?.conversationId),this.getTranslation(record.id,record.context?.conversationId),this.getSettings(),record.context]);}
   subjectSignature(record,subject) {return JSON.stringify([subject.nativeSource||subject.starredSource?[record.id,record.pageToken,record.chatRevision,this.getSettings()]:this.signature(record),subject,this.getService(record.id,subject.conversationId),this.getTranslation(record.id,subject.conversationId)]);}
@@ -480,6 +494,7 @@ class ChatBridge {
   }
   async incoming(record,payload) {
     const revision=record.chatRevision;
+    if(this.cacheClearTask && payload?.ephemeral)throw new Error('正在清理译文，临时翻译已取消');
     if(this.cacheClearTask)await this.cacheClearTask;
     if(this.closed)throw new Error('程序已退出，翻译已取消');
     if(!this.valid(record,revision))throw new Error('消息所属页面已变化');
@@ -498,7 +513,15 @@ class ChatBridge {
     try{languages=messageSource?this.getTranslation(record.id,subject.conversationId):this.contextPolicy(record,payload);}
     catch(error){if(error?.code==='GROUP_TRANSLATION_DISABLED')return {code:-777,manual:'received',text:''};throw error;}
     const from=self?languages.outgoingTo:languages.from,to=languages.to,retry=payload.retry===true;
-    const access=translationAccess(languages,messageSource?subject.conversationType:this.effectiveConversationType(record));
+    const kind=messageSource?subject.conversationType:this.effectiveConversationType(record);
+    const ephemeral=payload.ephemeral===true;
+    if(payload.ephemeral!==undefined || payload.ephemeralRequestId!==undefined) {
+      if(!ephemeral || !(wa||telegram) || kind!=='group' || typeof payload.ephemeralRequestId!=='string' ||
+          !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(payload.ephemeralRequestId)) {
+        throw new Error('限时群消息翻译请求无效');
+      }
+    }
+    const access=translationAccess(languages,kind);
     if(!access.groupAllowed)return {code:-777,manual:'received',text:''};
     if(retry&&this.getSelectedId()!==record.id)throw new Error('请先切换到这个账号后手动翻译');
     // A disabled effective switch shows only the original message. Old retry
@@ -509,34 +532,54 @@ class ChatBridge {
     const signature=this.subjectSignature(record,subject);
     const provider=payload.actionSwitchType==='gpt'?'openai':payload.actionSwitchType==='google'?'google':null;
     const displayResult=result=>messageSource?{...result,provider:provider||this.getService(record.id,subject.conversationId).provider}:result;
-    const persistentCache=this.cacheFor(record,subject.conversationId,provider,telegram);
+    const persistentCache=ephemeral?null:this.cacheFor(record,subject.conversationId,provider,telegram);
     // Telegram's former request cache was scoped to the account, peer and
     // service. Preserve those boundaries across remounts/restarts without
     // including transient page/config revisions or stored credentials.
-    const service=telegram?this.getService(record.id,subject.conversationId):null;
-    const cacheText=telegram?createHash('sha256').update(JSON.stringify([platform,record.id,subject.conversationKey,provider,service.provider,service.endpoint||'',service.model||'',service.prompt||'',text])).digest('hex'):text;
+    const service=telegram&&!ephemeral?this.getService(record.id,subject.conversationId):null;
+    const cacheText=service?createHash('sha256').update(JSON.stringify([platform,record.id,subject.conversationKey,provider,service.provider,service.endpoint||'',service.model||'',service.prompt||'',text])).digest('hex'):text;
     const age=messageAge(platform,payload,record.historyBoundary);
-    const cached=!retry&&(wa||telegram)?persistentCache.get(from,to,cacheText):undefined;
+    const cached=!retry&&(wa||telegram)?persistentCache?.get(from,to,cacheText):undefined;
     const action=incomingAction({access,retry,cached:cached!==undefined,self,starred:payload.star===true,pauseSelf:settings.pauseTransFromSelf!==false,age,history:settings.historyTranslation===true});
     if(action==='cached')return displayResult({text:cached});
     if(action==='manual-self')return {code:-999,manual:'manual',text:''};
     if(action==='manual-history')return {code:-888,manual:'old',text:'',...(wa&&age.unknown?{unknownAge:true}:{})};
     if(!provider&&!this.serviceReady(record,subject.conversationId))throw new Error('请先配置翻译服务');
     if(provider&&typeof this.translateOverride!=='function')throw new Error('当前运行时尚未接通所选重译服务');
+    const priority=incomingPriority(retry,age,payload.newArrival);
+    const runTranslation=externalSignal=>this.translationQueue.run(record,'incoming',signal=>{
+      if(!this.valid(record,revision)||signature!==this.subjectSignature(record,subject)||this.getSettings().readOnlyInspection)throw new Error('页面或翻译配置已变化，已取消旧翻译');
+      const input=this.translationInput({text,from,to},signal);
+      Object.defineProperty(input,'googlePriority',{value:()=>{
+        if(priority==='new'&&this.getSelectedId()===record.id&&record.context?.conversationId===subject.conversationId&&record.context?.conversationKey===subject.conversationKey)return 0;
+        return priority==='manual'?1:priority==='new'?2:3;
+      }});
+      return provider?this.translateOverride(input,record,provider,subject):this.translate(input,record,subject);
+    },{priority,signal:externalSignal});
+    const checkedDisplay=result=>{
+      if(this.closed||this.cacheClosing||this.cacheGeneration!==cacheGeneration||!this.valid(record,revision)||signature!==this.subjectSignature(record,subject)||this.getSettings().readOnlyInspection)throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
+      if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
+      return displayResult(result);
+    };
+    if(ephemeral){
+      const pending=record.ephemeralTranslations??=new Map();
+      const id=payload.ephemeralRequestId;
+      if(pending.has(id))throw new Error('限时群消息翻译请求重复');
+      const controller=new AbortController();
+      pending.set(id,controller);
+      try {
+        const result=await runTranslation(controller.signal);
+        controller.signal.throwIfAborted();
+        return checkedDisplay(result);
+      } finally { pending.delete(id); }
+    }
     record.translationQueueToken??=randomUUID();
     const keyParts=[record.id,record.translationQueueToken,revision,signature,cacheGeneration,from,to,text,provider],key=JSON.stringify([...keyParts,retry]),automaticKey=JSON.stringify([...keyParts,false]);
     if(!retry&&this.cache.has(key))return this.cache.get(key);
     if (this.inflight.has(key)) return this.inflight.get(key);
-    const operation=this.translationQueue.run(record,'incoming',signal=>{
-      if(!this.valid(record,revision)||signature!==this.subjectSignature(record,subject)||this.getSettings().readOnlyInspection)throw new Error('页面或翻译配置已变化，已取消旧翻译');
-      const input=this.translationInput({text,from,to},signal);
-      return provider?this.translateOverride(input,record,provider,subject):this.translate(input,record,subject);
-    },{priority:incomingPriority(retry,age,payload.newArrival)});
-    const current=()=>!this.closed&&!this.cacheClosing&&this.cacheGeneration===cacheGeneration&&this.valid(record,revision)&&signature===this.subjectSignature(record,subject)&&!this.getSettings().readOnlyInspection&&!this.supersededIncoming.has(promise);
-    const promise=operation.then(result=>{
-      if (!current()) throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
-      if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
-      const displayed=displayResult(result);
+    const promise=runTranslation().then(result=>{
+      if(this.supersededIncoming.has(promise))throw new Error('页面、翻译配置、缓存或显式重译已变化，已丢弃旧译文');
+      const displayed=checkedDisplay(result);
       // Once an explicit retry succeeds, a later old HTTP result must not
       // overwrite either the displayed result or the buffered cache.
       if(retry&&!provider){const old=this.inflight.get(automaticKey);if(old&&old!==promise)this.supersededIncoming.add(old);}
@@ -627,7 +670,12 @@ class ChatBridge {
       }
       if(!active())throw new Error('页面、配置或译文缓存已变化，原草稿已保留');
       if(!result||typeof result.text!=='string'||!result.text.trim()||result.text.length>100000)throw new Error('翻译服务未返回有效文本');
-      await this.cacheFor(record,request.conversationId).setAsync(request.to,request.from,result.text.trim(),original.trim(),active);
+      // The platform has not created a message yet. Only persist a reverse translation
+      // for a supported group when its native chat settings confirmed expiry is off.
+      const groupDraft=['whatsapp','whatsapp-pure','telegram-k','telegram-z'].includes(account.platform)&&this.effectiveConversationType(record)==='group';
+      if(!groupDraft||payload.groupExpiryDisabled===true) {
+        await this.cacheFor(record,request.conversationId).setAsync(request.to,request.from,result.text.trim(),original.trim(),active);
+      }
       if(!active())throw new Error('页面、配置或译文缓存已变化，原草稿已保留');
       request.stage='ready';request.text=result.text;
       if (auxiliary||stagedNative) {request.stage='staging';await this.command(request,'stage',request.text);if(this.pending.get(request.id)===request){request.stage='ready';this.send(this.envelope(request,'ready',{text:request.text}));}}

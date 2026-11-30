@@ -216,7 +216,8 @@ function reconcileWhatsAppNativePins(enabled) {
     let text;
     try { text = Function.prototype.toString.call(descriptor.value); } catch { return; }
     const parameter = /^function\s*\w*\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]/.exec(text)?.[1];
-    const ref = /var\s+[A-Za-z_$][\w$]*\s*=\s*([A-Za-z_$][\w$]*)\.ref\b/.exec(text)?.[1];
+    // WA may declare uninitialized locals before the ref in the same var statement.
+    const ref = /\bvar\s+(?:[A-Za-z_$][\w$]*\s*,\s*)*[A-Za-z_$][\w$]*\s*=\s*([A-Za-z_$][\w$]*)\.ref\b/.exec(text)?.[1];
     if (parameter && ref === parameter) candidates.push({ holder, key, exportKey, original: descriptor });
   };
   if (flatList && typeof flatList === 'object') {

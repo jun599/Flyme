@@ -84,6 +84,56 @@ function harness(t, translator = async ({ text }) => ({ text: '译文：' + text
 }
 const incoming = text => ({ direction: 'incoming', text,timestamp:Math.floor(Date.now()/1000),conversationId:'peer-a',conversationKey:'conversation-a' });
 
+for (const platform of ['whatsapp', 'whatsapp-pure', 'telegram-k', 'telegram-z']) {
+  test(platform + ' 群文字草稿只在明确关闭自动删除时保存反向译文', async t => {
+    const h = harness(t, async () => ({ text: 'Public test draft' }));
+    h.account.platform = platform;
+    h.account.translation.group = true;
+    h.emit('ready', { pageToken: 'test-group-draft-page' });
+    h.record.context.conversationType = 'group';
+    const cache = h.bridge.cacheFor(h.record);
+    assert.equal((await h.prepare()).stage, 'ready');
+    assert.equal(cache.get('en', 'zh', 'Public test draft'), undefined);
+    assert.equal((await h.prepare({ groupExpiryDisabled: true })).stage, 'ready');
+    assert.equal(cache.get('en', 'zh', 'Public test draft'), '待发送的原文');
+  });
+
+  test(platform + ' 限时群消息不复用同文译文，取消只影响原页面对应请求', async t => {
+    const { randomUUID } = require('node:crypto');
+    const delayed = deferred();
+    let serial = 0;
+    const h = harness(t, async ({ text }) => text === 'Public delayed body' ? delayed.promise : { text: '译文' + ++serial });
+    h.account.platform = platform;
+    h.account.translation.group = true;
+    h.emit('ready', { pageToken: 'test-group-expiry-page' });
+    h.record.context.conversationType = 'group';
+    const pageToken = h.record.pageToken;
+    const regular = { ...incoming('Public reused text'), pageToken, star: false };
+    const temporary = (overrides = {}) => ({ ...regular, ephemeral: true, ephemeralRequestId: randomUUID(), ...overrides });
+    assert.equal((await h.invoke(regular)).text, '译文1');
+    const originalCacheSize = h.bridge.cache.size;
+    const originalCache = h.bridge.cacheFor;
+    h.bridge.cacheFor = () => { throw new Error('临时消息不应访问持久缓存'); };
+    try {
+      assert.equal((await h.invoke(temporary())).text, '译文2');
+      assert.equal((await h.invoke(temporary({ retry: true }))).text, '译文3');
+      const request = temporary({ text: 'Public delayed body' });
+      const pending = h.invoke(request);
+      await Promise.resolve();
+      h.emit('cancel-ephemeral', { pageToken: 'older-document', ephemeralRequestId: request.ephemeralRequestId });
+      assert.equal(h.record.ephemeralTranslations.get(request.ephemeralRequestId).signal.aborted, false);
+      const rejected = assert.rejects(pending, /限时消息/);
+      h.emit('cancel-ephemeral', request);
+      delayed.resolve({ text: '迟到译文' });
+      await rejected;
+      assert.equal(h.record.ephemeralTranslations.size, 0);
+      assert.equal(h.bridge.cache.size, originalCacheSize);
+    } finally { h.bridge.cacheFor = originalCache; }
+    assert.equal((await h.invoke(regular)).text, '译文1');
+    await assert.rejects(h.invoke(temporary({ ephemeral: false })), /限时群消息翻译请求无效/);
+  });
+}
+
 test('取消导航仅向存活原文档发一次恢复挑战，换新token并继续拒绝旧请求',async t=>{
   const h=harness(t);h.account.platform='telegram-z';h.webContents.isLoading=()=>false;h.emit('ready',{pageToken:'public-before-navigation'});
   h.bridge.beginNavigation(h.record);

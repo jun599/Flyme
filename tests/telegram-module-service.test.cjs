@@ -14,8 +14,11 @@ function serverTime(){return Math.floor(Date.now()/1000)+offset}
 export {globalGetter as random1,listGetter as random2,actionListener as random3,serverTime as random4};
 throw new Error('parsing must not execute');`;
 
-test('only official Telegram Z InputText static module URLs are accepted',()=>{
-  assert.equal(moduleURL(url),url);
+test('only supported official Telegram A store and unread module URLs are accepted',()=>{
+  for(const stem of ['InputText','Checkbox','animatedAssets','folderManager']){
+    const asset=url.replace('InputText',stem);
+    assert.equal(moduleURL(asset),asset);
+  }
   for(const bad of [null,'file:///a/assets/InputText-x.js','https://web.telegram.org.evil/a/assets/InputText-x.js','https://web.telegram.org/a/assets/InputText-x.js?cookie=1','https://web.telegram.org/a/assets/other.js','https://web.telegram.org/a/assets/InputText-x.js#x','https://user:secret@web.telegram.org/a/assets/InputText-x.js'])assert.throws(()=>moduleURL(bad));
 });
 test('shared discovery parses off-thread once across concurrent accounts',async t=>{

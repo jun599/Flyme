@@ -78,8 +78,8 @@ window.fixture = {
     else{row.className=platform==='demo'?'message'+(own?' mine':''):'custom-message';row.dataset.id=String(number);}
     if(platform==='telegram-k'||platform==='telegram-z'){
       const peer=document.querySelector('section').dataset.peerId||document.querySelector('section').dataset.chatId,date=options.timestamp??Math.floor(Date.now()/1000)-(options.old||options.prepend?172800:0),mid=String(number);
-      if(peer){apiManagerProxy.mirrors.messages[Number.isInteger(Number(mid))&&Number(mid)<4294967296?'0_history':peer+'_history'][mid]={mid:Number(mid),peerId:Number(peer),date,pFlags:own?{out:true}:{}};
-      telegramContextFixture.global.messages.byChatId[peer].byId[mid]={id:Number(mid),chatId:peer,date,isOutgoing:!!own};
+      if(peer){apiManagerProxy.mirrors.messages[Number.isInteger(Number(mid))&&Number(mid)<4294967296?'0_history':peer+'_history'][mid]={_:'message',mid:Number(mid),peerId:Number(peer),date,pFlags:own?{out:true}:{}};
+      telegramContextFixture.global.messages.byChatId[peer].byId[mid]={id:Number(mid),chatId:peer,date,isOutgoing:!!own,content:{text:{text}}};
       if(Number.isSafeInteger(Number(mid)))telegramContextFixture.global.chats.lastMessageIds.all[peer]=Math.max(telegramContextFixture.global.chats.lastMessageIds.all[peer]||0,Number(mid));}
     }
     (row.firstElementChild||row).textContent=text;

@@ -6,18 +6,23 @@ function installTelegramNativeReader() {
   if(window[key])return;
   let pending=null,api=null,state='waiting',reason='',moduleHref='';
   const failure=(code,message)=>Object.assign(new Error(message||code),{code});
-  const storeAsset=/^\/a\/assets\/InputText-[A-Za-z0-9_-]+\.js$/,folderAsset=/^\/a\/assets\/Checkbox-[A-Za-z0-9_-]+\.js$/;
-  function declaredModule(pattern=storeAsset) {
-    const hrefs=new Set();
+  const storeAssets=['InputText','animatedAssets'],folderAssets=['folderManager','Checkbox'];
+  function declaredModule(names=storeAssets) {
+    const declarations=new Map();
     for(const node of document.querySelectorAll('link[rel="modulepreload"][href],script[type="module"][src]')) {
-      // Web A declares its counter bundle in the entry HTML. Its lazy loader
-      // later adds a separate Checkbox widget with rel=modulepreload as=script.
-      if(pattern===folderAsset&&node.getAttribute('as')==='script')continue;
+      // The entry HTML declares the native modules. Lazy widget preloads may
+      // share their names and carry as="script".
+      if(node.getAttribute('as')==='script')continue;
       const value=node.getAttribute('href')||node.getAttribute('src');
       let url;try{url=new URL(value,location.href);}catch{continue;}
-      if(url.origin===location.origin&&pattern.test(url.pathname)&&!url.search&&!url.hash)hrefs.add(url.href);
+      if(url.origin!==location.origin||url.search||url.hash||url.username||url.password)continue;
+      const name=/^\/a\/assets\/([A-Za-z]+)-[A-Za-z0-9_-]+\.js$/.exec(url.pathname)?.[1];
+      if(!names.includes(name))continue;
+      if(!declarations.has(name))declarations.set(name,new Set());
+      declarations.get(name).add(url.href);
     }
-    if(hrefs.size!==1)throw failure('native-module-not-declared',hrefs.size?'Telegram native module declaration is ambiguous':'Telegram native module is not declared yet');
+    const hrefs=declarations.get(names.find(name=>declarations.has(name)));
+    if(hrefs?.size!==1)throw failure('native-module-not-declared',hrefs?'Telegram native module declaration is ambiguous':'Telegram native module is not declared yet');
     return [...hrefs][0];
   }
   async function resolveModule(pattern) {
@@ -29,7 +34,7 @@ function installTelegramNativeReader() {
     return {url,contract,namespace};
   }
   async function discover() {
-    const {url,contract,namespace}=await resolveModule(storeAsset);
+    const {url,contract,namespace}=await resolveModule(storeAssets);
     const exports=contract.exports,capabilities={context:false,arrivals:false,voice:false,jobs:false},unavailable={...contract.unavailable};
     if(typeof namespace[exports.getGlobal]!=='function')throw failure('native-contract-unavailable','Telegram native export getGlobal is missing');
     const result={getGlobal:namespace[exports.getGlobal].bind(namespace)};
@@ -47,7 +52,7 @@ function installTelegramNativeReader() {
   }
   const reader=Object.freeze({
     async loadUnread(){
-      const {contract,namespace}=await resolveModule(folderAsset);
+      const {contract,namespace}=await resolveModule(folderAssets);
       const getter=namespace[contract.exports.getUnreadCounters];
       if(typeof getter!=='function')throw failure('native-contract-unavailable','Telegram native folder counters are missing');
       return getter.bind(namespace);

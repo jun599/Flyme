@@ -49,7 +49,7 @@ async function failureThenNext(t,result,mode,accept,{realTimeout=false}={}){
   assert.equal(value.active(),1);assert.equal(value.waiting.length,1);
   await rejected;result.failureMs=Math.round(performance.now()-start);result.failure={name:failure.name,message:failure.message};
   const next=await second;assert.equal(next.text,'公开恢复译文：'+secondText);empty(value);
-  const expectedAttempts=['http-429','http-500','http-503','socket-close'].includes(mode)?2:1;
+  const expectedAttempts=['http-500','http-503','socket-close'].includes(mode)?2:1;
   assert.equal(local.requests.filter(request=>request.text===firstText).length,expectedAttempts,'Only eligible transient failures receive one bounded retry');assert.equal(local.requests.filter(request=>request.text===secondText).length,1);result.firstAttempts=expectedAttempts;
   assert.doesNotMatch(failure.message,/PUBLIC_REMOTE_ERROR_DETAIL/);
   if(realTimeout){assert.ok(result.failureMs>=19000&&result.failureMs<26000,'The real 20 second Google deadline must release the slot');assert.equal(local.requests[0].text,firstText);}

@@ -9,10 +9,12 @@ const { pathToFileURL } = require('node:url');
 
 async function main() {
   const root = path.resolve(__dirname, '../..');
-  const work = path.join(root, 'output/signal-work-20261116');
+  const work = process.argv[3] ? path.resolve(process.argv[3]) : path.join(root, 'output/signal-work-20261116');
   const electron = path.join(work, 'upstream/node_modules/electron');
   const version = JSON.parse(fs.readFileSync(path.join(electron, 'package.json'), 'utf8')).version;
-  if (version !== '45.2.1') throw Error('Unexpected Signal Electron version');
+  const source = JSON.parse(fs.readFileSync(path.join(work, 'upstream/package.json')));
+  require('./apply-integration.cjs').integrationManifest(source.version);
+  if (version !== source.devDependencies.electron) throw Error('Unexpected Signal Electron version');
   const archive = process.argv[2] && path.resolve(process.argv[2]);
   if (!archive) throw Error('Pass the downloaded official Electron ZIP path');
   const name = `electron-v${version}-win32-x64.zip`;

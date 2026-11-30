@@ -14,7 +14,8 @@ app.setPath('sessionData',path.join(dataDir,'browser'));
 if (!app.requestSingleInstanceLock()) {app.quit();return;}
 const {pathToFileURL,fileURLToPath}=require('node:url');
 const {Store,PLATFORMS:PLATFORM_CATALOG,assertAccountPlatformAvailable:assertPlatformAvailable,webURL,validateMessages,translate:translateCore,parseProxyInput,proxyConfig,settingsConfig,serviceConfig,voiceConfig,resolveVoiceService,translationPromptIdentity,prohibitsChinese}=require('./core.cjs');
-const {locateSignalRuntime}=require('./signal-runtime.cjs');
+const {SignalComponentStore}=require('./signal-component.cjs');
+const {SignalUpdate}=require('./signal-update.cjs');
 const {SignalClients}=require('./signal-client.cjs');
 const {SignalTranslationSession,clearInactiveSignalCaches}=require('./signal-translation.cjs');
 const {SignalWindowHost}=require('./signal-window.cjs');
@@ -63,7 +64,12 @@ const readOnlyInspection=metadataInspection||process.env.FREE_REBUILD_READONLY_I
 const IP_URL='https://whatismyipaddress.com';
 if(process.platform==='win32')app.setAppUserModelId(notificationAppId(process.execPath));
 const diagnostics=new LocalDiagnostics(dataDir);
-const signalRuntime=locateSignalRuntime(root);
+const localSignalFeed=path.join(root,'runtime','signal-update-feed');
+const sourceSignalBuild=!fs.existsSync(path.join(root,'install-manifest.json'))&&fs.existsSync(path.join(root,'runtime','signal','runtime.json'));
+const signalComponents=new SignalComponentStore({root,directory:path.join(dataDir,'signal-components'),
+  ...(sourceSignalBuild&&fs.existsSync(path.join(localSignalFeed,'latest.json'))?{localFeedDirectory:localSignalFeed}:{})});
+let signalRuntime=signalComponents.discover();
+let signalUpdate=null;
 const PLATFORMS=PLATFORM_CATALOG.map(platform=>platform.id==='signal'?{...platform,available:signalRuntime.available&&!readOnlyInspection,reason:readOnlyInspection?'只读检查期间不启动 Signal 子客户端':signalRuntime.reason}:platform);
 const assertAccountPlatformAvailable=account=>assertPlatformAvailable(account,PLATFORMS);
 protocol.registerSchemesAsPrivileged([{scheme:MEDIA_SCHEME,privileges:{standard:true,secure:true,stream:true}}]);
@@ -85,11 +91,13 @@ const decode=value=>{
   try {return safeStorage.decryptString(Buffer.from(value,'base64'));}
   catch {throw new Error('凭据无法解密，请重新输入并保存');}
 };
+const {GoogleCooldown}=require('./google-cooldown.cjs');
+const googleCooldown=new GoogleCooldown({onChange:active=>chatBridge?.setGoogleCooling(active)});
 function translate(service,input,decode) {
   if(service?.provider!=='google')return translateCore(service,input,decode);
   // Share Chromium's system network route, without any chat account's proxy or cookies.
   const google=session.fromPartition('flyme-google-translation',{cache:false});
-  return translateCore(service,input,decode,(url,options)=>google.fetch(url,{...options,credentials:'omit'}));
+  return translateCore(service,input,decode,(url,options)=>google.fetch(url,{...options,credentials:'omit'}),googleCooldown);
 }
 let win,store,tray,chatBridge,contactBridge,contactExportBridge,quitting=false,shown=false,bounds=null,currentView=null,activationTicket=0,nativeModalDepth=0;
 let signalClients=null;
@@ -142,8 +150,14 @@ function accountState(account,record=views.get(account.id)) {
     const label=unavailableReason||({error:'Signal 子客户端异常',dormant:'Signal 子客户端未打开',loading:'Signal 子客户端启动中',running:'Signal 已就绪，平台连接未验证',unknown:'Signal 状态待确认'}[status.state]??status.label);
     return {...status,label,...(unavailableReason?{reasonCode:'platform-unavailable'}:{})};
   }
-  const status=resolveAccountStatus({isOff:account.isOff,viewExists:exists,loading:!!record?.starting||!!(exists&&contents.isLoading()),error:unavailableReason||record?.error||viewCreationErrors.get(account.id)||'',pageReady:record?.pageState?.pageReady,pageReadySource:record?.pageState?.pageReadySource,connection:record?.pageState?.connection,nativeConnection:record?.waActivity?.connection});
+  const error=unavailableReason||record?.error||viewCreationErrors.get(account.id)||'';
+  const status=resolveAccountStatus({isOff:account.isOff,viewExists:exists,loading:!!record?.starting||!!(exists&&contents.isLoading()),error,networkLoadFailure:!!error&&error===record?.networkLoadError,pageReady:record?.pageState?.pageReady,pageReadySource:record?.pageState?.pageReadySource,connection:record?.pageState?.connection,nativeConnection:record?.waActivity?.connection});
   return {...status,...(unavailableReason?{label:unavailableReason,reasonCode:'platform-unavailable'}:{})};
+}
+function setPageLoadError(record,message,code){
+  record.error=message;
+  // Chromium net errors for timeout, network change, reset, DNS, disconnect and unreachable address.
+  record.networkLoadError=[-7,-21,-100,-101,-104,-105,-106,-109,-118].includes(code)?message:null;
 }
 const lastCrashReload=new WeakMap();
 function reloadAfterCrash(contents,reason) {
@@ -205,7 +219,7 @@ function reportBackgroundError(error,{id}) {
 }
 function state() {
   const openIds=[...[...views.values()].filter(record=>!record.view.webContents.isDestroyed()).map(record=>record.id),...(signalClients?.openAccountIds()??[])];
-  return {...store.public(),runtime:{...process.versions,version:app.getVersion(),dataDir,readOnlyInspection,nativeModalDepth,translationCacheWarning,appUpdate:appUpdate?.snapshot(),windowPresentation:{...windowPresentation,trayAvailable:!!tray&&!tray.isDestroyed()},loginStartup:{...loginStartupStatus},logsDirectory:diagnostics.directory,diagnosticLogHealthy:diagnostics.healthy,nativeUnread:Object.fromEntries(nativeUnread),accountStates:Object.fromEntries(store.state.accounts.map(account=>[account.id,accountState(account)])),translationAttempts:Object.fromEntries([...translationAttempts].filter(([id])=>store.state.accounts.some(account=>account.id===id))),openAccountIds:openIds.filter(id=>store.state.accounts.some(account=>account.id===id&&!account.isOff&&PLATFORMS.find(item=>item.id===account.platform)?.available!==false))}};
+  return {...store.public(),runtime:{...process.versions,version:app.getVersion(),dataDir,readOnlyInspection,nativeModalDepth,translationCacheWarning,appUpdate:appUpdate?.snapshot(),signalUpdate:signalUpdate?.snapshot(),windowPresentation:{...windowPresentation,trayAvailable:!!tray&&!tray.isDestroyed()},loginStartup:{...loginStartupStatus},logsDirectory:diagnostics.directory,diagnosticLogHealthy:diagnostics.healthy,nativeUnread:Object.fromEntries(nativeUnread),accountStates:Object.fromEntries(store.state.accounts.map(account=>[account.id,accountState(account)])),translationAttempts:Object.fromEntries([...translationAttempts].filter(([id])=>store.state.accounts.some(account=>account.id===id))),openAccountIds:openIds.filter(id=>store.state.accounts.some(account=>account.id===id&&!account.isOff&&PLATFORMS.find(item=>item.id===account.platform)?.available!==false))}};
 }
 let publishedSelection,selectionRevision=0;
 function sendState() {
@@ -234,6 +248,7 @@ function reportSignal(id,snapshot=signalClients?.snapshot(id)) {
   if(!win||win.isDestroyed()||quitting)return;
   const context=snapshot?.context??{conversationId:'',conversationTitle:'',conversationType:'unknown'},generation=snapshot?.generation??'';
   const payload={kind:'native',accountId:id,viewId:generation,...context,conversationKey:context.conversationId?JSON.stringify([generation,context.conversationId]):'',effectiveTranslation:store.effectiveTranslation(id,context.conversationId),loading:snapshot?.status==='starting',error:snapshot?.error||viewCreationErrors.get(id)||'',signal:{status:snapshot?.status??'closed',linked:snapshot?.linked??null},accountState:accountState(account)};
+  if(snapshot?.displaySlow)payload.signal.displaySlow=true;
   const signature=JSON.stringify(payload);
   const previous=signalViewReports.get(id),open=snapshot?.open===true;
   if(previous?.signature===signature&&previous.open===open){
@@ -467,7 +482,7 @@ async function createView(id,creationScope) {
   contents.on('did-finish-load',()=>{if(views.get(id)===record&&!contents.isDestroyed()&&store.state.accounts.some(account=>account.id===id)){if(record.backgroundError&&record.error===record.backgroundError)record.error='';record.backgroundError='';contents.setZoomFactor(accountById(id).zoomLevel/100);reportView(record);}});
   contents.on('did-fail-load',(_event,code,description,_url,isMainFrame)=>{
     if (code===-3||!isMainFrame) return;
-    record.error=`页面加载失败：${description}（${code}）`;recordDiagnostic('warn','page-load-failed',id,String(code));reportView(record);
+    setPageLoadError(record,`页面加载失败：${description}（${code}）`,code);recordDiagnostic('warn','page-load-failed',id,String(code));reportView(record);
   });
   contents.on('did-start-navigation',(details,_url,isInPlace,isMainFrame)=>{
     if(!(details.isMainFrame??isMainFrame))return;
@@ -499,7 +514,7 @@ async function createView(id,creationScope) {
   if(bounds)view.setBounds({x:0,y:0,width:Math.max(1,Math.round(bounds.width)),height:Math.max(1,Math.round(bounds.height))});
   record.starting=false;
   record.initialLoadTask=contents.loadURL(account.platform==='demo'?DEMO:account.url).catch(error=>{
-    if(!quitting&&views.get(id)===record&&!contents.isDestroyed()&&error?.code!=='ERR_ABORTED'&&error?.errno!==-3)record.error=`无法加载页面：${error.message}`;
+    if(!quitting&&views.get(id)===record&&!contents.isDestroyed()&&error?.code!=='ERR_ABORTED'&&error?.errno!==-3)setPageLoadError(record,`无法加载页面：${error.message}`,error.errno);
   }).finally(()=>{if(!quitting&&views.get(id)===record&&!contents.isDestroyed())reportView(record);});
   // Foreground attaches as soon as creation/proxy setup finishes. Background
   // preparation separately waits for the complete initial document load.
@@ -548,8 +563,10 @@ async function activate(id) {
   if(account?.platform==='signal'){
     operation={accountId:id,operationId:++viewOperationSerial,record:null,viewId:null};viewOperations.set(id,operation);
     if(currentView||signalClients?.presentation&&signalClients.presentation!==id)await detachView();
+    if(ticket!==activationTicket||store.state.selectedId!==id)return;
     if(nativeModalDepth||quitting||!win||win.isDestroyed()||!shown){await signalClients?.setPresentation(null);return;}
     if(!signalClients)throw new Error('Signal 子客户端运行时不可用');
+    if(signalClients.pausedForUpdate){reportSignal(id);return;}
     viewCreationErrors.delete(id);
     await signalClients.ensureStarted(id);
     if(quitting||nativeModalDepth||ticket!==activationTicket||!shown||store.state.selectedId!==id||!win||win.isDestroyed())return;
@@ -607,6 +624,7 @@ function beginShutdown() {
   mediaLocalSync?.close();
   messageJobProgress?.close();messageJobMetrics.close();
   backgroundViews?.close();chatBridge?.close();
+  googleCooldown.close();
   if(!messageJobsShutdownTask){
     try{messageJobsShutdownTask=Promise.resolve(messageJobs?.close()).catch(error=>recordDiagnostic('error','message-jobs-close-failed','',diagnosticErrorCode(error)));}
     catch(error){recordDiagnostic('error','message-jobs-close-failed','',diagnosticErrorCode(error));messageJobsShutdownTask=Promise.resolve();}
@@ -1463,7 +1481,12 @@ const actions={
   },
   saveAIHistory:({messages})=>{const next=structuredClone(store.state);next.aiHistory=validateMessages(messages);store.commit(next);return {ok:true};},
   exportConfig:()=>exportConfiguration(),
-  restartUpdate:()=>{if(quitting)throw new Error('软件正在退出');return appUpdate.run();},
+  restartUpdate:()=>{if(quitting)throw new Error('软件正在退出');if(signalUpdate?.task)throw new Error('请等待 Signal 更新完成');return appUpdate.run();},
+  updateSignal:()=>{
+    if(quitting||!signalUpdate)throw new Error('当前无法更新 Signal');
+    if(appUpdate?.task)throw new Error('请等待 Flyme 更新完成');
+    return signalUpdate.run();
+  },
   window:({command})=>{
     if (command==='minimize') win.minimize();
     else if (command==='maximize') win.isMaximized()?win.unmaximize():win.maximize();
@@ -1495,6 +1518,7 @@ app.on('before-quit',event=>{
   if(proxyShutdownComplete)return;
   event.preventDefault();
   if(!proxyShutdownTask)proxyShutdownTask=Promise.all([
+    signalUpdate?.close(),
     closeSignalClientsForQuit(),
     messageJobsShutdownTask,
     voiceShutdownTask,
@@ -1581,7 +1605,7 @@ app.whenReady().then(async()=>{
     transcribe:async(input,signal)=>{try{return await transcribeAudio(input.config,{data:input.data,mimeType:input.mimeType,filename:input.filename,model:input.model},{decode,signal,maxTextChars:12000});}catch(error){if(error.cleanupIncomplete===true||error.code==='CLEANUP_FAILED')recordDiagnostic('warn','service-failed','', 'VOICE_FILE_CLEANUP_FAILED');throw error;}},
     translate:(text,from,to,{signal,record})=>{const input={text,from,to};Object.defineProperty(input,'signal',{value:signal,enumerable:false});return translateFor(input,record);},onState:record=>reportView(record)});
   chatBridge=new ChatBridge({ipcMain,views,cacheFile:path.join(dataDir,'translation-cache.json'),getCacheIdentity:translationCacheIdentity,getAccount:accountById,getService:(id,conversation)=>readOnlyInspection?{provider:'none'}:store.translationService(id,conversation),getTranslation:(id,conversation)=>store.effectiveTranslation(id,conversation),getSettings:()=>{const s=store.state.settings;return {readOnlyInspection,metadataInspection,locale:startupLocale,historyTranslation:!readOnlyInspection&&s.historyTranslation,pauseTransFromSelf:true,doubleInput:s.doubleInput,confirmSend:readOnlyInspection||s.confirmSend,removeEndpoint:s.removeEndpoint};},getVoiceSettings:()=>({voiceEnabled:!readOnlyInspection&&store.voiceService().enabled,voiceAuto:true}),getSelectedId:()=>readOnlyInspection?null:store.state.selectedId,translate:(input,record,subject)=>translateFor(input,record,undefined,subject),translateOverride:(input,record,provider,subject)=>translateFor(input,record,provider,subject),onUnreadRefresh:requestNativeUnread,onUnread:onNativeUnread,onCacheState:error=>onTranslationCacheState(error),onSmartReply:input=>actions.generateSmartReply(input),getScenePosition:id=>store.state.scenePosition?.[accountById(id).platform]||{},onScenePosition:({accountId,position})=>{store.mutate('setScenePosition',{platform:accountById(accountId).platform,position});return {ok:true};},send:payload=>{if(!win.isDestroyed()) win.webContents.send('free:chat',payload);},report:reportPlatformView});
-  if(signalRuntime.available&&!readOnlyInspection){
+  if(process.platform==='win32'&&!readOnlyInspection){
     const cacheDirectory=path.join(dataDir,'signal-translations');
     // Signal itself allows two minutes for pending renderer/database tasks.
     const getRuntime=()=>{
@@ -1603,6 +1627,20 @@ app.whenReady().then(async()=>{
         const handle=win.getNativeWindowHandle();
         return new SignalWindowHost({executable:getRuntime().windowHost,parent:{handle:handle.length===8?handle.readBigUInt64LE().toString():handle.readUInt32LE().toString(),pid:process.pid},onFailure});
       },onChange:reportSignal});
+    signalUpdate=new SignalUpdate({components:signalComponents,version:signalRuntime.version||'',clients:signalClients,
+      installRuntime:candidate=>{
+        signalRuntime=candidate;
+        Object.assign(PLATFORMS.find(platform=>platform.id==='signal'),{available:true,reason:''});
+        sendState();
+      },
+      stillEnabled:id=>!quitting&&store.state.accounts.some(account=>account.id===id&&account.platform==='signal'&&!account.isOff),
+      restoreSelection:installed=>{
+        const id=store.state.selectedId;
+        if(!quitting&&shown&&(installed||signalClients.snapshot(id).status==='ready')&&store.state.accounts.some(account=>account.id===id&&account.platform==='signal'&&!account.isOff))
+          activate(id).catch(showError);
+      },
+      onState:update=>{if(win&&!win.isDestroyed())win.webContents.send('free:signal-update',update);}
+    });
   }
   registerTelegramModuleIPC({ipcMain,service:telegramModules,recordFor:event=>chatBridge.record(event),getPlatform:record=>accountById(record.id).platform,isClosing:()=>quitting});
   chatBridge.prepareCaches().catch(error=>recordDiagnostic('error','translation-cache-writer-start-failed','',diagnosticErrorCode(error)));

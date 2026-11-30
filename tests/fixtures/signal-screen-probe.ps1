@@ -41,6 +41,7 @@ function Window-State([IntPtr]$handle) {
 }
 $parentState = Window-State $parent
 $childState = Window-State $child
+$containerState = Window-State ([PaintProbe]::GetParent($child))
 if ($parentState.pid -ne [uint32]$env:SIGNAL_PAINT_PARENT_PID -or $childState.pid -ne [uint32]$env:SIGNAL_PAINT_CHILD_PID) { throw 'Window identity mismatch' }
 $foreground = [PaintProbe]::GetForegroundWindow().ToInt64().ToString()
 if($foreground -ne $parent.ToInt64().ToString()) { @{foreground=$foreground;waitingForForeground=$true} | ConvertTo-Json -Compress; exit 0 }
@@ -64,4 +65,4 @@ foreach($target in @(@{name='host';state=$parentState},@{name='child';state=$chi
     $stats[$target.name]=@{distinctColors=$colors.Count;dark=$dark;sampled=$sampled}
   } finally {$graphics.Dispose();$bitmap.Dispose()}
 }
-@{foreground=$foreground;parent=$parentState;child=$childState;siblings=$siblings;children=$children;underPoints=$underPoints;stats=$stats} | ConvertTo-Json -Depth 8 -Compress
+@{foreground=$foreground;parent=$parentState;child=$childState;container=$containerState;siblings=$siblings;children=$children;underPoints=$underPoints;stats=$stats} | ConvertTo-Json -Depth 8 -Compress

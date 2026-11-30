@@ -3,9 +3,11 @@
 // translation responses are public fixtures in isolated account sessions.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
 let pw;try{pw=require('playwright');}catch{pw=require(process.env.FREE_PLAYWRIGHT_PATH||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');}
-const {Store}=require('../src/core.cjs'),root=path.resolve(__dirname,'..'),base=path.join(root,'output/translation-restore-20261116/windows');fs.mkdirSync(base,{recursive:true});
+const disappearing=process.argv.includes('--disappearing');
+const {Store}=require('../src/core.cjs'),root=path.resolve(__dirname,'..'),base=path.join(root,disappearing?'output/web-disappearing-groups':'output/translation-restore-20261116/windows');fs.mkdirSync(base,{recursive:true});
 const output=fs.mkdtempSync(path.join(base,'run-')),profile=path.join(output,'profile');
 const files=['src/main.cjs','src/core.cjs','src/chat-bridge.cjs','src/chat-preload.cjs','src/translation-cache.cjs','src/telegram-context-preload.cjs','tests/translation-cache-restore.cjs'];
+if(disappearing)files.push('tests/helpers/web-disappearing.cjs','tests/fixtures/chat-page.html','tests/fixtures/wa-current.html');
 const hashes=()=>Object.fromEntries(files.map(file=>[file,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')]));
 const report={passed:false,output,profile,checks:[],errors:[],transport:[],sourcesBefore:hashes(),realAccountsUsed:false,realDataTouched:false,realMessagesSent:false,externalServicesUsed:false,scope:'Production desktop/cache/guest with native metadata fixtures; not acceptance of current live platform DOM or network'};
 const accounts=[];let app,desktop;
@@ -28,17 +30,26 @@ async function launch(){
   const esm=fs.readFileSync(path.join(__dirname,'fixtures/telegram-context-native.mjs'),'utf8');
   await app.evaluate(({app,session},{wa,tg,esm})=>{
     globalThis.restoreCalls=[];globalThis.restoreBlocked=[];
+    globalThis.restoreHolds=new Map();
     globalThis.fetch=async()=>{throw Error('Public test forbids external Node fetch');};
     const google=url=>url.origin==='https://translate.googleapis.com'&&url.pathname==='/translate_a/single'&&url.searchParams.get('q')?.startsWith('Public restore ');
+    async function translationReply(url) {
+      const text=url.searchParams.get('q');
+      globalThis.restoreCalls.push({text,at:Date.now()});
+      if(text.startsWith('Public restore disappearing delayed ')){
+        await new Promise(resolve=>globalThis.restoreHolds.set(text,resolve));
+      }
+      return new Response(JSON.stringify([[['公开缓存译文：'+text,text,null,null]],null,'en']),{headers:{'content-type':'application/json'}});
+    }
     const allowed=url=>google(url)||url.origin==='https://web.whatsapp.com'&&['/translation-restore-fixture','/favicon.ico'].includes(url.pathname)||url.origin==='https://web.telegram.org'&&['/k/','/a/','/a/assets/index-NeLJdjHU.js','/a/assets/InputText-uDC29-rO.js','/favicon.ico'].includes(url.pathname);
-    const install=ses=>{ses.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(details,callback)=>{const url=new URL(details.url),ok=allowed(url);if(!ok)globalThis.restoreBlocked.push({origin:url.origin,path:url.pathname});callback({cancel:!ok});});ses.protocol.handle('https',request=>{const url=new URL(request.url);if(google(url)){const text=url.searchParams.get('q');globalThis.restoreCalls.push({text,at:Date.now()});return new Response(JSON.stringify([[['公开缓存译文：'+text,text,null,null]],null,'en']),{headers:{'content-type':'application/json'}});}if(url.origin==='https://web.whatsapp.com'&&url.pathname==='/translation-restore-fixture')return new Response(wa,{headers:{'content-type':'text/html;charset=utf-8'}});if(url.origin==='https://web.telegram.org'){
+    const install=ses=>{ses.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(details,callback)=>{const url=new URL(details.url),ok=allowed(url);if(!ok)globalThis.restoreBlocked.push({origin:url.origin,path:url.pathname});callback({cancel:!ok});});ses.protocol.handle('https',request=>{const url=new URL(request.url);if(google(url))return translationReply(url);if(url.origin==='https://web.whatsapp.com'&&url.pathname==='/translation-restore-fixture')return new Response(wa,{headers:{'content-type':'text/html;charset=utf-8'}});if(url.origin==='https://web.telegram.org'){
       if(['/k/','/a/'].includes(url.pathname)){const html=url.pathname==='/a/'?tg.replace('<title>','<script type="module" src="/a/assets/index-NeLJdjHU.js"></script><link rel="modulepreload" href="/a/assets/InputText-uDC29-rO.js"><title>'):tg;return new Response(html,{headers:{'content-type':'text/html;charset=utf-8'}});}
       if(url.pathname==='/a/assets/index-NeLJdjHU.js')return new Response('export {};',{headers:{'content-type':'text/javascript'}});if(url.pathname==='/a/assets/InputText-uDC29-rO.js')return new Response(esm,{headers:{'content-type':'text/javascript'}});
     }return new Response(null,{status:204});});};install(session.defaultSession);app.on('session-created',install);
   },{wa,tg,esm});
   desktop=await app.firstWindow();desktop.on('pageerror',e=>report.errors.push('host:'+e.message));await desktop.getByTestId('platform-demo').waitFor();
 }
-async function stop(){if(!app)return;let blocked;try{report.transport.push(...await app.evaluate(()=>globalThis.restoreCalls));blocked=await app.evaluate(()=>globalThis.restoreBlocked);}finally{await app.close();app=null;}assert.deepEqual(blocked,[]);}
+async function stop(){if(!app)return;let blocked;try{report.transport.push(...await app.evaluate(()=>globalThis.restoreCalls));blocked=await app.evaluate(()=>{for(const resume of globalThis.restoreHolds.values())resume();globalThis.restoreHolds.clear();return globalThis.restoreBlocked;});}finally{await app.close();app=null;}assert.deepEqual(blocked,[]);}
 async function ready(g,which='A',kind='private'){await until(()=>desktop.evaluate(({id,peer})=>currentView.accountId===id&&currentView.conversationId===peer&&currentView.chatStatus?.canRead,{id:g.id,peer:peer(g,which,kind)}),g.platform+' native peer '+which+' '+kind);}
 async function select(g){await invoke('selectAccount',{id:g.id});await desktop.getByTestId('nav-workspace').click();await ready(g,g.which||'A',g.kind||'private');}
 async function open(platform,id){const before=new Set(app.context().pages()),url=platform.startsWith('whatsapp')?'https://web.whatsapp.com/translation-restore-fixture':`https://web.telegram.org/${platform==='telegram-k'?'k':'a'}/?platform=${platform}`;
@@ -60,6 +71,10 @@ async function checkAccount(g){await select(g);const text='Public restore '+g.pl
 }
 (async()=>{fs.mkdirSync(profile);const seed=new Store(path.join(profile,'state.json'));seed.saveSettings({messageSound:false,messageNotice:'off',clientCloseType:2,historyTranslation:false});await seed.closeNavigation();await launch();assert.equal((await state()).accounts.length,0);
   for(const platform of ['whatsapp','whatsapp-pure','telegram-k','telegram-z'])accounts.push(await open(platform));
+  if(disappearing){
+    await require('./helpers/web-disappearing.cjs').run({app,accounts,select,conversation,callCount,row,translated,pass,wait,until,stop,profile,output});
+    assert.deepEqual(report.errors,[]);report.passed=true;return;
+  }
   for(const g of accounts)await checkAccount(g);
   for(const g of accounts)await invoke('suspendAccount',{id:g.id});await stop();pass('normal application exit flushes caches, account configurations retained');
   const stored=JSON.parse(fs.readFileSync(path.join(profile,'state.json'),'utf8'));assert.equal(stored.accounts.length,4);assert.ok(stored.accounts.every(a=>a.isOff));await launch();

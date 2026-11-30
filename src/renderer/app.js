@@ -53,14 +53,30 @@ function renderChanged(key,value){const snapshot=JSON.stringify(value);if(render
 function toggleClass(element,name,value){if(element.classList.contains(name)!==value)element.classList.toggle(name,value);}
 function setText(element,value){if(element.textContent!==String(value))element.textContent=value;}
 function setAttribute(element,name,value){if(element.getAttribute(name)!==String(value))element.setAttribute(name,value);}
-function accountPresentation(account){return window.FreeAccountStatus.presentAccountStatus(state.runtime?.accountStates?.[account.id]||window.FreeAccountStatus.resolveAccountStatus({isOff:account.isOff,viewExists:state.runtime?.openAccountIds?.includes(account.id)}),account.id===state.selectedId);}
+function accountPresentation(account){
+  const status=(!account.isOff&&state.runtime?.accountStates?.[account.id])||window.FreeAccountStatus.resolveAccountStatus({isOff:account.isOff,viewExists:state.runtime?.openAccountIds?.includes(account.id)});
+  const networkTransition=reconnectStates.has(status.state)||status.reasonCode==='network-load-failed';
+  if(status.tone==='normal')readyAccountTabs.add(account.id);
+  else if(!networkTransition)readyAccountTabs.delete(account.id);
+  const keepReady=networkTransition&&readyAccountTabs.has(account.id);
+  return window.FreeAccountStatus.presentAccountStatus(status,account.id===state.selectedId,keepReady);
+}
+const readyAccountTabs=new Set();
+const reconnectStates=new Set(['offline','loading','unknown','confirming-login']);
 function refreshAccountIndicators(accountIds){
   const accounts=new Map(state.accounts.map(account=>[account.id,account]));
+  if(!accountIds)for(const id of readyAccountTabs)if(!accounts.has(id))readyAccountTabs.delete(id);
+  const presentations=new Map();
+  for(const id of accountIds||accounts.keys()){
+    const account=accounts.get(id);
+    if(account)presentations.set(id,accountPresentation(account));
+    else readyAccountTabs.delete(id);
+  }
   const list=$('#account-list');
   const items=accountIds ? [...accountIds].map(id=>list.querySelector(`[data-select-account="${CSS.escape(id)}"]`)).filter(Boolean) : list.querySelectorAll('[data-select-account]');
   for(const item of items){
     const account=accounts.get(item.dataset.selectAccount);if(!account)continue;
-    const selected=account.id===state.selectedId,presentation=accountPresentation(account);
+    const selected=account.id===state.selectedId,presentation=presentations.get(account.id);
     toggleClass(item,'active',selected);toggleClass(item,'selected-drag',selectedDragAccounts.has(account.id));
     for(const name of ['account-running','account-running-current','account-not-running'])toggleClass(item,name,name===presentation.className);
     setAttribute(item,'aria-current',selected);setAttribute(item,'data-account-status',presentation.state);
@@ -285,7 +301,7 @@ function updateState(nextState) {
   if(settingsDirty)serviceSettings.fill(state.settings,{preserveDraft:true});
   accountUnread.clear();
   for (const account of state.accounts) updateNewMessageCount(account.id,displayUnreadCount(account.id));
-  if (activePlatformFamily !== 'all' && !state.accounts.some(account => account.platform === activePlatformFamily)) activePlatformFamily = state.currentPlatform || 'all';
+  if (activePlatformFamily !== 'all') activePlatformFamily = state.currentPlatform || 'all';
   if(renderChanged('theme',state.settings.theme))applyTheme();
   setText($('#account-count'),state.accounts.length);
   $('#account-count').title = `${state.accounts.length} 个账号`;
@@ -293,7 +309,7 @@ function updateState(nextState) {
   setText($('#workspace-count'),state.accounts.length);
   setText($('#platform-count'),state.platforms.length);
   renderSidebarApps();
-  if(renderChanged('platform-grid',[state.platforms,state.accounts.map(account=>[account.id,account.platform])]))renderPlatforms();
+  if(renderChanged('platform-grid',[state.platforms,state.accounts.map(account=>[account.id,account.platform]),state.runtime?.signalUpdate]))renderPlatforms();
   renderAccounts();
   if(renderChanged('replies',state.quickReplies))renderReplies();
   if(renderChanged('services',[state.settings.translation,state.settings.ai]))renderServiceStatus();
@@ -362,11 +378,22 @@ function renderPlatforms() {
     const count = state.accounts.filter(account => account.platform === platform.id).length;
     const unavailable = platform.available === false;
     const kind = unavailable ? escapeHTML(platform.reason || '原生程序 / 扩展运行链尚未接入') : platform.kind === 'native' ? 'Signal Desktop · 独立会话' : platform.id === 'demo' ? '离线验证 · 非真实平台' : platform.id === 'custom' ? '添加 HTTPS 网页应用' : '自行登录 · 独立会话';
-    return ui`<article class="platform-card${unavailable ? ' unavailable' : ''}" data-testid="platform-${escapeHTML(platform.id)}"><div class="platform-card-top">${platformIcon(platform)}<div><h3>${escapeHTML(t(platform.name))}</h3><div class="platform-kind">${kind}</div></div></div><div class="platform-card-footer"><span>${count ? `已添加 ${count} 个账号` : '尚未添加'}</span><button class="button" ${unavailable ? 'disabled title="此平台尚未接入"' : ''} data-add-platform="${escapeHTML(platform.id)}" aria-label="添加${escapeHTML(t(platform.name))}账号">＋ 添加</button></div></article>`;
+    return ui`<article class="platform-card${unavailable ? ' unavailable' : ''}" data-testid="platform-${escapeHTML(platform.id)}"><div class="platform-card-top">${platformIcon(platform)}<div><h3>${escapeHTML(t(platform.name))}</h3><div class="platform-kind">${kind}</div></div></div>${platform.id === 'signal' ? html('<button type="button" class="button signal-update-action" data-testid="update-signal" aria-live="polite">更新 Signal</button>') : ''}<div class="platform-card-footer"><span>${count ? `已添加 ${count} 个账号` : '尚未添加'}</span><button class="button" ${unavailable ? 'disabled title="此平台尚未接入"' : ''} data-add-platform="${escapeHTML(platform.id)}" aria-label="添加${escapeHTML(t(platform.name))}账号">＋ 添加</button></div></article>`;
   }).join('');
   const real = platforms.filter(platform => platform.id !== 'demo');
   const demo = platforms.filter(platform => platform.id === 'demo');
   $('#platform-grid').innerHTML = platforms.length ? `${real.length ? ui`<div class="platform-section"><h2 class="platform-section-heading">真实应用 <span>添加后自行扫码或登录</span></h2><div class="platform-section-grid">${cards(real)}</div></div>` : ''}${demo.length ? ui`<div class="platform-section demo-section"><h2 class="platform-section-heading">离线演示 <span>可选 · 仅用于验证操作流程</span></h2><div class="platform-section-grid">${cards(demo)}</div></div>` : ''}` : html('<div class="empty-state"><div class="empty-symbol">⌕</div><h3>没有找到应用</h3><p>清除筛选可返回全部应用。</p><button class="button secondary" data-reset-platforms>清除筛选</button></div>');
+  renderSignalUpdate();
+}
+
+function renderSignalUpdate() {
+  const button = $('[data-testid="update-signal"]');
+  if (!button) return;
+  const update = state.runtime?.signalUpdate;
+  const labels = {checking:'检查中…', stopping:'等待账号退出', installing:'安装中…', reopening:'正在重开账号'};
+  button.textContent = update?.phase === 'downloading' ? t('下载 {percent}%', { percent: update.percent }) : t(labels[update?.phase] || '更新 Signal');
+  button.disabled = !update || update.busy;
+  button.title = [update?.version && 'Signal ' + update.version, update?.message].filter(Boolean).join(' · ');
 }
 
 function renderAccounts() {
@@ -635,6 +662,11 @@ function renderAbout() {
   $('#runtime-details').innerHTML = [['Electron',runtime.electron],['Chromium',runtime.chrome],['Node.js',runtime.node]].map(([name,value]) => ui`<dt>${name}</dt><dd>${escapeHTML(value || '—')}</dd>`).join('');
 }
 
+async function runSignalUpdate() {
+  const result = await invoke('updateSignal');
+  toast(result.message);
+}
+
 function renderAppUpdate() {
   const update=state.runtime?.appUpdate||{},button=$('#restart-update');
   const labels={checking:'检查中…',downloading:'下载 {percent}%',preparing:'准备中…',installing:'安装中…',error:'重试更新'};
@@ -857,9 +889,9 @@ function setTranslationPanel(open) {
 
 async function showWorkspace(platform = 'all', serial = ++pageSerial) {
   if (serial !== pageSerial) return false;
-  activePlatformFamily = platform; $('#account-search').value = '';
   if (platform !== 'all') await mutate('selectPlatform',{platform},serial);
   if (serial !== pageSerial) return false;
+  activePlatformFamily = platform; $('#account-search').value = '';
   renderAccounts(); return setPage('workspace',serial);
 }
 
@@ -1593,7 +1625,7 @@ function setupEvents() {
   $('#empty-add').onclick = run(async () => { const account = selectedAccount(); if (account?.isOff) { const serial=++pageSerial; await mutate('resumeAccount',{id:account.id},serial); } else await addWorkspaceAccount(); });
   $('#platform-search').oninput = renderPlatforms; $('#account-search').oninput = renderAccounts; $('#reply-search').oninput = renderReplies;
   $('#all-platforms').onclick = () => { addedPlatformsOnly = false; renderPlatforms(); }; $('#added-platforms').onclick = () => { addedPlatformsOnly = true; renderPlatforms(); }; $('#platform-clear').onclick = resetPlatformFilters;
-  $('#platform-grid').onclick = run(event => { if (event.target.closest('[data-reset-platforms]')) return resetPlatformFilters(); const button = event.target.closest('[data-add-platform]'); if (button) return accountModal(button.dataset.addPlatform); });
+  $('#platform-grid').onclick = run(event => { if (event.target.closest('[data-testid="update-signal"]')) return runSignalUpdate(); if (event.target.closest('[data-reset-platforms]')) return resetPlatformFilters(); const button = event.target.closest('[data-add-platform]'); if (button) return accountModal(button.dataset.addPlatform); });
   $('#sidebar-apps').onclick = run(async event => { const button = event.target.closest('[data-platform-family]'); if (button) await showWorkspace(button.dataset.platformFamily); });
   $('#sidebar-apps').onkeydown = run(async event => { const button = event.target.closest('[data-platform-family]'); if (button && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) { event.preventDefault(); await mutate('movePlatform',{platform:button.dataset.platformFamily,direction:event.key === 'ArrowUp' ? 'up' : 'down'}); $('#sidebar-apps').querySelector('[data-platform-family="'+button.dataset.platformFamily+'"]')?.focus(); } });
   $('#sidebar-apps').ondragstart = event => { const item = event.target.closest('[data-platform-family]'); if (!item) return; dragged = {platform:item.dataset.platformFamily}; event.dataTransfer.setData('text/plain',dragged.platform); };
@@ -1761,6 +1793,7 @@ async function start() {
   try {
     if (!window.free?.onState || !window.free?.onView) throw new Error('本地应用连接不可用，请使用项目启动命令运行，不能直接用浏览器打开 HTML。');
     window.free.onState(updateState);
+    window.free.onSignalUpdate?.(update=>{state.runtime.signalUpdate=update;renderSignalUpdate();});
     window.free.onAppUpdate?.(update=>{state.runtime.appUpdate=update;renderAppUpdate();});
     window.free.onAI?.(event => { if (event.requestId !== aiRequestId || !aiLoading) return; if (event.stage === 'delta') { aiStreamText = typeof event.text === 'string' ? event.text : aiStreamText + (event.delta || ''); renderAIMessages(); } });
     window.free.onSmartReplyResult?.(result=>retainSmartReplyResult(result));
@@ -1782,7 +1815,10 @@ async function start() {
       if (view.url) $('#browser-address').textContent = view.url;
       if (view.kind === 'native') $('#browser-page-title').textContent = view.conversationTitle || selectedAccount()?.name || 'Signal';
       else if (view.title) $('#browser-page-title').textContent = view.title;
-      if (Object.hasOwn(view,'error')) { $('#view-error').textContent = view.error || ''; $('#view-error').hidden = !view.error; scheduleView(); }
+      if (Object.hasOwn(view,'error')) {
+        const notice = view.error || (view.signal?.displaySlow ? 'Signal 窗口响应较慢，可以切换账号，或右键标签重新启动 Signal。' : '');
+        $('#view-error').textContent = notice; $('#view-error').hidden = !notice; scheduleView();
+      }
       $('#guest-loading').hidden = !view.loading;
       renderSelectedAccount();
       if (view.selection) {

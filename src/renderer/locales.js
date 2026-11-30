@@ -674,4 +674,6 @@ for(const [locale,labels]of Object.entries({
   'en-US':{'重启更新':'Update','重试更新':'Retry update','检查中…':'Checking…','下载 {percent}%':'Download {percent}%','准备中…':'Preparing…','安装中…':'Installing…','当前版本无需更新':'This version needs no update','检查并下载安装最新版，完成后自动重启':'Download and install the latest version, then restart','请使用 Windows 安装版，开发和便携目录不支持重启更新':'Install the Windows setup version to enable restart updates'},
   vi:{'重启更新':'Cập nhật','重试更新':'Thử lại','检查中…':'Đang kiểm tra…','下载 {percent}%':'Tải {percent}%','准备中…':'Chuẩn bị…','安装中…':'Đang cài…','当前版本无需更新':'Phiên bản này không cần cập nhật','检查并下载安装最新版，完成后自动重启':'Tải và cài phiên bản mới nhất rồi tự khởi động lại','请使用 Windows 安装版，开发和便携目录不支持重启更新':'Hãy cài bản Windows để dùng cập nhật và khởi động lại'}
 })){Object.assign(data.authoredMessages[locale],labels);}
+Object.assign(data.authoredMessages['en-US'],{'更新 Signal':'Update Signal','等待账号退出':'Closing accounts…','正在重开账号':'Reopening accounts…'});
+Object.assign(data.authoredMessages.vi,{'更新 Signal':'Cập nhật Signal','等待账号退出':'Đang đóng tài khoản…','正在重开账号':'Đang mở lại tài khoản…'});
 if(typeof module==='object'&&module.exports)module.exports=data;else root.FreeLocaleData=data;})(globalThis);

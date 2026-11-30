@@ -7,6 +7,7 @@ const { spawnSignalProcess } = require('./signal-process.cjs');
 const { SignalLocalBridge } = require('./signal-bridge.cjs');
 const { clearInactiveSignalCaches } = require('./signal-translation.cjs');
 const PROCESS_START_TIMEOUT = 90000;
+const MAX_STARTING_CLIENTS = 2;
 
 function signalProfileDirectory(dataDirectory, accountId) {
   if (typeof accountId !== 'string' || !accountId || accountId.length > 100) throw new Error('Signal 账号标识无效');
@@ -36,6 +37,8 @@ class SignalClients {
   constructor({ runtime, getRuntime = () => runtime, dataDirectory, cacheDirectory, getAccount, createSession, createPresenter, onChange = () => {}, startupTimeout = PROCESS_START_TIMEOUT, shutdownTimeout = 5000 }) {
     Object.assign(this, { getRuntime, dataDirectory, cacheDirectory, getAccount, createSession, createPresenter, onChange, startupTimeout, shutdownTimeout });
     this.records = new Map();
+    this.waitingStarts = new Map();
+    this.startingClients = 0;
     this.bridgeTask = null;
     this.presenter = null;
     this.nativeTask = Promise.resolve();
@@ -55,6 +58,7 @@ class SignalClients {
         const record = this.records.get(id);
         if (!record || record.stopping) return;
         Object.assign(record, state);
+        if (record.linked) record.linkedAfterUpdate?.resolve();
         this.#changed(record);
       },
       onContext: (id, context) => {
@@ -88,6 +92,7 @@ class SignalClients {
       pid: record.child?.pid || null,
       linked: record.linked,
       unread: record.unread,
+      displaySlow: record.displaySlow === true,
       context: record.context || { conversationId: '', conversationTitle: '', conversationType: 'unknown' }
     };
   }
@@ -99,25 +104,51 @@ class SignalClients {
     if (this.pausedForUpdate) return Promise.reject(new Error('正在准备更新，Signal 暂停启动'));
     if (this.presenterError) return Promise.reject(new Error('Signal 窗口组件故障，请点击“重新启动 Signal”：' + this.presenterError.message));
     const previous = this.records.get(id);
+    if (previous?.resumeOnUpdateRetry && previous.stopping && previous.child && !previous.exited)
+      return Promise.reject(new Error('Signal 仍在保存账号数据，请等待原进程正常退出'));
     if (previous?.stopping) return this.#stop(previous).then(() => {
       if (this.records.get(id) === previous) this.records.delete(id);
       return this.ensureStarted(id);
     });
-    if (previous) return previous.startTask;
+    if (previous) {
+      const slot = this.waitingStarts.get(id);
+      if (slot) {
+        this.waitingStarts.delete(id);
+        this.waitingStarts.set(id, slot);
+      }
+      return previous.startTask;
+    }
     const account = this.getAccount(id);
     if (!account || account.platform !== 'signal' || account.isOff) return Promise.reject(new Error('Signal 账号未启用'));
     if (account.proxy?.enabled) return Promise.reject(new Error('Signal 子客户端暂不支持账号代理，请先关闭该账号的代理设置'));
     const profile = signalProfileDirectory(this.dataDirectory, id);
     const record = { id, profile, generation: randomUUID(), ready: deferred(), linked: null, unread: null, connected: false, attached: false, visibility: 'hidden', focused: false, stopping: false, error: '', exited: false };
     this.records.set(id, record);
-    record.launchTask = this.#launch(record);
-    record.startTask = record.launchTask.then(() => record.ready.promise).then(() => this.snapshot(id)).catch(async error => {
+    const slot = deferred();
+    this.waitingStarts.set(id, slot);
+    this.#scheduleStart();
+    record.launchTask = slot.promise.then(() => this.#launch(record));
+    record.startTask = record.launchTask.then(() => record.ready.promise).finally(() => {
+      if (record.startSlot) {
+        this.startingClients--;
+        this.#scheduleStart();
+      }
+    }).then(() => this.snapshot(id)).catch(async error => {
       if (!record.stopping) record.error = error.message;
       await this.#stop(record);
       throw error;
     });
     this.#changed(record);
     return record.startTask;
+  }
+
+  #scheduleStart() {
+    if (this.closed || this.pausedForUpdate || this.startingClients >= MAX_STARTING_CLIENTS || !this.waitingStarts.size) return;
+    const [id, slot] = [...this.waitingStarts].at(-1);
+    this.waitingStarts.delete(id);
+    this.records.get(id).startSlot = true;
+    this.startingClients++;
+    slot.resolve();
   }
 
   async #launch(record) {
@@ -141,10 +172,10 @@ class SignalClients {
       configuration: id => currentSession().configuration(id),
       cancel: id => currentSession().cancel(id),
       configure: () => record.session.configure(),
-      request: payload => {
+      request: (payload, onGoogleWait) => {
         const session = currentSession();
         if (payload.direction === 'outgoing' && (payload.conversationId !== record.context?.conversationId || payload.conversationType !== record.context?.conversationType)) throw new Error('Signal 当前聊天已变化');
-        return session.request(payload);
+        return session.request(payload, onGoogleWait);
       }
     });
     const { url, token } = record.registration;
@@ -204,21 +235,20 @@ class SignalClients {
   async #ready(record, identity) {
     const id = record.id;
     if (this.records.get(id) !== record || record.stopping) return;
-    await this.#native(async () => {
-      if (record.stopping || this.records.get(id) !== record) return;
-      if (!this.presenter) {
-        const presenter = this.createPresenter(error => {
-          if (this.presenter === presenter) this.#presenterFailure(error);
-        });
-        this.presenter = presenter;
-      }
-      if (record.attached) await this.presenter.detach(id);
-      await this.presenter.attach(id, identity);
-      record.attached = true;
-      record.connected = true;
-      await this.#present(record, false);
-    });
+    if (!this.presenter) {
+      const presenter = this.createPresenter(error => {
+        if (this.presenter === presenter) this.#presenterFailure(error);
+      });
+      this.presenter = presenter;
+    }
+    // The first attach only touches this account's hidden parking window.
+    // Publication to the shared foreground is a separate setPresentation call.
+    record.attachTask = this.presenter.attach(id, identity);
+    await record.attachTask;
+    record.attached = true;
     if (record.stopping || this.records.get(id) !== record) return;
+    record.connected = true;
+    this.#requestDisplay(record, false).catch(error => this.#fail(record, error));
     clearTimeout(record.timer);
     this.#scheduleFocus();
     record.ready.resolve();
@@ -233,35 +263,44 @@ class SignalClients {
     return task;
   }
 
-  async #hideNative(id) {
-    const state = await this.presenter.visible(id, false);
-    if (state?.visible === true) throw new Error('Signal 窗口仍然可见');
+  async #closeGate(record) {
+    if (!record.exited) {
+      try {
+        const state = await this.presenter.visible(record.id, false);
+        if (state?.visible === true) throw new Error('Signal 窗口仍然可见');
+      } catch (error) {
+        if (!record.exited) throw error;
+      }
+    }
+    record.visibility = 'hidden';
+    this.#setFocus(record, false);
+    if (record.connected && !record.stopping && !record.exited) {
+      this.#requestDisplay(record, false).catch(error => this.#fail(record, error));
+    }
   }
 
-  async #present(record, active) {
-    try {
-      await record.registration.present(active);
-      record.visibility = active ? 'visible' : 'hidden';
+  #requestDisplay(record, active) {
+    const pending = record.displayRequest;
+    if (pending?.active === active) return pending.completion;
+    clearTimeout(pending?.timer);
+    const request = record.displayRequest = { active };
+    if (record.displaySlow) { record.displaySlow = false; this.#changed(record); }
+    if (active) {
+      request.timer = setTimeout(() => {
+        if (record.displayRequest === request && this.presentation === record.id && !record.stopping) {
+          record.displaySlow = true;
+          this.#changed(record);
+        }
+      }, 5000);
+      request.timer.unref();
     }
-    catch (error) {
-      // An unacknowledged show may still be queued in the child. Stop that
-      // process before releasing the native queue to another presentation.
-      // Do not await stopTask here: its detach step uses this same queue.
-      this.#fail(record, error);
-      let hideError;
-      try { if (record.attached && !record.exited) await this.#hideNative(record.id); }
-      catch (failure) { hideError = failure; }
-      if (record.child && !record.exited && !await within(record.exit, this.shutdownTimeout * 2 + 1000)) {
-        this.#presenterFailure(new Error('Signal 显示状态未确认且子客户端未退出'));
-      } else if (hideError) {
-        // A child can exit between the check and the helper's HWND lookup.
-        // Its confirmed exit removes the late-show risk. Transport/helper
-        // failures are still delivered globally through the presenter callback.
-        record.error += '；窗口清理：' + hideError.message;
-        this.#changed(record);
-      }
-      throw error;
-    }
+    request.completion = record.registration.present(active).finally(() => {
+      clearTimeout(request.timer);
+      if (record.displayRequest !== request) return;
+      record.displayRequest = null;
+      if (record.displaySlow) { record.displaySlow = false; this.#changed(record); }
+    });
+    return request.completion;
   }
 
   #fail(record, error) {
@@ -381,47 +420,52 @@ class SignalClients {
       }
       for (const record of this.records.values()) {
         if (!record.attached || record.visibility === 'hidden') continue;
-        if (record.stopping) {
-          // Shutdown quiesces display requests, but the window can remain visible.
-          // Wait for process exit, not stopTask: its detach needs this same queue.
-          if (!record.exited && !await within(record.exit, this.shutdownTimeout * 2 + 1000)) {
-            throw new Error('Signal 子客户端尚未退出，无法确认窗口已隐藏');
-          }
-          record.visibility = 'hidden';
-          this.#setFocus(record, false);
-          continue;
-        }
-        if (revision === this.presentationRevision && record.id === id && record.connected) continue;
-        await this.#hideNative(record.id);
-        this.#setFocus(record, false);
-        if (record.connected && !record.stopping) await this.#present(record, false);
+        if (revision === this.presentationRevision && record.id === id && record.connected && !record.stopping) continue;
+        // A confirmed closed host gate excludes even a delayed child show. If
+        // isolation fails, reject the switch rather than exposing another tab.
+        await this.#closeGate(record);
       }
       const record = this.records.get(id);
       const current = () => revision === this.presentationRevision && record?.connected && record.attached && !record.stopping && this.records.get(id) === record;
       if (!current()) return;
       const windowState = await this.presenter.bounds(id, bounds);
       if (!current()) return;
-      if (record.visibility !== 'visible' || windowState?.visible === false) {
-        const previousVisibility = record.visibility;
+      if (record.visibility !== 'visible' || windowState?.containerVisible === false ||
+          windowState?.visible === false && !record.displayRequest?.active) {
         record.visibility = 'unconfirmed';
         await this.presenter.visible(id, true);
         if (!current()) {
-          await this.#hideNative(id);
-          record.visibility = previousVisibility;
+          await this.#closeGate(record);
           return;
         }
-        await this.#present(record, true);
-        if (!current()) {
-          await this.#hideNative(id);
-          if (record.connected && !record.stopping) await this.#present(record, false);
-          return;
-        }
+        record.visibility = 'visible';
+        const reply = this.#requestDisplay(record, true);
+        const request = record.displayRequest;
+        request.wantFocus = focus;
+        // Keep only native gate operations in the shared queue. A lost client
+        // response belongs to this caller and is superseded by the next hide.
+        const completion = reply.then(accepted => {
+          if (accepted === false || !current() || !request.wantFocus) return;
+          return this.#native(async () => {
+            if (!current() || record.visibility !== 'visible') return;
+            await this.presenter.focus(id);
+            await this.#readFocus();
+          });
+        }, error => {
+          this.#fail(record, error);
+          throw error;
+        });
+        return { completion };
+      }
+      if (record.displayRequest?.active) {
+        record.displayRequest.wantFocus ||= focus;
+        return;
       }
       if (focus) {
         await this.presenter.focus(id);
         await this.#readFocus();
       }
-    });
+    }).then(result => result?.completion);
   }
 
   configure(id) {
@@ -463,25 +507,82 @@ class SignalClients {
   }
 
   stop(id) {
+    if (this.pausedForUpdate) this.pausedForUpdate = this.pausedForUpdate.filter(saved => saved !== id);
     const record = this.records.get(id);
+    if (record) {
+      record.resumeOnUpdateRetry = false;
+      record.closedByUser = true;
+    }
     return record ? this.#stop(record) : Promise.resolve();
   }
 
-  async pauseForUpdate() {
+  async pauseForUpdate({ component = false } = {}) {
     const records = [...this.records.values()];
     // Include launches that have allocated a record but do not yet have a PID.
-    this.pausedForUpdate = records.filter(record => !record.stopping).map(record => record.id);
+    const reopen = records.filter(record => !record.stopping || record.resumeOnUpdateRetry);
+    this.pausedForUpdate = reopen.map(record => record.id);
+    this.linkedBeforeUpdate = new Set(reopen.filter(record => record.linked === true).map(record => record.id));
+    // Let cold clients finish opening their databases before requesting a
+    // graceful exit. Queued clients have never touched their profiles.
+    if (component) {
+      await Promise.all(reopen.filter(record => record.startSlot && !record.connected && !record.stopping)
+        .map(record => record.startTask));
+      for (const record of reopen) record.resumeOnUpdateRetry = true;
+    }
     const results = await Promise.allSettled(records.map(record => this.#stop(record, { forUpdate: true })));
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw new Error('Signal 退出准备失败：' + failure.reason.message, { cause: failure.reason });
+    if (component) await this.#native(async () => {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = null;
+      if (this.presenter) await this.presenter.retireAfterClientsExit();
+      this.presenter = null;
+      this.presenterError = null;
+    });
   }
 
-  async resumeAfterUpdate(stillEnabled) {
+  async resumeAfterUpdate(stillEnabled, { verifyLinked = false } = {}) {
     const ids = this.pausedForUpdate || [];
+    const linked = this.linkedBeforeUpdate;
     this.pausedForUpdate = null;
+    this.linkedBeforeUpdate = null;
+    this.#scheduleStart();
     if (this.closed) return;
-    const restart = ids.filter(id => stillEnabled(id) && !this.snapshot(id).open);
-    const results = await Promise.allSettled(restart.map(id => this.ensureStarted(id)));
+    const restart = ids.filter(id => {
+      if (!stillEnabled(id)) return false;
+      const record = this.records.get(id);
+      if (!record?.child || record.exited) return true;
+      // The component switch was cancelled. A client that missed the
+      // graceful-exit deadline can still finish saving later.
+      if (record.resumeOnUpdateRetry && record.stopping && !record.resumeOnExit) {
+        record.resumeOnExit = record.exit.then(() => {
+          if (!this.closed && !this.pausedForUpdate && !record.closedByUser &&
+              this.records.get(id) === record && stillEnabled(id))
+            return this.ensureStarted(id);
+        }).catch(error => {
+          if (this.records.get(id) === record) { record.error = error.message; this.#changed(record); }
+        });
+      }
+      return false;
+    });
+    const results = await Promise.allSettled(restart.map(async id => {
+      const starting = this.ensureStarted(id);
+      const initial = this.records.get(id);
+      try { await starting; }
+      catch (error) {
+        if (initial?.closedByUser || !stillEnabled(id)) return;
+        throw error;
+      }
+      const record = this.records.get(id);
+      if (!verifyLinked || !linked?.has(id) || !record || record.closedByUser || record.linked) return;
+      if (record.stopping) throw new Error(record.error || 'Signal 账号在确认登录前已退出');
+      record.linkedAfterUpdate = deferred();
+      try {
+        await within(record.linkedAfterUpdate.promise, this.startupTimeout);
+        if (!record.linked && !record.closedByUser && stillEnabled(id))
+          throw new Error('未确认账号「' + (this.getAccount(id)?.name || id) + '」已恢复登录');
+      } finally { delete record.linkedAfterUpdate; }
+    }));
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw new Error('Signal 重新打开失败：' + failure.reason.message, { cause: failure.reason });
   }
@@ -489,6 +590,12 @@ class SignalClients {
   #stop(record, { forUpdate = false } = {}) {
     if (record.stopTask) return record.stopTask;
     record.stopping = true;
+    record.linkedAfterUpdate?.resolve();
+    const slot = this.waitingStarts.get(record.id);
+    if (slot) {
+      this.waitingStarts.delete(record.id);
+      slot.reject(new Error('Signal 启动已取消'));
+    }
     record.ready.reject(new Error('Signal 客户端已关闭'));
     if (this.presentation === record.id) { this.presentation = null; this.presentationRevision++; }
     record.stopTask = (async () => {
@@ -510,6 +617,12 @@ class SignalClients {
         }
       }
       await record.registration?.close();
+      // A stop can race a cold attach. Retire the owned client first so its
+      // HWND can no longer hold up the attach, then collect its native gate.
+      if (record.attachTask) {
+        try { await this.presenter.joinAfterClientExit(record.id, record.attachTask); }
+        catch (error) { record.error ||= error.message; }
+      }
       try {
         await this.#native(async () => {
           if (record.attached) {

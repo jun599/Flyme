@@ -3,8 +3,8 @@
 // by a local session protocol; all page/model data is authored public fixture.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),crypto=require('node:crypto');
 const {Store}=require('../src/core.cjs');
-const {deployment,nativeModule}=require('./fixtures/telegram-deployment-fixture.cjs')();
-deployment.folderModule='/a/assets/Checkbox-PublicUnread.js';
+const {deployment,nativeModule}=require('./fixtures/telegram-deployment-fixture.cjs')(process.env.FREE_TELEGRAM_FIXTURE_DEPLOYMENT||'split');
+deployment.folderModule??='/a/assets/Checkbox-PublicUnread.js';
 const folderModule='const cache={get unreadCountersByFolderId(){return window.telegramContextFixture.folderCounters}}; let ready=true; function init(){} function totals(){return ready||init(),cache.unreadCountersByFolderId} function notifications(){return totals()[0]?.notificationsCount||0} export {totals as fixtureTotals};';
 let pw;try{pw=require('playwright');}catch{pw=require(process.env.FREE_PLAYWRIGHT_PATH||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');}
 const root=path.resolve(__dirname,'..'),base=path.resolve(process.env.FREE_TELEGRAM_UNREAD_OUTPUT||path.join(root,'output/telegram-unread'));

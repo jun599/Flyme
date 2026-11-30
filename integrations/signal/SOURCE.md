@@ -35,6 +35,12 @@ npm.cmd install --prefix 'output/signal-work-20261116/tools/pnpm' pnpm@11.24.0
 & 'output/signal-work-20261116/tools/node-v24.22.1-win-x64/node.exe' scripts/signal/verify-isolation.cjs
 ```
 
+修改托管客户端的窗口回执时，用同一版本的 Node.js 运行桥接回归。它通过本机 WebSocket 加载实际 overlay，依次验证显示失败、后续隐藏、后台未读上报和无效指令断开。
+
+```powershell
+& 'output/signal-work-20261116/tools/node-v24.22.1-win-x64/node.exe' --test tests/signal-overlay-bridge.cjs
+```
+
 `build-source.cjs` 核对上游版本及官方 commit/tree 元数据，以提交时间设置 `SOURCE_DATE_EPOCH`，按序执行 frozen-lockfile 依赖安装、Electron 官方 `install.js` 和 `generate`。Node/npm、pnpm、Electron 和 node-gyp 缓存使用工作目录下的隔离位置；`PYTHONUTF8=1` 处理中文路径下 node-gyp/MSBuild 文件编码。Electron 45 npm 包不通过 postinstall 下载桌面运行时；官方 `install.js` 从官方发行源获取 Windows x64 ZIP，并用包内 `checksums.json` 验证、解压到该包的 `dist/`。网络失败时，可在依赖包已安装后将事先从官方发行源取得的 ZIP 核对并放入 downloader 缓存，再重跑构建：
 
 ```powershell
@@ -94,3 +100,12 @@ TypeScript 使用锁定 Node 执行 `node_modules/@typescript/native/bin/tsc --n
 ## 受管客户端断连恢复
 
 本次开发运行时使用 `output/signal-recovery-20261117/upstream-final/`。宿主桥接断开时，受管 Signal 调用自身的正常退出流程。新受管实例遇到同一账号的单实例锁时，以退出码 75 通知 Flyme 等待目录释放；只有该启动结果会触发限时重试。独立 Signal 沿用上游单实例行为。开发源码使用同一固定版本的工具链独立构建。可运行 `node scripts/signal/apply-integration.cjs output/signal-recovery-20261117/upstream-final --check` 核对来源，运行时在启动前验证清单中的 bundle 哈希。
+## 8.36.0 独立更新组件
+
+本地候选来自 Signal Desktop 官方标签 `v8.36.0`，提交 `9825e3d4dd695eb1231f84f3598fdd4ee75416f7`、Git tree `e4c848b2a3e1d3ba2838ba1139e4014e3fe399bc`。此版本沿用现有 Flyme 源码补丁；`patches/v8.36.0.json` 单独固定该版本每个补丁目标的原始 Git blob 和应用后的 SHA-256。工作区默认捆绑版本仍按 Flyme 自己的运行清单确定。
+
+重建时，在干净的上述提交检出目录执行 `node scripts/signal/apply-integration.cjs <源码目录>`。使用上游锁定的 Node 24.22.3 和 pnpm 11.24.0，在该源码目录运行 `pnpm install --frozen-lockfile`、`node node_modules/electron/install.js`、`pnpm run generate`。将环境变量 `SOURCE_DATE_EPOCH` 设为该提交时间戳 `1795099114`。Windows 下沿用本文件的 `PYTHONUTF8=1` 和 VS C++ 工具。可选的离线 Electron ZIP 为 v45.4.1 win32-x64，`cache-electron-runtime.cjs <ZIP> <工作目录>` 会使用该工作目录的 `upstream/node_modules/electron/checksums.json` 校验后缓存到 `electron-cache`。
+
+在项目根目录使用同一 Node 执行 `node scripts/signal/build-update-payload.cjs <已生成的定制源码目录> <新输出目录>`，此时 pnpm 和该 Node 都需在 PATH 中。可供组件更新器处理的完整载荷位于输出目录的 `resources/signal`。它包含由当前源码生成的窗口助手、独立 Signal 客户端和安装清单。打包过程核验三个定制 bundle、ASAR 外部原生资源和上游自动更新禁用状态；定制组件由 Flyme 负责更新。
+
+本地构建记录在 `output/signal-upgrade-836/`。Windows 运行上游完整 TypeScript 检查仍报 macOS 可选依赖 `fs-xattr` 缺失，其他文件无类型诊断。

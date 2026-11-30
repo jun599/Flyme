@@ -6,9 +6,12 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const integration = path.resolve(__dirname, '../../integrations/signal');
-const manifest = require(path.join(integration, 'patches/v8.35.0.json'));
-const patch = path.join(integration, 'patches/v8.35.0.patch');
 const overlay = path.join(integration, 'overlay');
+
+function integrationManifest(version) {
+  if (!['8.35.0', '8.36.0'].includes(version)) throw new Error('没有适用于该 Signal 版本的定制补丁：' + version);
+  return require(path.join(integration, 'patches', 'v' + version + '.json'));
+}
 
 function existingFile(file) {
   try {
@@ -58,7 +61,7 @@ function pendingOverlay(root, directory = overlay) {
   return files;
 }
 
-function gitApply(root, check) {
+function gitApply(root, patch, check) {
   const result = spawnSync(
     'git', ['-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', ...(check ? ['--check'] : []), patch],
     { cwd: root, encoding: 'utf8' }
@@ -69,6 +72,9 @@ function gitApply(root, check) {
 
 function applyIntegration(root, { check = false } = {}) {
   root = fs.realpathSync(root);
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json')));
+  const manifest = integrationManifest(version);
+  const patch = path.join(integration, 'patches', manifest.patch || ('v' + version + '.patch'));
   const states = new Set();
   for (const [relative, { blob, patchedSha256 }] of Object.entries(manifest.files)) {
     const current = existingFile(destination(root, relative));
@@ -85,13 +91,13 @@ function applyIntegration(root, { check = false } = {}) {
   if (states.size !== 1) throw new Error('Signal 源文件处于部分应用状态');
   const [state] = states;
   const files = pendingOverlay(root);
-  if (state === 'original') gitApply(root, true);
+  if (state === 'original') gitApply(root, patch, true);
   if (!check) {
     for (const { source, target } of files) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
     }
-    if (state === 'original') gitApply(root, false);
+    if (state === 'original') gitApply(root, patch, false);
   }
   return state === 'patched' && !files.length ? 'already-applied' : check ? 'ready' : 'applied';
 }
@@ -102,11 +108,11 @@ if (require.main === module) {
     if (!target || (option !== undefined && option !== '--check') || extra.length) {
       throw new Error('用法：node scripts/signal/apply-integration.cjs <Signal 源码目录> [--check]');
     }
-    console.log('Signal ' + manifest.commit + ' · ' + applyIntegration(target, { check: option === '--check' }));
+    console.log('Signal · ' + applyIntegration(target, { check: option === '--check' }));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
   }
 }
 
-module.exports = { applyIntegration };
+module.exports = { applyIntegration, integrationManifest };

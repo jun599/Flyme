@@ -2,7 +2,7 @@
 
 Flyme 业务源码依据 Free 2.4.48 静态分析、用户截图与当前平台接口编写。Windows 客户端支持 WhatsApp 普通版/纯净版、Telegram K/Z、Signal 与公共本地功能。
 
-- 随包的 Signal 子客户端基于 Signal Desktop 8.35.0，固定提交 `cb584b71326470abb8865bee5dd8c1b4631cbf9c`，采用 AGPL-3.0-only。Flyme 增加了账号隔离、受管窗口及本地翻译对照。随本版安装程序提供的 `Flyme-0.1.49-Signal-source.zip` 含对应源码、本地修改和构建脚本。[上游源码](https://github.com/signalapp/Signal-Desktop/tree/cb584b71326470abb8865bee5dd8c1b4631cbf9c)
+- 随包的 Signal 子客户端基于 Signal Desktop 8.36.0，固定提交 `9825e3d4dd695eb1231f84f3598fdd4ee75416f7`，采用 AGPL-3.0-only。Flyme 增加了账号隔离、受管窗口及本地翻译对照。安装程序同目录中的 `Flyme-0.1.53-Signal-source.zip` 提供对应源码、本地修改和构建脚本。[上游源码](https://github.com/signalapp/Signal-Desktop/tree/9825e3d4dd695eb1231f84f3598fdd4ee75416f7)
 
 - `src/`：本项目编写的客户端、持久化、账号 session 隔离、有限网页桥接、翻译与 AI 服务。平台图标、部分字典与内嵌图片来自原包静态素材，部分表单和样式参考原包规则；这些素材并非本项目原创。
 - Telegram K 文字和媒体任务：依据已有原包静态调用及 [morethanwords/tweb 固定提交 b494470fa4ebbd7bb64fa9378f202944dc8158fd](https://github.com/morethanwords/tweb/tree/b494470fa4ebbd7bb64fa9378f202944dc8158fd) 原生 owner、账号槽位、目标解析、权限/费用、上传与提交合同编写。只调用有限方法；不批准 Telegram Stars 付费，不确定结果不自动重发。

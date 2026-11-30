@@ -6,6 +6,7 @@ import { isFullBodyVisible } from "../components/conversation/MessageBodyReadMor
 import { BodyRange, applyRangesToText } from "../types/BodyRange.std.ts";
 import type { LocalizerType } from "../types/Util.std.ts";
 import { isDownloaded } from "../util/Attachment.std.ts";
+import { LongTimeout } from "../util/timeout.std.ts";
 import { flymeMessage, maxTranslationLength } from "./SignalBridge.std.ts";
 import {
   requestFlymeTranslation,
@@ -40,6 +41,7 @@ type Result = Readonly<{
   conversationId: string;
   source: string;
   isSelf: boolean;
+  ephemeral: boolean;
 }> &
   ({ kind: "translated"; text: string } | { kind: "failed" });
 
@@ -108,17 +110,29 @@ export function FlymeIncoming({
       sentStatuses.has(message.status));
   const conversationType =
     message.conversationType === "group" ? "group" : "private";
+  const disappearing = Boolean(message.expirationLength || message.expirationTimestamp);
+  const ephemeral = disappearing && conversationType === "group";
+  // An unread disappearing message can have a duration but no read deadline yet.
+  const deadline = ephemeral ? message.expirationTimestamp : undefined;
+  const [expiredDeadline, setExpiredDeadline] = useState<number>();
+  const expired = deadline !== undefined &&
+    (deadline === expiredDeadline || Date.now() >= deadline);
+  useEffect(() => {
+    if (!view.active || deadline === undefined || expired) return;
+    const timer = new LongTimeout(() => setExpiredDeadline(deadline), Math.max(0, deadline - Date.now()));
+    return () => timer.clear();
+  }, [view.active, deadline, expired]);
   const translation = config?.translation;
   const enabled =
     displayableDirection &&
     !message.deletedForEveryone &&
+    (!ephemeral || (view.active && !expired)) &&
     translation?.incoming === true &&
     (conversationType !== "group" || translation.group);
   const body = message.text ?? "";
   const limited =
     message.isTapToView ||
-    message.expirationLength ||
-    message.expirationTimestamp ||
+    (disappearing && !ephemeral) ||
     !message.isMessageRequestAccepted ||
     hasHiddenSpoiler(message) ||
     (message.textAttachment &&
@@ -150,6 +164,7 @@ export function FlymeIncoming({
       messageId,
       source: text,
       isSelf,
+      ephemeral,
     };
     void requestFlymeTranslation(
       {
@@ -158,6 +173,7 @@ export function FlymeIncoming({
         conversationType,
         messageId,
         isSelf,
+        ...(ephemeral ? { ephemeral: true } : {}),
         revision,
         sentAt,
         text,
@@ -179,7 +195,10 @@ export function FlymeIncoming({
         }
       },
     );
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (ephemeral) setResult(undefined);
+    };
   }, [
     eligible,
     generation,
@@ -188,6 +207,7 @@ export function FlymeIncoming({
     conversationType,
     messageId,
     isSelf,
+    ephemeral,
     sentAt,
     text,
   ]);
@@ -199,6 +219,7 @@ export function FlymeIncoming({
     result.conversationId === conversationId &&
     result.messageId === messageId &&
     result.source === text &&
+    result.ephemeral === ephemeral &&
     result.isSelf === isSelf
       ? result
       : undefined;
@@ -206,6 +227,7 @@ export function FlymeIncoming({
     view.active &&
     displayableDirection &&
     !message.deletedForEveryone &&
+    !expired &&
     !limited &&
     Boolean(body.trim());
   const locale = i18n.getLocale();

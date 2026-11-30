@@ -470,7 +470,7 @@ test('配置未到或发送翻译关闭时不读取草稿；正常开启后保�
   g.run('config.translation.outgoing=true');assert.equal(g.run('shouldIntercept(secretDraft)'),true);assert.equal(g.counts.draftReads,1);
   // Isolate the send-intent function; the existing native commit safety remains
   // exercised by ChatBridge tests. No DOM or live message service is involved.
-  g.run('pending=null;refreshContext=()=>context;checkPending=()=>{};conversationKey=()=>context.conversationKey;status=()=>{};');
+  g.run('pending=null;refreshContext=()=>context;checkPending=()=>{};detectContext=()=>context;status=()=>{};');
   g.context.intentEvent={preventDefault(){g.counts.prevented++;},stopImmediatePropagation(){g.counts.stopped++;}};
   g.run('prepare(intentEvent,secretDraft)');assert.equal(g.counts.prevented,1);assert.equal(g.counts.stopped,1);
   assert.equal(g.sent.length,1);assert.equal(g.sent[0].channel,'free:chat:prepare-send');assert.equal(g.sent[0].payload.text,'Unit test draft');assert.equal(g.sent[0].payload.conversationKey,'unit-key');assert.deepEqual(g.invoked,[]);

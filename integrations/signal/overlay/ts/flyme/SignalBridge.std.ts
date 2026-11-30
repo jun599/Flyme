@@ -59,6 +59,7 @@ export type Incoming = CommonRequest &
     messageId: string;
     sentAt: number;
     isSelf: boolean;
+    ephemeral?: true;
   }>;
 export type TranslationRequest = Incoming | Outgoing;
 

@@ -1,6 +1,6 @@
 # Flyme
 
-Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.51**。支持 WhatsApp 普通版／纯净版、Telegram K、Telegram A（原 Z）和 Signal，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
+Windows 本地多账号聊天与翻译客户端，当前源码版本 **0.1.57**。支持 WhatsApp 普通版／纯净版、Telegram K、Telegram A（原 Z）和 Signal，使用 Electron、原生 HTML/CSS/JavaScript 和 Node 标准库。
 
 保留独立账号 session、自动翻译、原生输入框两步发送、独立翻译工具、消息级翻译／重试、联系人备注和本地群发任务。不搭建本软件配套后台，不包含原厂激活、计费、云同步或云更新。项目依据静态行为和功能规格重建，不是恢复出的原厂源码，也不宣称完整等价。
 
@@ -58,6 +58,8 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 本次更新
 
+0.1.57 中，同一 Flyme 进程的所有账号在 Google 网页翻译返回 HTTP 429 时共同冷却。到期先试译一条，成功后优先处理当前聊天的新消息。随包的 Signal Desktop 8.36.0 能在等待超过 60 秒后自动把译文显示在原消息下方。隔离安装的 0.1.56 已验证可点击一次「重启更新」升至本版，并保留测试账号和设置。
+
 0.1.51 修复 WhatsApp 禁发汉字。配置就绪前发送操作保留草稿，常规和备用输入框均在回车或点击发送时检查待发正文。
 
 0.1.42 同步已构建安装包的 101 份业务源码，包含密集群未读统计、消息扫描及后台维护优化，清缓存修复，以及草稿校验职责调整。页面维护和无关工具操作不再误取消发送确认；设置导航与普通弹窗不等待旧取消回执。实际发送和回填继续校验账号、会话及草稿，禁止中文逻辑保留。源码通过 2750 项单元、32 项桌面及 28 项聊天隔离检查，打包另通过版本、依赖、项目外载荷和安装文件安全检查；未宣称真实平台和长期账号负载均已验收。详见[0.1.42 交付说明](docs/installer-0.1.42-status.md)、[草稿职责检查表](docs/draft-validation-audit-20261115.md)、[密集群优化及限制](docs/dense-groups-optimization-20261115.md)。
@@ -94,7 +96,7 @@ npm run package:installer -- release/Flyme-installer --payload release/Flyme-por
 
 ## 源码范围
 
-`src/` 为111份业务源码，与 0.1.51 安装载荷逐文件一致；`scripts/` 提供启动、构建及必要的隔离工具；`tests/` 为公开测试与自编原生合同夹具。为排除本机现场编排器，六个单元用例使用的原逻辑单独保留在 `tests/fixtures/ordinary-pin-verification.cjs`，保留全部断言。
+`src/` 的 115 个文件与 0.1.57 正式安装载荷逐文件一致。`scripts/` 提供启动、构建及必要的隔离工具，`tests/` 包含测试和本地夹具。普通版置顶的验证逻辑位于 `tests/fixtures/ordinary-pin-verification.cjs`。
 
 真实 data、登录目录、密钥、原安装包和分析捕获、构建产物、本机现场诊断脚本及真实服务器部署配置不在本仓库。部分历史文档中的 output/release/evidence 链接仅是本地证据索引，对应材料不随源码上传。
 

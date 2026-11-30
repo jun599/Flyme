@@ -99,3 +99,14 @@ test('folder counters use the HTML preload when Telegram adds a second Checkbox 
   const getCounters=await f.reader.loadUnread();
   assert.equal(getCounters()[0].chatsCount,4);assert.equal(f.state.imports,1);
 });
+
+test('Web A split layout selects the store and dedicated folder counters even with the Checkbox widget declared first',async()=>{
+  const f=fixture(),asset=name=>'https://web.telegram.org/a/assets/'+name+'-Build.js';
+  f.state.nodes=['Checkbox','animatedAssets','folderManager'].map(name=>({getAttribute:key=>key==='href'?asset(name):null}));
+  f.state.url=asset('animatedAssets');
+  assert.equal((await f.reader.load()).capabilities.arrivals,true);
+  f.state.url=asset('folderManager');
+  f.state.contract={ok:true,exports:{getUnreadCounters:'totals'}};
+  f.state.namespace={totals:()=>({0:{chatsCount:7}})};
+  assert.equal((await f.reader.loadUnread())()[0].chatsCount,7);
+});

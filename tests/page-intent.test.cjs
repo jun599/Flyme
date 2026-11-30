@@ -56,6 +56,37 @@ test('后一次同页意图也取代等待中的平台导航，平台间乱序�
   gates[0].resolve({ok:true});await first;visible(h,'workspace');assert.equal(h.inspect().activePlatformFamily,'custom');
   const thirdGate=deferred(),same=harness({invoke:action=>action==='selectPlatform'?thirdGate.promise:Promise.resolve({ok:true})});const third=same.clickPlatform('demo');await same.scope.setPage('workspace');thirdGate.resolve({ok:true});await third;assert.equal(same.inspect().pageSerial,2);visible(same,'workspace');
 });
+test('侧栏切换被原生窗口拒绝时保留已提交的平台、账号和筛选词',async()=>{
+  const hide=deferred();
+  const signal={accounts:[{id:'signal-1',platform:'signal'}],settings:{},currentPlatform:'signal',selectedId:'signal-1'};
+  const h=harness({invoke:async(action,{platform})=>{
+    if(action==='selectPlatform')return platform==='signal'?signal:hide.promise;
+    return {ok:true};
+  }});
+  await h.clickPlatform('signal');
+  h.node('account-search').value='current filter';
+  const attempt=h.clickPlatform('whatsapp');
+  for(const phase of ['pending','rejected']){
+    if(phase==='rejected'){hide.reject(Error('Signal window did not hide'));await attempt;}
+    assert.equal(h.inspect().activePlatformFamily,'signal',phase);
+    assert.equal(h.inspect().state.selectedId,'signal-1',phase);
+    assert.equal(h.node('account-search').value,'current filter',phase);
+  }
+  assert.match(h.toasts[0][0],/did not hide/);
+});
+test('旧平台切换迟到报错时不会回滚后来已打开的平台与账号',async()=>{
+  const old=deferred();
+  const latest={accounts:[{id:'wa-1',platform:'whatsapp'}],settings:{},currentPlatform:'whatsapp',selectedId:'wa-1'};
+  const h=harness({invoke:async(action,{platform})=>{
+    if(action==='selectPlatform')return platform==='signal'?old.promise:latest;
+    return {ok:true};
+  }});
+  const attempt=h.clickPlatform('signal');
+  await h.clickPlatform('whatsapp');
+  old.reject(Error('late failure'));await attempt;
+  assert.equal(h.inspect().activePlatformFamily,'whatsapp');assert.equal(h.inspect().state.selectedId,'wa-1');
+  assert.match(h.toasts[0][0],/late failure/);
+});
 test('两平台都已在主进程执行时，较早的状态回执不能回退较新的账号和当前平台',async()=>{
   const gate=deferred(),accounts=[{id:'public-demo',platform:'demo'},{id:'public-custom',platform:'custom-app'}];let mainState;
   const snapshot=platform=>({accounts,settings:{helperStyle:'page'},currentPlatform:platform,selectedId:platform==='demo'?'public-demo':'public-custom'});

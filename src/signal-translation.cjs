@@ -8,7 +8,7 @@ const { incomingAction, incomingPriority, prohibitsChinese, translationAccess } 
 
 const ACTIVE_CACHE_FILES = new Set();
 const REQUEST_FIELDS = ['requestId', 'revision', 'direction', 'conversationId', 'conversationType', 'text'];
-const INCOMING_FIELDS = [...REQUEST_FIELDS, 'messageId', 'sentAt', 'isSelf'];
+const INCOMING_FIELDS = [...REQUEST_FIELDS, 'messageId', 'sentAt', 'isSelf', 'ephemeral'];
 
 function cacheFileKey(file) { return process.platform === 'win32' ? file.toLowerCase() : file; }
 
@@ -69,6 +69,9 @@ function checkPayload(payload, revision) {
     throw new Error('Signal 翻译正文必须为 1–12000 字');
   }
   if (direction === 'incoming') {
+    if (Object.hasOwn(payload, 'ephemeral') && (payload.ephemeral !== true || conversationType !== 'group')) {
+      throw new Error('Signal 临时译文仅适用于自动消失的群消息');
+    }
     checkId(messageId, '消息', 2000);
     if (!Number.isSafeInteger(sentAt) || sentAt <= 0 || typeof isSelf !== 'boolean') {
       throw new Error('Signal 消息时间或方向无效');
@@ -131,7 +134,7 @@ class SignalTranslationSession {
 
   get revision() { return this.#revision; }
 
-  async request(payload) {
+  async request(payload, onGoogleWait) {
     this.#assertOpen();
     checkPayload(payload, this.#revision);
     if (this.#clearTask) throw new Error('Signal 译文缓存正在清除');
@@ -166,6 +169,11 @@ class SignalTranslationSession {
           if (cached !== undefined) return checkedResult(cached, revision, true);
         }
         const input = Object.defineProperty({ text, from, to }, 'signal', { value: signal });
+        if (onGoogleWait) Object.defineProperty(input, 'onGoogleWait', { value: onGoogleWait });
+        if(direction==='incoming')Object.defineProperty(input,'googlePriority',{value:()=>{
+          if(priority==='new'&&this.isSelected()&&this.#conversationId===conversationId)return 0;
+          return priority==='new'?2:3;
+        }});
         const result = await this.translate(input, { conversationId });
         this.#assertCurrent(task);
         const translated = checkedResult(result?.text, revision, false);
@@ -191,10 +199,13 @@ class SignalTranslationSession {
     if (nonLinguisticText(text)) return skipped('non-linguistic-text');
     if (from !== 'auto' && from.toLowerCase() === to.toLowerCase()) return skipped('same-language');
     const settings = this.getSettings();
-    const service = this.getServiceIdentity(conversationId);
-    if (typeof service !== 'string' || !service) throw new Error('Signal 翻译服务标识无效');
-    const cacheKey = digest(JSON.stringify(['signal-v1', this.accountId, conversationId, service, settings.removeEndpoint === true, text]));
-    const cached = this.#cache.get(from, to, cacheKey);
+    let cacheKey, cached;
+    if (!payload.ephemeral) {
+      const service = this.getServiceIdentity(conversationId);
+      if (typeof service !== 'string' || !service) throw new Error('Signal 翻译服务标识无效');
+      cacheKey = digest(JSON.stringify(['signal-v1', this.accountId, conversationId, service, settings.removeEndpoint === true, text]));
+      cached = this.#cache.get(from, to, cacheKey);
+    }
     const age = { old: sentAt < this.#historyBoundary, unknown: false };
     const action = incomingAction({ access, cached: cached !== undefined, self: isSelf, pauseSelf: true, age, history: settings.historyTranslation === true });
     if (action === 'cached') return { response: incomingResult(text, checkedResult(cached, revision, true)) };

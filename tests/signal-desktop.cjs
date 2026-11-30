@@ -88,7 +88,7 @@ function runPowerShell(script, env = {}) {
   return JSON.parse(result.stdout);
 }
 
-function nativeState(parent, { identifyForegroundProcess = false } = {}) {
+function nativeState(parent, { identifyForegroundProcess = false, knownHandles = [] } = {}) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "Add-Type -Name DesktopProbe -Namespace SignalAcceptance -MemberDefinition @'",
@@ -97,6 +97,8 @@ function nativeState(parent, { identifyForegroundProcess = false } = {}) {
     '[StructLayout(LayoutKind.Sequential)] public struct GuiThread { public uint cbSize, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public Rect caretRect; }',
     '[DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);',
     '[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);',
+    '[DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);',
+    '[DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);',
     '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
     '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);',
     '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);',
@@ -112,7 +114,8 @@ function nativeState(parent, { identifyForegroundProcess = false } = {}) {
     '$scale = [SignalAcceptance.DesktopProbe]::GetDpiForWindow($parent) / 96.0',
     'if ($scale -le 0) { throw "Host window is gone" }',
     '$children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$hostPid" | Select-Object ProcessId,Name,ExecutablePath)',
-    '$windows = @(for ($h = [SignalAcceptance.DesktopProbe]::GetWindow($parent, 5); $h -ne [IntPtr]::Zero; $h = [SignalAcceptance.DesktopProbe]::GetWindow($h, 2)) {',
+    '$windows = @(for ($gate = [SignalAcceptance.DesktopProbe]::GetWindow($parent, 5); $gate -ne [IntPtr]::Zero; $gate = [SignalAcceptance.DesktopProbe]::GetWindow($gate, 2)) {',
+    ' for ($h = [SignalAcceptance.DesktopProbe]::GetWindow($gate, 5); $h -ne [IntPtr]::Zero; $h = [SignalAcceptance.DesktopProbe]::GetWindow($h, 2)) {',
     '  [uint32]$owner = 0',
     '  $null = [SignalAcceptance.DesktopProbe]::GetWindowThreadProcessId($h, [ref]$owner)',
     '  if ($owner -eq 0 -or $owner -eq $hostPid) { continue }',
@@ -122,6 +125,16 @@ function nativeState(parent, { identifyForegroundProcess = false } = {}) {
     '  $point.X = $rect.Left; $point.Y = $rect.Top',
     '  if (-not [SignalAcceptance.DesktopProbe]::ScreenToClient($parent,[ref]$point)) { throw "Host coordinates unavailable" }',
     '  @{pid=$owner; handle=$h.ToInt64().ToString(); visible=[SignalAcceptance.DesktopProbe]::IsWindowVisible($h); bounds=@{x=$point.X/$scale; y=$point.Y/$scale; width=($rect.Right-$rect.Left)/$scale; height=($rect.Bottom-$rect.Top)/$scale}}',
+    '}})',
+    '$tracked = @(foreach ($raw in ($env:SIGNAL_ACCEPTANCE_KNOWN_HANDLES -split ",")) {',
+    '  if (!$raw) { continue }',
+    '  $h = [IntPtr]::new([long]$raw); [uint32]$pidClient=0; [uint32]$pidGate=0; [uint32]$pidRoot=0',
+    '  $gate=[SignalAcceptance.DesktopProbe]::GetParent($h); $root=[SignalAcceptance.DesktopProbe]::GetParent($gate)',
+    '  [void][SignalAcceptance.DesktopProbe]::GetWindowThreadProcessId($h,[ref]$pidClient)',
+    '  [void][SignalAcceptance.DesktopProbe]::GetWindowThreadProcessId($gate,[ref]$pidGate)',
+    '  [void][SignalAcceptance.DesktopProbe]::GetWindowThreadProcessId($root,[ref]$pidRoot)',
+    '  $parked=$root -ne $parent -and $pidGate -gt 0 -and $pidRoot -eq $pidGate -and ![SignalAcceptance.DesktopProbe]::IsWindowVisible($root) -and ![SignalAcceptance.DesktopProbe]::IsWindowEnabled($gate)',
+    '  @{pid=$pidClient;handle=$raw;parked=$parked;visible=[SignalAcceptance.DesktopProbe]::IsWindowVisible($h)}',
     '})',
     '$foregroundHandle = [SignalAcceptance.DesktopProbe]::GetForegroundWindow()',
     '[uint32]$foregroundPid = 0',
@@ -129,11 +142,12 @@ function nativeState(parent, { identifyForegroundProcess = false } = {}) {
     '$foreground = @{handle=$foregroundHandle.ToInt64().ToString(); pid=$foregroundPid}',
     'if ($env:SIGNAL_ACCEPTANCE_IDENTIFY_FOREGROUND -eq "1" -and $foregroundPid -ne 0) { $foreground.processName = (Get-CimInstance Win32_Process -Filter "ProcessId=$foregroundPid").Name }',
     '$focusPid = [SignalAcceptance.DesktopProbe]::FocusProcessId()',
-    '@{processes=$children; windows=$windows; foreground=$foreground; focusPid=$focusPid; dpi=[int]($scale*96)} | ConvertTo-Json -Compress -Depth 5'
+    '@{processes=$children; windows=$windows; tracked=$tracked; foreground=$foreground; focusPid=$focusPid; dpi=[int]($scale*96)} | ConvertTo-Json -Compress -Depth 5'
   ].join('\n');
   return runPowerShell(script, {
     SIGNAL_ACCEPTANCE_PID: String(parent.pid),
     SIGNAL_ACCEPTANCE_HWND: parent.handle,
+    SIGNAL_ACCEPTANCE_KNOWN_HANDLES: knownHandles.join(','),
     SIGNAL_ACCEPTANCE_IDENTIFY_FOREGROUND: identifyForegroundProcess ? '1' : '0'
   });
 }
@@ -436,7 +450,8 @@ async function run() {
   await invoke(page, 'saveSettings', { clientCloseType: 2 });
   const parent = await browserWindow(host);
   const traffic = await observeViewTraffic(host, page);
-  const windows = options => nativeState(parent, options);
+  const clientHandles = new Map();
+  const windows = options => nativeState(parent, { knownHandles: [...clientHandles.values()], ...options });
   async function expectPhysicalScreen(label, child) {
     const filename = 'physical-' + label;
     const value = await until('foreground physical screen: ' + label, () => {
@@ -449,7 +464,8 @@ async function run() {
     }, 240000);
     fs.writeFileSync(path.join(output, filename + '.json'), JSON.stringify(value, null, 2));
     assert.equal(value.foreground, parent.handle, 'The actual display must belong to the isolated host');
-    assert.equal(value.child.parent, parent.handle);
+    assert.equal(value.child.parent, value.container.handle);
+    assert.equal(value.container.parent, parent.handle);
     assert.ok(value.underPoints.every(point => point.window.pid === child.pid), 'Signal must own the sampled physical screen area');
     // This is the desktop bitmap, not capturePage/DOM. The white-screen red
     // reproduction has 0–6 dark samples; the real linking page has >2000.
@@ -474,9 +490,10 @@ async function run() {
         }
         const clients = current.processes.filter(isSignal);
         const candidate = current.windows.find(window => clients.some(process => process.ProcessId === window.pid) && window.visible);
-        if (!candidate || active && candidate.pid !== active || hidden.some(pid => current.windows.some(window => window.pid === pid && window.visible))) return null;
+        if (!candidate || active && candidate.pid !== active || !hidden.every(pid => current.tracked.some(window => window.pid === pid && window.parked && !window.visible))) return null;
         if (Object.keys(size).some(key => Math.abs(candidate.bounds[key] - size[key]) > 2)) return null;
         currentOwnedProcesses();
+        clientHandles.set(candidate.pid, candidate.handle);
         return { ...candidate, dpi: current.dpi };
       });
     } catch (error) {
@@ -494,8 +511,8 @@ async function run() {
   async function expectHidden(pids, { focusInHost = false } = {}) {
     return until('Signal windows hidden', () => {
       const current = windows({ identifyForegroundProcess: focusInHost });
-      const matched = current.windows.filter(window => pids.includes(window.pid));
-      if (!pids.every(pid => matched.some(window => window.pid === pid && !window.visible))) return null;
+      const matched = current.tracked.filter(window => pids.includes(window.pid));
+      if (!pids.every(pid => matched.some(window => window.pid === pid && window.parked && !window.visible))) return null;
       const { foreground, focusPid, dpi } = current;
       if (focusInHost) {
         observed.modalFocusProbe = { foreground, focusPid };
@@ -682,4 +699,4 @@ if (require.main === module) run().then(() => {
   }
 });
 
-module.exports = { nativeState };
+module.exports = { nativeState, prepare, runPowerShell };

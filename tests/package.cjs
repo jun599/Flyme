@@ -26,7 +26,7 @@ function cleanEnvironment(input=process.env){
 }
 function expectedSignal(expected,directories){
   assert.ok(process.env.FREE_SIGNAL_DISTRIBUTION,'请指定 FREE_SIGNAL_DISTRIBUTION，以便从独立的 Signal win-unpacked 构建核对安装载荷');
-  const source=JSON.parse(fs.readFileSync(path.join(root,'runtime/signal/runtime.json'),'utf8'));
+  const source=JSON.parse(fs.readFileSync(process.env.FREE_SIGNAL_BUILD_RECORD || path.join(root,'runtime/signal/runtime.json'),'utf8'));
   assert.equal(source.schema,1);
   assert.equal(source.protocol,3);
   const clientDirectories=[];

@@ -9,6 +9,37 @@ const { SignalTranslationSession, clearInactiveSignalCaches } = require('../src/
 
 const translator = async ({ text, from, to }) => ({ text: [from, to, text].join(' ') });
 
+test('自动消失的群消息不读取同文普通消息的译文，也不在内存或磁盘缓存结果', async t => {
+  let serviceCalls = 0;
+  const f = await fixture(t, { translate: async () => ({ text: '译文' + ++serviceCalls }) });
+  const message = overrides => f.payload({ conversationType: 'group', text: 'public group sample', ...overrides });
+  assert.equal((await f.session.request(message({ ephemeral: true }))).reason, 'group-disabled');
+  f.setTranslation({ group: true });
+  assert.equal((await f.session.request(message({}))).text, '译文1');
+  for (const [isSelf, expected] of [[false, '译文2'], [true, '译文3'], [false, '译文4']]) {
+    const result = await f.session.request(message({ isSelf, ephemeral: true }));
+    assert.equal(result.cached, false);
+    assert.equal(result.text, expected);
+  }
+  await f.session.close();
+  const disk = await Promise.all((await fs.readdir(f.directory)).map(name => fs.readFile(path.join(f.directory, name), 'utf8')));
+  assert.match(disk.join(''), /译文1/);
+  assert.doesNotMatch(disk.join(''), /译文[234]/);
+  const reopened = f.create();
+  assert.equal((await reopened.request(message({}))).text, '译文1');
+  assert.equal((await reopened.request(message({ ephemeral: true }))).text, '译文5');
+  assert.equal(serviceCalls, 5);
+});
+
+test('自动消失标识仅接受群消息气泡显式 true，拒绝草稿、私聊和无效值', async t => {
+  const f = await fixture(t);
+  for (const input of [f.payload({ ephemeral: true }), f.outgoing({ ephemeral: true, conversationType: 'group' }),
+    ...[null, false, 1, 'true'].map(ephemeral => f.payload({ ephemeral, conversationType: 'group' }))]) {
+    await assert.rejects(f.session.request(input), /临时译文|未经授权/);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
 test('来信纯链接、邮箱和无语言正文不占服务队列，含链接的正常句子仍翻译', async t => {
   const f = await fixture(t);
   for (const text of ['https://example.test/history?q=1', 'https://example.test/a\nhttps://example.test/b', 'person@example.test', '12345 🙂 !']) {

@@ -36,6 +36,7 @@ const request = z.discriminatedUnion("direction", [
     messageId: conversationId,
     sentAt: z.number().int().positive(),
     isSelf: z.boolean(),
+    ephemeral: z.literal(true).optional(),
   }),
 ]);
 const configuration = z.strictObject({
@@ -286,7 +287,7 @@ export function installFlymeBridge(
           quitManagedClient();
         } else if (event.name === "presentation") {
           // Native ShowWindow alone does not expose Chromium's compositor.
-          // The host serializes and awaits this operation before any later hide.
+          // The host can hide the native container while this event is pending.
           if (event.payload.active) {
             window.showInactive();
           } else {

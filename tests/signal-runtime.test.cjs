@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { readSignalRuntime } = require('../src/signal-runtime.cjs');
+const { readSignalRuntime, UPSTREAM_VERSION, UPSTREAM_COMMIT } = require('../src/signal-runtime.cjs');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.resolve(__dirname, '../output/signal-runtime-'));
@@ -77,8 +77,8 @@ test('a malformed or foreign source record reports a concrete startup reason', t
 function installedClient(f, root = f.root) {
   const directory = path.join(root, 'resources/signal');
   const manifest = {
-    schema: 2, protocol: 3, upstreamVersion: f.manifest.upstreamVersion,
-    upstreamCommit: f.manifest.upstreamCommit, artifacts: {}
+    schema: 2, protocol: 3, upstreamVersion: UPSTREAM_VERSION,
+    upstreamCommit: UPSTREAM_COMMIT, artifacts: {}
   };
   for (const name of ['client/Signal.exe', 'client/resources/app.asar', 'SignalWindowHost.exe']) {
     f.write(path.join(directory, name), name);

@@ -179,6 +179,32 @@ test('原生桥接支持4个以上本地置顶，普通取消仅删本地，既�
   assert.equal(await h.bridge.setPin({ chatId: { user: '201' }, newPinTime: 0 }), 'native-result'); assert.equal(h.nativeCalls.length, 1);
 });
 
+test('新版 FlatList 的逗号变量声明可直接恢复五个已有置顶，刷新后无需重写', () => {
+  const stored = '{"101":11,"102":12,"103":13,"104":14,"105":15}';
+  for (const opening of ['initial', 'reload']) {
+    const h = nativeHarness({ stored });
+    function L(t) { var n, a = t.ref; return t; }
+    h.modules['WAWebFlatList.react'] = { FlatList: L };
+    assert.equal(h.reconcile(true).pinHook, 'ready', opening);
+    const rows = ['201', '105', '103', '202', '101', '104', '102'].map(user => h.chat(user));
+    const list = h.modules['WAWebFlatList.react'].FlatList({ 'aria-rowcount': rows.length, data: rows });
+    assert.deepEqual(Array.from(list.data, chat => chat.id.user), ['105', '103', '101', '104', '102', '201', '202']);
+    assert.deepEqual(Array.from(list.data, chat => chat.pin), [15, 13, 11, 14, 12, 0, 0]);
+    assert.equal(h.saved(), stored);
+    assert.deepEqual(h.writes, []);
+    assert.deepEqual(h.nativeCalls, []);
+  }
+});
+
+test('逗号声明从其他对象读取 ref 时保留原生列表和置顶上限', () => {
+  const h = nativeHarness();
+  function Other(props, other) { var n, a = other.ref; return props; }
+  h.modules['WAWebFlatList.react'] = { FlatList: Other };
+  assert.equal(h.reconcile(true).pinHook, 'unavailable');
+  assert.equal(h.modules['WAWebFlatList.react'].FlatList, Other);
+  assert.equal(h.bridge.getPinLimit(), 3);
+});
+
 test('native FlatList按原输入顺序稳定分区，兼容LID/电话号码，并可从本地map重新加载', async () => {
   for (const shape of ['plain', 'memo']) {
     const h = nativeHarness({ shape }); const one = h.chat('101'), two = h.chat('102'), other = h.chat('201'), lid = h.chat('301', { lid: true, phone: '401' });

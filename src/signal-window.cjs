@@ -102,6 +102,9 @@ class SignalWindowHost {
   }
 
   #responseTimer(action, starting) {
+    // The negotiated helper attaches each new account on its own worker. Its
+    // client startup/exit lifecycle bounds the wait without poisoning peers.
+    if (action === 'attach') return null;
     return setTimeout(() => this.#fail(new Error(starting
       ? 'Signal 窗口组件启动超时'
       : 'Signal 窗口操作超时：' + action)), starting ? this.startupTimeout : TIMEOUT_MS);
@@ -116,7 +119,7 @@ class SignalWindowHost {
       const line = JSON.stringify({ ...input, requestId, action }) + '\n';
       const timer = this.child.pid ? this.#responseTimer(action, starting)
         : setTimeout(() => this.#fail(new Error('Signal 窗口组件进程创建超时')), STARTUP_TIMEOUT_MS);
-      this.pending.set(requestId, { action, starting, resolve, reject, timer });
+      this.pending.set(requestId, { action, id: input.id, pid: input.pid, starting, resolve, reject, timer });
       this.child.stdin.write(line, error => {
         if (error) this.#fail(error);
       });
@@ -128,15 +131,53 @@ class SignalWindowHost {
     // query proves the helper has validated the parent and is serving requests.
     this.startupTask ??= this.#focusState(true).catch(error => { this.#fail(error); throw error; });
     await this.startupTask;
-    return this.#request('attach', { id, ...child });
+    return this.#confirmIsolation(await this.#request('attach', { id, ...child }));
+  }
+  async joinAfterClientExit(id, attachTask) {
+    const expired = Symbol();
+    let settled = false;
+    const done = Promise.resolve(attachTask).finally(() => { settled = true; });
+    let timer;
+    try {
+      const result = await Promise.race([done,
+        new Promise(resolve => { timer = setTimeout(() => resolve(expired), TIMEOUT_MS); })]);
+      if (result !== expired) return result;
+      // The owned process has exited, so it has no HWND to expose. A healthy
+      // helper can continue serving peers even if this old attach is wedged.
+      const error = new Error('Signal 子进程已退出，未收到该账号的窗口嵌入结果');
+      for (const [key, request] of this.pending) {
+        if (request.action !== 'attach' || request.id !== id) continue;
+        this.pending.delete(key);
+        clearTimeout(request.timer);
+        request.reject(error);
+        const result = await this.#request('discard-exited', { id, pid: request.pid, attachRequestId: key });
+        if (result.discarded !== true) throw new Error('Signal 窗口组件未确认释放已退出的账号');
+        throw error;
+      }
+      await this.focusState();
+      if (settled) return await done;
+      throw error;
+    } finally { clearTimeout(timer); }
   }
   bounds(id, bounds) { return this.#request('bounds', { id, ...bounds }); }
-  visible(id, visible) { return this.#request('visible', { id, visible }); }
+  async visible(id, visible) {
+    const state = await this.#request('visible', { id, visible });
+    return visible ? state : this.#confirmIsolation(state);
+  }
+  #confirmIsolation(state) {
+    if (state.isolated !== true || state.parked !== true || state.visible !== false) {
+      const error = new Error('Signal 窗口组件未确认账号隔离，请检查窗口组件版本');
+      this.#fail(error);
+      throw error;
+    }
+    return state;
+  }
   focus(id, { pointerOnly = false } = {}) { return this.#request('focus', { id, pointerOnly }); }
   focusState() { return this.#focusState(false); }
   async #focusState(starting) {
-    const result = await this.#request('focus-state', {}, starting);
-    if (Object.keys(result).length !== 1 || !Object.hasOwn(result, 'id') ||
+    const result = await this.#request('focus-state', starting ? { requireIsolatedAttach: true } : {}, starting);
+    if (starting && result.parallelAttach !== true) throw new Error('Signal 窗口组件版本不支持独立嵌入账号');
+    if (Object.keys(result).length !== (starting ? 2 : 1) || !Object.hasOwn(result, 'id') ||
         result.id !== null && (typeof result.id !== 'string' || !/^[\w-]{1,100}$/.test(result.id))) {
       throw new Error('Signal 窗口组件返回的焦点状态无效');
     }

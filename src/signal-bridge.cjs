@@ -18,7 +18,36 @@ function rejectPresentation(reg, error) {
   reg.presentedActive=false;
   const pending=reg.presentationPending;
   if(!pending)return;
-  reg.presentationPending=null;clearTimeout(pending.timer);pending.reject(error);
+  reg.presentationPending=null;pending.reject(error);
+}
+function stopTranslationWaits(reg) {
+  for (const stop of reg.translationWaits) stop();
+}
+async function translateWithWaitNotice(reg, ws, params) {
+  let timer;
+  const stop = () => {
+    clearInterval(timer);
+    timer = undefined;
+    reg.translationWaits.delete(stop);
+  };
+  function onGoogleWait() {
+    if (reg.socket !== ws || reg.closed || reg.quiesced || ws.readyState !== WebSocket.OPEN) return;
+    const frame = JSON.stringify({ type: 'translation-wait', id: params.requestId });
+    function notify() {
+      if (ws.readyState === WebSocket.OPEN) ws.send(frame);
+    }
+    notify();
+    // Refresh this request's 60 s watchdog only while it waits for Google.
+    timer = setInterval(notify, 20000);
+    timer.unref();
+    reg.translationWaits.add(stop);
+    return stop;
+  }
+  try {
+    return await reg.session.request(params, onGoogleWait);
+  } finally {
+    stop();
+  }
 }
 class SignalLocalBridge {
   constructor({onState=()=>{},onReady=()=>{},onDisconnect=()=>{},onContext=()=>{},onPointerFocus=()=>{}}={}) {
@@ -36,6 +65,7 @@ class SignalLocalBridge {
   upgrade(req,socket,head) {
     const reject=()=>{socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');};
     const token=req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+    const acceptsTranslationWait=req.headers['x-flyme-translation-wait']==='1';
     const reg=this.tokens.get(token);
     if(this.closeTask || req.url !== '/signal' || req.headers.host !== `127.0.0.1:${this.server.address().port}` || req.headers.origin !== undefined || !reg || reg.socket || reg.closed) return reject();
     this.wss.handleUpgrade(req,socket,head,ws=>{
@@ -44,7 +74,7 @@ class SignalLocalBridge {
       // connects. Read its hello only after the owned PID is available.
       if(!reg.pid)ws.pause();
       const timer=setTimeout(()=>ws.terminate(),10000); timer.unref();
-      const end=()=>{if(ended)return;ended=true;clearTimeout(timer);rejectPresentation(reg,new Error('Signal 显示确认连接已断开'));if(reg.socket===ws){reg.socket=null;reg.ready=false;}if(ready){if(!reg.quiesced)reg.session.configure();this.onDisconnect(reg.accountId,new Error('Signal 连接已断开'));}};
+      const end=()=>{if(ended)return;ended=true;clearTimeout(timer);stopTranslationWaits(reg);rejectPresentation(reg,new Error('Signal 显示确认连接已断开'));if(reg.socket===ws){reg.socket=null;reg.ready=false;}if(ready){if(!reg.quiesced)reg.session.configure();this.onDisconnect(reg.accountId,new Error('Signal 连接已断开'));}};
       reg.end=end; ws.on('error',()=>{}); ws.on('close',end);
       ws.on('message',(data,binary)=>{
         if(reg.quiesced)return;
@@ -63,18 +93,27 @@ class SignalLocalBridge {
         }
         if(msg?.type==='presented') {
           const pending=reg.presentationPending;
-          if(!exact(msg,['type','id','active','ok']) || !pending || msg.id!==pending.id || msg.active!==pending.active || typeof msg.ok!=='boolean') {
+          const valid=exact(msg,['type','id','active','ok']) && Number.isSafeInteger(msg.id) && msg.id>0 && typeof msg.active==='boolean' && typeof msg.ok==='boolean';
+          // Windows contains the old view before the host switches accounts. Its
+          // late reply is obsolete, even if the child reports that the show failed.
+          if(valid && msg.id<reg.presentationSequence)return;
+          if(!valid || !pending || msg.id!==pending.id || msg.active!==pending.active) {
             rejectPresentation(reg,new Error('Signal 显示确认不匹配'));return ws.close(1008,'协议错误');
           }
           if(!msg.ok){rejectPresentation(reg,new Error('Signal 子客户端显示操作失败'));return;}
-          reg.presentedActive=msg.active;reg.presentationPending=null;clearTimeout(pending.timer);pending.resolve();return;
+          reg.presentedActive=msg.active;reg.presentationPending=null;pending.resolve(true);return;
         }
         if(exact(msg,['type','linked','unread']) && msg.type==='state' && typeof msg.linked==='boolean' && (msg.unread===null || Number.isSafeInteger(msg.unread) && msg.unread>=0 && msg.unread<=1e9)) {this.onState(reg.accountId,{linked:msg.linked,unread:msg.unread});return;}
         if(context(msg)) {const {conversationId,conversationTitle,conversationType}=msg;this.onContext(reg.accountId,{conversationId,conversationTitle,conversationType});return;}
         if(!exact(msg,['type','id','method','params']) || msg.type!=='request' || !id(msg.id)) return ws.close(1008,'协议错误');
         const p=msg.params;
         if(!(msg.method==='configuration' && exact(p,['conversationId']) && id(p.conversationId) || msg.method==='cancel' && exact(p,['requestId']) && id(p.requestId) || msg.method==='translate' && p && typeof p==='object' && !Array.isArray(p) && p.requestId===msg.id)) return ws.close(1008,'协议错误');
-        Promise.resolve().then(()=>msg.method==='configuration'?reg.session.configuration(p.conversationId):msg.method==='cancel'?reg.session.cancel(p.requestId):reg.session.request(p)).then(result=>{
+        Promise.resolve().then(()=>{
+          if(msg.method==='configuration')return reg.session.configuration(p.conversationId);
+          if(msg.method==='cancel')return reg.session.cancel(p.requestId);
+          if(version===3 && acceptsTranslationWait)return translateWithWaitNotice(reg,ws,p);
+          return reg.session.request(p);
+        }).then(result=>{
           if(ws.readyState===WebSocket.OPEN) ws.send(JSON.stringify({type:'response',id:msg.id,result}));
         },error=>{if(ws.readyState===WebSocket.OPEN){const safe=policyErrors.has(error?.message);ws.send(JSON.stringify({type:'response',id:msg.id,error:{code:safe?'POLICY_REJECTED':'REQUEST_FAILED',message:safe?error.message:'请求失败，请检查翻译配置或重试'}}));}});
       });
@@ -83,7 +122,7 @@ class SignalLocalBridge {
   register(accountId,session) {
     if(!this.url || this.closeTask) throw Error('Signal 桥未运行');
     if(!id(accountId) || this.registrations.has(accountId)) throw Error('Signal 账号注册无效或已存在');
-    const token=randomBytes(32).toString('hex');const reg={accountId,session,token,pid:null,socket:null,closed:false,presentationSequence:0,presentationPending:null,presentedActive:false};
+    const token=randomBytes(32).toString('hex');const reg={accountId,session,token,pid:null,socket:null,closed:false,presentationSequence:0,presentationPending:null,presentedActive:false,translationWaits:new Set()};
     this.registrations.set(accountId,reg);this.tokens.set(token,reg);
     return {url:this.url,token,
       get ready(){return reg.ready===true&&!reg.quiesced&&!reg.closed;},
@@ -92,18 +131,23 @@ class SignalLocalBridge {
         reg.pid=pid;
         if(reg.socket?.isPaused&&!reg.quiesced)reg.socket.resume();
       },
-      quiesce:()=>{if(!reg.closed&&!reg.quiesced){reg.quiesced=true;this.tokens.delete(reg.token);rejectPresentation(reg,new Error('Signal 显示连接已关闭'));reg.session.configure();}},
+      quiesce:()=>{if(!reg.closed&&!reg.quiesced){reg.quiesced=true;this.tokens.delete(reg.token);stopTranslationWaits(reg);rejectPresentation(reg,new Error('Signal 显示连接已关闭'));reg.session.configure();}},
       present:active=>{
         if(typeof active!=='boolean')return Promise.reject(new Error('Signal 显示状态无效'));
         if(reg.closed||reg.quiesced||!reg.ready||reg.socket?.readyState!==WebSocket.OPEN)return Promise.reject(new Error('Signal 显示连接已关闭'));
-        if(reg.presentationPending)return Promise.reject(new Error('Signal 显示操作正在进行中'));
+        const previous=reg.presentationPending;
+        if(previous?.active===active)return previous.promise;
+        if(previous)previous.resolve(false);
         reg.presentedActive=false;
-        return new Promise((resolve,reject)=>{
-          const id=++reg.presentationSequence;
-          const timer=setTimeout(()=>{rejectPresentation(reg,new Error('Signal 显示确认超时'));reg.socket?.terminate();},5000);
-          reg.presentationPending={id,active,timer,resolve,reject};
-          reg.socket.send(JSON.stringify({type:'presentation',id,active}),error=>{if(error){rejectPresentation(reg,new Error('Signal 显示请求发送失败'));reg.socket?.terminate();}});
+        const id=++reg.presentationSequence,socket=reg.socket;
+        const pending={id,active,...Promise.withResolvers()};
+        reg.presentationPending=pending;
+        socket.send(JSON.stringify({type:'presentation',id,active}),error=>{
+          if(error&&reg.socket===socket&&reg.presentationPending===pending){
+            rejectPresentation(reg,new Error('Signal 显示请求发送失败'));socket.terminate();
+          }
         });
+        return pending.promise;
       },
       notify:(name,payload)=>{if(!Object.hasOwn(events,name) || !events[name](payload))throw Error('Signal 事件无效');if(reg.closed || reg.quiesced&&name!=='shutdown' || !reg.ready || !reg.socket || reg.socket.readyState!==WebSocket.OPEN)throw Error('Signal 未连接');reg.socket.send(JSON.stringify({type:'event',name,...(payload===undefined?{}:{payload})}));},
       close:()=>this.unregister(reg)

@@ -97,3 +97,4 @@ dialog:has(.message-jobs){width:min(1040px,calc(100vw - 40px));max-width:1040px}
 .native-account .browser-statusbar [data-navigate],
 .native-account [data-fill-ai],
 .native-account [data-fill-reply]{display:none}
+.platform-card .signal-update-action{align-self:center;min-height:24px;padding:2px 9px;margin:2px 0 4px;font-size:11px}

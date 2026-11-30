@@ -61,8 +61,12 @@ function inspectWindows(windows) {
     '  $hwnd = [IntPtr]::new([long]$value)',
     '  [uint32]$ownerPid = 0',
     '  $thread = [SignalClientTest.WindowProbe]::GetWindowThreadProcessId($hwnd, [ref]$ownerPid)',
-    '  $parent = [SignalClientTest.WindowProbe]::GetParent($hwnd)',
-    '  $state = @{pid=$ownerPid; thread=$thread; parent=$parent.ToInt64().ToString(); visible=[SignalClientTest.WindowProbe]::IsWindowVisible($hwnd)}',
+    '  $container = [SignalClientTest.WindowProbe]::GetParent($hwnd)',
+    '  $parent = [SignalClientTest.WindowProbe]::GetParent($container)',
+    '  [uint32]$containerPid=0; [uint32]$rootPid=0',
+    '  $null=[SignalClientTest.WindowProbe]::GetWindowThreadProcessId($container,[ref]$containerPid)',
+    '  $null=[SignalClientTest.WindowProbe]::GetWindowThreadProcessId($parent,[ref]$rootPid)',
+    '  $state = @{pid=$ownerPid; thread=$thread; parent=$parent.ToInt64().ToString(); parentVisible=[SignalClientTest.WindowProbe]::IsWindowVisible($parent); parentPid=$rootPid; containerPid=$containerPid; container=$container.ToInt64().ToString(); visible=[SignalClientTest.WindowProbe]::IsWindowVisible($hwnd)}',
     '  if ($thread -eq 0) { $state; continue }',
     '  $rect = New-Object SignalClientTest.WindowProbe+Rect',
     '  $point = New-Object SignalClientTest.WindowProbe+Point',
@@ -94,13 +98,20 @@ function assertBounds(actual, expected) {
 
 function assertWindows(parent, windows, active, bounds) {
   const states = inspectWindows(windows);
+  assert.equal(new Set(states.map(state => state.container)).size, windows.length);
   for (const [index, state] of states.entries()) {
     assert.equal(state.pid, windows[index].pid);
     assert.ok(state.thread > 0);
-    assert.equal(state.parent, parent.handle);
     const presented = windows[index].accountId === active;
     assert.equal(state.visible, presented);
-    if (presented) assertBounds(state.bounds, bounds);
+    if (presented) {
+      assert.equal(state.parent, parent.handle);
+      assertBounds(state.bounds, bounds);
+    } else {
+      assert.notEqual(state.parent, parent.handle);
+      assert.equal(state.parentVisible, false);
+      assert.ok(state.containerPid > 0 && state.parentPid === state.containerPid);
+    }
   }
 }
 

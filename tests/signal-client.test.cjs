@@ -12,11 +12,17 @@ function setup(t, options = {}) {
   const directory = fs.mkdtempSync(path.join(__dirname, '../output/signal-client-'));
   const events = [], sessions = new Map(), windows = new Map();
   const presenter = {
-    async attach(id, info) { if (options.beforeAttach) await options.beforeAttach(); assert.equal(windows.has(id), false); windows.set(id, { ...info, visible: false }); },
+    async attach(id, info) {
+      if (options.beforeAttach) await options.beforeAttach();
+      assert.equal(windows.has(id), false);
+      windows.set(id, { ...info, visible: false });
+      return { attached: true, isolated: true, parked: true, visible: false };
+    },
     async bounds(id, bounds) { Object.assign(windows.get(id), { bounds }); },
-    async visible(id, visible) { windows.get(id).visible = visible; },
+    async visible(id, visible) { windows.get(id).visible = visible; return { visible, isolated: !visible, parked: !visible }; },
     async focus(id) { assert.equal(windows.get(id).visible, true); },
     async focusState() { return { id: null }; },
+    joinAfterClientExit(_id, attachment) { return attachment; },
     async detach(id) { windows.delete(id); },
     async close() { windows.clear(); }
   };
@@ -43,6 +49,61 @@ function setup(t, options = {}) {
   return { directory, manager, sessions, windows, events, presenter, runtime };
 }
 function gate() { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; }
+
+test('cancelled component update lets a late writer finish and reopens its original account once', async t => {
+  const {manager} = setup(t);
+  await manager.ensureStarted('late');
+  const old = manager.records.get('late');
+  manager.shutdownTimeout = 80;
+  const notify = old.registration.notify;
+  old.registration.notify = (event, payload) => { if (event !== 'shutdown') notify(event,payload); };
+  await assert.rejects(manager.pauseForUpdate({component:true}), /正常退出超时/);
+  await manager.resumeAfterUpdate(() => true);
+  await assert.rejects(manager.ensureStarted('late'), /保存账号数据/);
+  assert.equal(manager.snapshot('late').pid,old.child.pid);
+  notify('shutdown');
+  await old.resumeOnExit;
+  assert.equal(manager.snapshot('late').status,'ready');
+  assert.notEqual(manager.snapshot('late').generation,old.generation);
+  assert.equal(manager.records.get('late').profile,old.profile);
+});
+
+test('Signal component handoff retires the native helper and reopens only still-requested account profiles', async t => {
+  const {manager, presenter, directory} = setup(t, {args:['--linked']});
+  let retired = false;
+  presenter.retireAfterClientsExit = async () => {
+    assert.deepEqual(manager.openAccountIds(), []);
+    retired = true;
+  };
+  await Promise.all(['one','two'].map(id => manager.ensureStarted(id)));
+  await eventually(() => manager.snapshot('one').linked === true);
+  const old = manager.snapshot('one').generation;
+  await manager.pauseForUpdate({component:true});
+  assert.equal(retired, true);
+  assert.equal(manager.presenter, null);
+  await manager.stop('two');
+  await manager.resumeAfterUpdate(() => true, {verifyLinked:true});
+  assert.deepEqual(manager.openAccountIds(), ['one']);
+  assert.equal(manager.snapshot('one').linked, true);
+  assert.notEqual(manager.snapshot('one').generation, old);
+  const owner = JSON.parse(fs.readFileSync(path.join(signalProfileDirectory(directory,'one'),'fixture-owner.json')));
+  assert.equal(owner.accountId,'one');
+});
+
+test('cold launches are limited to two and the latest queued selection takes the next slot', async t => {
+  const release = gate();
+  const {manager, sessions} = setup(t, {beforeAttach: () => release.promise});
+  const starts = ['a','b','c','d','e'].map(id => manager.ensureStarted(id));
+  const again = manager.ensureStarted('c');
+  assert.equal(again, starts[2], 'Repeated selection must share the pending launch');
+  try {
+    await eventually(() => sessions.size >= 2);
+    assert.deepEqual([...sessions.keys()], ['a','b']);
+  } finally { release.resolve(); await Promise.all(starts); }
+  assert.equal([...sessions.keys()][2], 'c');
+  assert.equal(sessions.size, 5);
+  assert.equal(new Set(manager.openAccountIds().map(id => manager.snapshot(id).pid)).size, 5);
+});
 
 test('accepted child drains its profile after losing the authenticated socket before reopening', async t => {
   const {directory, manager} = setup(t, {args: ['--drain-after-disconnect']});
@@ -315,8 +376,9 @@ for (const stage of ['bounds', 'native show', 'renderer acknowledgement']) {
     };
     registration.present = async active => {
       renderer.push(active);
-      await present(active);
+      const acknowledged=await present(active);
       if (active) await pause('renderer acknowledgement');
+      return acknowledged;
     };
     presenter.focus = async id => { assert.equal(windows.get(id).visible, true); focused.push(id); };
     presenter.focusState = async () => ({ id: focused.at(-1) || null });
@@ -346,7 +408,7 @@ test('settled same-account resizes only change bounds and retain a later explici
   const native = [], renderer = [], focused = [];
   const visible = presenter.visible, registration = manager.records.get('a').registration, present = registration.present;
   presenter.visible = async (id, value) => { native.push(value); await visible(id, value); };
-  registration.present = async active => { renderer.push(active); await present(active); };
+  registration.present = active => { renderer.push(active); return present(active); };
   presenter.focus = async id => { focused.push(id); };
   const final = { ...initial, width: 1100 };
   await Promise.all([
@@ -368,9 +430,10 @@ for (const barrier of [null, 'b']) {
     const registration = manager.records.get('a').registration, present = registration.present, visible = presenter.visible;
     let blocked = false;
     registration.present = async active => {
-      await present(active);
       renderer.push(active);
+      const acknowledged=await present(active);
       if (active && !blocked) { blocked = true; entered.resolve(); await release.promise; }
+      return acknowledged;
     };
     presenter.visible = async (id, value) => { native.push([id, value]); await visible(id, value); };
     presenter.focus = async id => { focused.push(id); };
@@ -390,7 +453,7 @@ for (const barrier of [null, 'b']) {
 }
 
 for (const target of [null, 'b']) {
-  test(`${target === null ? 'explicit hide' : 'account switch'} waits for a visible client already processing shutdown`, { timeout: 10000 }, async t => {
+  test(`${target === null ? 'explicit hide' : 'account switch'} isolates a visible client while its graceful shutdown is pending`, { timeout: 10000 }, async t => {
     const { manager, presenter, directory, windows, runtime } = setup(t);
     // A real child receives shutdown but keeps its window/process alive until
     // the test releases it, as Electron can while saving state during quit.
@@ -420,11 +483,11 @@ for (const target of [null, 'b']) {
     await manager.setPresentation('a', bounds);
     const record = manager.records.get('a');
     const profile = signalProfileDirectory(directory, 'a');
+    manager.shutdownTimeout = 6000;
     const stopping = manager.stop('a');
     await eventually(() => fs.existsSync(path.join(profile, 'shutdown-received')));
     assert.equal(record.stopping, true);
     assert.equal(record.exited, false);
-    assert.equal(windows.get('a').visible, true);
     const visible = presenter.visible;
     let safeToShowTarget = true, completed = false;
     presenter.visible = async (id, active) => {
@@ -433,8 +496,10 @@ for (const target of [null, 'b']) {
     };
     const changing = manager.setPresentation(target, bounds).then(() => { completed = true; });
     try {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      assert.equal(completed, false, 'A visible closing account is still a presentation barrier');
+      await eventually(() => completed);
+      assert.equal(record.exited, false, 'Navigation must finish before the saving client exits');
+      assert.equal(windows.get('a').visible, false, 'The closing account still has a window but cannot display it');
+      assert.equal(windows.get('b').visible, target === 'b');
       fs.writeFileSync(path.join(profile, 'shutdown-release'), 'true');
       await Promise.all([stopping, changing]);
       assert.equal(record.exited, true);
@@ -457,9 +522,10 @@ test('late renderer show acknowledgement cannot overtake a newer hide or focus t
   const present = registration.present;
   registration.present = async active => {
     events.push(['request', active]);
+    const acknowledged=await present(active);
     if (active) { entered.resolve(); await release.promise; }
-    await present(active);
     events.push(['ack', active]);
+    return acknowledged;
   };
   let focused = false;
   presenter.focus = async () => { focused = true; };
@@ -467,17 +533,19 @@ test('late renderer show acknowledgement cannot overtake a newer hide or focus t
   await entered.promise;
   let hidden = false;
   const hiding = manager.setPresentation(null).then(() => { hidden = true; });
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(hidden, false, 'Hide must await the outstanding renderer show');
-  release.resolve();
+  try {
+    await eventually(() => hidden);
+    assert.equal(windows.get('a').visible, false);
+    assert.equal(focused, false);
+  } finally { release.resolve(); }
   await Promise.all([showing, hiding]);
   assert.equal(windows.get('a').visible, false);
   assert.equal(focused, false);
-  assert.equal(events.findIndex(([kind, active]) => kind === 'ack' && active), 1);
-  assert.equal(events.at(-1)[1], false);
+  assert.deepEqual(events.filter(([kind]) => kind === 'request'), [['request',true],['request',false]]);
+  assert.ok(events.some(([kind, active]) => kind === 'ack' && active));
 });
 
-test('hidden previous account permits web navigation during another Signal attach', async t => {
+test('a stalled cold attach leaves another Signal account and web navigation usable', async t => {
   const entered = gate(), release = gate();
   let pauseAttach = false;
   const { manager, windows } = setup(t, { beforeAttach: async () => {
@@ -496,8 +564,14 @@ test('hidden previous account permits web navigation during another Signal attac
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(hidden, true);
     await navigation;
+    let displayed = false;
+    const other = manager.setPresentation('a', { x: 0, y: 0, width: 800, height: 600 }).then(() => { displayed = true; });
+    await eventually(() => displayed);
+    await other;
+    assert.equal(windows.get('a').visible, true);
   } finally { release.resolve(); await opening; }
   assert.equal(windows.get('b').visible, false);
+  assert.equal(windows.get('a').visible, true);
 });
 
 test('a failed native show is hidden before web navigation is released', async t => {
@@ -522,24 +596,53 @@ test('a failed native show is hidden before web navigation is released', async t
   assert.equal(windows.get('a').visible, false);
 });
 
-test('an unacknowledged show stops its process before another account can become visible', async t => {
-  const { manager, presenter, directory } = setup(t, { args: ['--stall-presentation=a'] });
-  await Promise.all([manager.ensureStarted('a'), manager.ensureStarted('b')]);
-  const a = manager.records.get('a');
-  const showing = manager.setPresentation('a', { x: 0, y: 0, width: 800, height: 600 });
-  const rejected = assert.rejects(showing, /显示确认超时/);
-  await eventually(() => fs.existsSync(path.join(signalProfileDirectory(directory, 'a'), 'fixture-stalled-show.json')));
-  const visible = presenter.visible;
-  let bShown = false;
-  presenter.visible = async (id, value) => {
-    if (id === 'b' && value) { assert.equal(a.exited, true, 'A late show must be impossible before B is shown'); bShown = true; }
-    return visible(id, value);
+test('a stalled presentation yields to newer tabs and background unread changes before recovery', {timeout:12000}, async t => {
+  const {manager,presenter,windows,directory}=setup(t,{args:['--stall-presentation=a']});
+  await Promise.all(['a','b','c'].map(id=>manager.ensureStarted(id)));
+  const pid=manager.snapshot('a').pid,focused=[];
+  const bounds={x:0,y:0,width:800,height:600};
+  const visible=presenter.visible;
+  presenter.visible=async(id,active)=>{
+    if(active && id!=='a')assert.equal(windows.get('a').visible,false,'A must be isolated before another tab opens');
+    return visible(id,active);
   };
-  const switching = manager.setPresentation('b', { x: 0, y: 0, width: 800, height: 600 });
-  await Promise.all([rejected, switching]);
-  assert.equal(bShown, true);
-  assert.equal(manager.snapshot('a').open, false);
-  assert.match(manager.snapshot('a').error, /显示确认超时/);
+  presenter.focus=async id=>{assert.equal(windows.get(id).visible,true);focused.push(id);return {focused:true};};
+  const showing=manager.setPresentation('a',bounds,{focus:true});
+  await eventually(()=>fs.existsSync(path.join(signalProfileDirectory(directory,'a'),'fixture-stalled-show.json')));
+  const b=manager.setPresentation('b',bounds,{focus:true});
+  const c=manager.setPresentation('c',bounds,{focus:true});
+  await Promise.all([showing,b,c]);
+  assert.deepEqual(focused,['c']);
+  await eventually(()=>manager.snapshot('a').unread===7);
+  assert.equal(manager.snapshot('a').pid,pid);
+  assert.equal(manager.snapshot('a').displaySlow,false);
+  manager.configure('a'); // The fixture releases A's late reply and stale click.
+  await eventually(()=>manager.snapshot('a').unread===8);
+  assert.equal(manager.presentation,'c');
+  assert.deepEqual(focused,['c']);
+  assert.equal(windows.get('a').visible,false);
+  assert.equal(windows.get('c').visible,true);
+  await manager.setPresentation('a',bounds,{focus:true});
+  assert.equal(manager.snapshot('a').pid,pid);
+  assert.equal(windows.get('a').visible,true);
+  assert.equal(windows.get('c').visible,false);
+  assert.equal(focused.at(-1),'a');
+});
+
+test('a delayed selected client shows the five-second notice and recovers without a process restart', {timeout:14000}, async t=>{
+  const {manager,directory}=setup(t,{args:['--stall-presentation=a']});
+  const {pid}=await manager.ensureStarted('a');
+  const shown=manager.setPresentation('a',{x:0,y:0,width:800,height:600});
+  await eventually(()=>fs.existsSync(path.join(signalProfileDirectory(directory,'a'),'fixture-stalled-show.json')));
+  try {
+    await new Promise(resolve=>setTimeout(resolve,5100));
+    const state=manager.snapshot('a');
+    assert.equal(state.displaySlow,true);
+    assert.equal(state.status,'ready');assert.equal(state.pid,pid);
+  } finally { manager.configure('a');await shown; }
+  assert.equal(manager.snapshot('a').displaySlow,false);
+  assert.equal(manager.snapshot('a').pid,pid);
+  assert.equal(manager.snapshot('a').error,'');
 });
 
 test('an exited child with a destroyed HWND does not turn presentation cleanup into a global failure', async t => {
@@ -620,9 +723,9 @@ test('a cold helper completes its startup probe once and can close before or dur
   const script = path.join(dir, 'helper.cjs');
   fs.writeFileSync(script, `
     setTimeout(() => require('node:readline').createInterface({input:process.stdin}).on('line', line => {
-      const {action,requestId} = JSON.parse(line);
+      const {action,requestId,requireIsolatedAttach} = JSON.parse(line);
       require('node:fs').appendFileSync(__filename+'.actions', action+'\\n');
-      const result = action === 'focus-state' ? {id:null} : action === 'close' ? {closed:true} : {attached:true};
+      const result = action === 'focus-state' ? (requireIsolatedAttach ? {id:null,parallelAttach:true} : {id:null}) : action === 'close' ? {closed:true} : {attached:true,isolated:true,parked:true,visible:false};
       console.log(JSON.stringify({requestId,ok:true,result}));
       if (action === 'close') process.stdin.destroy();
     }), 5500);
@@ -640,7 +743,7 @@ test('a cold helper completes its startup probe once and can close before or dur
         await Promise.all([rejected, host.close()]);
         expected = ['focus-state','close'];
       } else {
-        assert.deepEqual(await host.attach('a',{pid:123,handle:'1001'}), {attached:true});
+        assert.deepEqual(await host.attach('a',{pid:123,handle:'1001'}), {attached:true,isolated:true,parked:true,visible:false});
         await host.attach('b',{pid:124,handle:'1002'});
         await host.close();
         expected = ['focus-state','attach','attach','close'];
@@ -654,17 +757,24 @@ test('a cold helper completes its startup probe once and can close before or dur
 test('a hung or crashed window helper can be retired once all client processes are gone', {timeout:30000}, async t => {
   const dir = fs.mkdtempSync(path.join(__dirname, '../output/signal-window-recovery-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  for (const [mode,failure] of [['hung',/超时.*attach/], ['crashed',/已退出|EPIPE/], ['startup-hung',/组件启动超时/]]) {
+  for (const [mode,failure] of [['hung',/超时.*focus-state/], ['crashed',/已退出|EPIPE/], ['startup-hung',/组件启动超时/], ['legacy',/不支持独立嵌入/]]) {
     const script = path.join(dir, mode+'.cjs');
-    fs.writeFileSync(script, mode==='hung' ? `
+    fs.writeFileSync(script, mode==='hung'||mode==='legacy' ? `
       require('node:readline').createInterface({input:process.stdin}).on('line', line => {
         const frame=JSON.parse(line);
-        if(frame.action==='focus-state')console.log(JSON.stringify({requestId:frame.requestId,ok:true,result:{id:null}}));
+        if(frame.requireIsolatedAttach)console.log(JSON.stringify({requestId:frame.requestId,ok:true,result:${mode==='legacy' ? '{id:null}' : '{id:null,parallelAttach:true}'}}));
+        if(frame.action==='attach')require('node:fs').writeFileSync(__filename+'.attaching','1');
+        if(frame.action==='close'&&${mode==='legacy'})process.exit(0);
       });
     ` : mode==='crashed' ? "process.exit(17);" : "process.stdin.resume();");
     const host = new SignalWindowHost({ executable:process.execPath, parent:{handle:script,pid:process.pid}, startupTimeout:mode==='startup-hung'?300:10000 });
     try {
-      await assert.rejects(host.attach('a',{pid:123,handle:'1001'}),failure);
+      const failed = assert.rejects(host.attach('a',{pid:123,handle:'1001'}),failure);
+      if (mode === 'hung') {
+        await eventually(() => fs.existsSync(script+'.attaching'));
+        await assert.rejects(host.focusState(),failure);
+      }
+      await failed;
       await host.retireAfterClientsExit();
       assert.ok(host.exitResult);
     } finally {
@@ -672,6 +782,33 @@ test('a hung or crashed window helper can be retired once all client processes a
       await host.exit;
     }
   }
+});
+
+test('an exited client with no attach reply releases only its own request', {timeout:15000}, async t => {
+  const dir = fs.mkdtempSync(path.join(__dirname, '../output/signal-window-attach-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const script = path.join(dir, 'helper.cjs');
+  fs.writeFileSync(script, `
+    let abandoned;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const command = JSON.parse(line);
+      if (command.action === 'attach' && command.id === 'a') { abandoned = command; return; }
+      let result = { parked:true, isolated:true, visible:false };
+      if (command.action === 'focus-state') result = command.requireIsolatedAttach ? { id:null, parallelAttach:true } : { id:null };
+      if (command.action === 'discard-exited') result = { discarded:command.id === abandoned.id && command.pid === abandoned.pid && command.attachRequestId === abandoned.requestId };
+      if (command.action === 'close') result = { closed:true };
+      console.log(JSON.stringify({ requestId:command.requestId, ok:true, result }));
+      if (command.action === 'close') process.stdin.destroy();
+    });
+  `);
+  const host = new SignalWindowHost({executable:process.execPath, parent:{handle:script,pid:process.pid}});
+  t.after(() => host.close());
+  const pending = host.attach('a', {pid:123, handle:'1001'});
+  const cancelled = assert.rejects(pending, /该账号的窗口嵌入结果/);
+  assert.equal((await host.attach('b', {pid:124, handle:'1002'})).parked, true);
+  await assert.rejects(host.joinAfterClientExit('a', pending), /该账号的窗口嵌入结果/);
+  await cancelled;
+  assert.deepEqual(await host.focusState(), {id:null});
 });
 
 test('closing and immediately reopening serializes process and cache ownership', async t => {
@@ -711,7 +848,7 @@ test('stop during launch prevents late ready and profile traversal is impossible
 
 test('stop waits for a pending attachment and removes it before the same account reopens', async t => {
   const entered = gate(), release = gate();
-  const { manager, windows } = setup(t, { beforeAttach: async () => { entered.resolve(); await release.promise; } });
+  const { manager, windows, events } = setup(t, { beforeAttach: async () => { entered.resolve(); await release.promise; } });
   const start = manager.ensureStarted('a');
   const rejected = assert.rejects(start, /关闭/);
   await entered.promise;
@@ -722,6 +859,7 @@ test('stop waits for a pending attachment and removes it before the same account
   try { assert.equal(stopped, false); } finally { release.resolve(); }
   await Promise.all([stop, rejected]);
   assert.equal(windows.has('a'), false);
+  assert.equal(events.some(event => event.id === 'a' && event.status === 'ready'), false);
   await manager.ensureStarted('a');
   assert.equal(manager.snapshot('a').status, 'ready');
 });

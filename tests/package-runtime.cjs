@@ -25,7 +25,11 @@ async function verifySignal(app,page,manifest){
     return {pid:process.pid,handle:(handle.length===8?handle.readBigUInt64LE():handle.readUInt32LE()).toString()};
   },{candidate,bundles:signal.bundles,version:signal.version});
   await page.getByTestId('nav-home').click();
-  await page.getByTestId('platform-signal').locator('[data-add-platform="signal"]').click();
+  const card=page.getByTestId('platform-signal');
+  const update=card.getByRole('button',{name:'更新 Signal',exact:true});
+  assert.equal(await update.isEnabled(),true);
+  assert.equal(await update.getAttribute('title'),'Signal '+signal.version);
+  await card.locator('[data-add-platform="signal"]').click();
   await page.getByTestId('account-name').fill('Public package verification');
   await page.getByTestId('account-save').click();
   // Saving selects the new account and can wait for the first Signal launch.

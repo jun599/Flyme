@@ -49,7 +49,8 @@ function inspectWindow({handle,pid},{identifyForegroundProcess=false}={}){
     '[void][SignalTest.WindowProbe]::GetClassName($foregroundHandle,$foregroundClass,$foregroundClass.Capacity)',
     '$foreground = @{handle=$foregroundHandle.ToInt64().ToString(); pid=$foregroundPid; root=[SignalTest.WindowProbe]::GetAncestor($foregroundHandle,2).ToInt64().ToString(); className=$foregroundClass.ToString()}',
     'if ($env:SIGNAL_FIXTURE_IDENTIFY_FOREGROUND -eq "1" -and $foregroundPid -ne 0) { $foreground.processName = (Get-CimInstance Win32_Process -Filter "ProcessId=$foregroundPid").Name }',
-    "@{pid=$windowPid; thread=$thread; parent=[SignalTest.WindowProbe]::GetParent($handle).ToInt64().ToString(); visible=[SignalTest.WindowProbe]::IsWindowVisible($handle); foreground=$foreground; focusPid=[SignalTest.WindowProbe]::FocusProcessId()} | ConvertTo-Json -Compress"
+    '$owner=[SignalTest.WindowProbe]::GetParent($handle)',
+    "@{pid=$windowPid; thread=$thread; parent=$owner.ToInt64().ToString(); root=[SignalTest.WindowProbe]::GetAncestor($handle,2).ToInt64().ToString(); visible=[SignalTest.WindowProbe]::IsWindowVisible($handle); foreground=$foreground; focusPid=[SignalTest.WindowProbe]::FocusProcessId()} | ConvertTo-Json -Compress"
   ].join('\n');
   const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{
     env:{...process.env,SIGNAL_FIXTURE_INSPECT_HWND:handle,SIGNAL_FIXTURE_IDENTIFY_FOREGROUND:identifyForegroundProcess?'1':'0'},encoding:'utf8',windowsHide:true,timeout:10000
@@ -134,7 +135,8 @@ function makeProtocolFixture(){
   const stillEmbedded=inspectWindow(guest);
   focusEvidence.afterSkip=stillEmbedded.foreground;
   assert.deepEqual(stillEmbedded.foreground,other);
-  assert.equal(stillEmbedded.parent,parent.handle);
+  assert.equal(stillEmbedded.parent,attached.container);
+  assert.equal(stillEmbedded.root,parent.handle);
   assert.equal(stillEmbedded.visible,true);
   const afterSkip=await presenter.bounds('account-a',{x:42,y:62,width:380,height:240});
   assert.equal(afterSkip.parent,parent.handle);
@@ -202,26 +204,33 @@ function makeProtocolFixture(){
   presenter=new SignalWindowHost({executable,parent,onFailure:error=>failures.push(error)});
   await presenter.attach('account-a',replacement);
   const marker=path.join(output,'signal-fixture-main-thread-blocked');
-  const stalled=child.evaluate((_electron,file)=>{
+  const stalled=child.evaluate(({BrowserWindow},file)=>{
     process.getBuiltinModule('node:fs').writeFileSync(file,'blocked');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,6500);
+    BrowserWindow.getAllWindows()[0].showInactive();
   },marker);
   const markerDeadline=Date.now()+3000;
   while(!fs.existsSync(marker)&&Date.now()<markerDeadline)await delay(15);
   assert.ok(fs.existsSync(marker),'Signal fixture main thread did not enter its bounded wait');
-  const visible=assert.rejects(presenter.visible('account-a',true),/超时/);
-  const queued=assert.rejects(presenter.bounds('account-a',{x:18,y:24,width:320,height:220}),/超时/);
-  await Promise.all([visible,queued]);
-  assert.equal(failures.length,1);
-  await assert.rejects(presenter.visible('account-a',false),/超时/);
+  const started=performance.now();
+  assert.equal((await presenter.visible('account-a',true)).containerVisible,true);
+  const resized=await presenter.bounds('account-a',{x:18,y:24,width:320,height:220});
+  assert.ok(Math.abs(resized.bounds.width-320)<=1);
+  const gated=await presenter.visible('account-a',false);
+  assert.equal(gated.isolated,true);
+  assert.equal(gated.parked,true);
+  assert.ok(performance.now()-started<5000,'Window isolation must complete before the stalled client responds');
   await stalled;
   const late=inspectWindow(replacement);
-  assert.equal(late.parent,parent.handle);
-  assert.equal(late.visible,true);
+  assert.notEqual(late.root,parent.handle);
+  assert.notEqual(late.root,'0');
+  assert.equal(late.parent,gated.container);
+  assert.equal(late.visible,false);
+  assert.notEqual(late.focusPid,replacement.pid);
   await presenter.close();presenter=null;
-  assert.equal(failures.length,1);
+  assert.equal(failures.length,0);
   assertIndependentHidden(replacement);
-  checks.push('blocked-client-times-out-once-refuses-further-layout-and-close-restores-window');
+  checks.push('blocked-client-isolated-without-waiting-and-its-late-show-cannot-escape-the-hidden-container');
 
   presenter=new SignalWindowHost({executable,parent});
   await presenter.attach('account-a',replacement);
